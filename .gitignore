@@ -1,0 +1,11 @@
+build/
+mkosi.output/
+mkosi.cache/
+mkosi.builddir/
+*.fasl
+*.core
+*.raw
+*.qcow2
+*.img
+*~
+.DS_Store
