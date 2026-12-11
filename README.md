@@ -1,6 +1,8 @@
-# cl-lblm (Linux-Based Lisp Machine)
+# lilac-os (`cl-lblm`)
 
-A modern, daily-drivable **Linux-Based Lisp Machine** built on top of the Linux kernel (hardware/driver HAL) with an Arch-assembled minimal host rootfs, Common Lisp PID 1 (`cl-init`), a Genera-inspired live desktop (`lisp-de`), and a Common Lisp userspace object layer.
+> Part of the **[LILAC](https://github.com/cl-LILAC)** (*Lisp-Integrated Linux Architecture & Core*) project alongside [lilac-init](https://github.com/cl-LILAC/lilac-init) and [generix](https://github.com/cl-LILAC/generix).
+
+A modern, daily-drivable **Linux-Based Lisp Machine** built on top of the Linux kernel (hardware/driver HAL) with an Arch-assembled minimal host rootfs, Common Lisp PID 1 (`lilac-init`), a Genera × Motif/CDE live desktop (`generix`), and a Common Lisp userspace object layer.
 
 ## Project Objectives (The 4 Pillars)
 
