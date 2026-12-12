@@ -2,6 +2,7 @@ build/
 mkosi.output/
 mkosi.cache/
 mkosi.builddir/
+image/minimal/mkosi.extra/usr/local/bin/cl-init
 *.fasl
 *.core
 *.raw

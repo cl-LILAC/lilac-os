@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+IMAGE_RAW="${1:-$REPO_DIR/image/minimal/mkosi.output/lilac-init-minimal.raw}"
+CL_INIT_BIN="${CL_INIT_BIN:-$REPO_DIR/../lilac-init/build/cl-init}"
+TIMEOUT_SECS="${LILAC_BOOT_TIMEOUT:-45}"
+
+if [[ ! -x "$CL_INIT_BIN" ]]; then
+  echo "error: cl-init binary missing: $CL_INIT_BIN (run make -C ../lilac-init build-image)" >&2
+  exit 1
+fi
+if [[ ! -f "$IMAGE_RAW" ]]; then
+  echo "error: image missing: $IMAGE_RAW (run make -C $REPO_DIR image-minimal)" >&2
+  exit 1
+fi
+
+TMPDIR="$(mktemp -d)"
+CTL_SOCK="$TMPDIR/ctl.sock"
+SERIAL_LOG="$TMPDIR/serial.log"
+DISK_COPY="$TMPDIR/disk.raw"
+QEMU_PID=""
+
+cleanup() {
+  if [[ -n "$QEMU_PID" ]] && kill -0 "$QEMU_PID" 2>/dev/null; then
+    kill -9 "$QEMU_PID" 2>/dev/null || true
+    wait "$QEMU_PID" 2>/dev/null || true
+  fi
+  rm -rf "$TMPDIR"
+}
+trap cleanup EXIT
+
+# Copy image (reflink if supported) so smoke tests never mutate the built artifact
+cp --reflink=auto "$IMAGE_RAW" "$DISK_COPY"
+
+OVMF_CODE=""
+for candidate in \
+  /usr/share/edk2/x64/OVMF_CODE.4m.fd \
+  /usr/share/edk2/x64/OVMF_CODE.fd \
+  /usr/share/OVMF/OVMF_CODE_4M.fd \
+  /usr/share/OVMF/OVMF_CODE.fd; do
+  if [[ -f "$candidate" ]]; then
+    OVMF_CODE="$candidate"
+    break
+  fi
+done
+if [[ -z "$OVMF_CODE" ]]; then
+  echo "error: OVMF UEFI firmware not found" >&2
+  exit 1
+fi
+
+KVM_ARGS=()
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+  KVM_ARGS=(-enable-kvm -cpu host)
+fi
+
+RAM_MB="${LILAC_VM_RAM:-1024}"
+echo "[smoke] Booting QEMU minimal image (ram=${RAM_MB}M timeout=${TIMEOUT_SECS}s)..."
+qemu-system-x86_64 \
+  "${KVM_ARGS[@]}" \
+  -machine q35 \
+  -m "${RAM_MB}M" \
+  -smp 2 \
+  -nographic \
+  -no-reboot \
+  -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
+  -drive "if=virtio,format=raw,file=$DISK_COPY" \
+  -serial "file:$SERIAL_LOG" \
+  -serial "unix:${CTL_SOCK},server=on,wait=off" \
+  >/dev/null 2>&1 &
+QEMU_PID=$!
+
+# 1. Wait for PID 1 readiness banner on ttyS0
+READY=0
+for _ in $(seq 1 $((TIMEOUT_SECS * 5))); do
+  if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+    echo "[smoke] FAIL: QEMU exited prematurely. Serial log:" >&2
+    cat "$SERIAL_LOG" >&2 || true
+    exit 1
+  fi
+  if grep -q "LILAC cl-init PID 1 ready" "$SERIAL_LOG" 2>/dev/null && [[ -S "$CTL_SOCK" ]]; then
+    READY=1
+    break
+  fi
+  sleep 0.2
+done
+
+if [[ "$READY" -ne 1 ]]; then
+  echo "[smoke] FAIL: Timed out waiting for PID 1 ready banner. Serial log:" >&2
+  cat "$SERIAL_LOG" >&2 || true
+  exit 1
+fi
+echo "[smoke] PASS: PID 1 ready banner observed on ttyS0"
+
+# 2. Ping over ttyS1 serial control bridge
+PING_OUT="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" ping)"
+echo "[smoke] ping -> $PING_OUT"
+grep -q ":PID 1" <<<"$PING_OUT"
+grep -q ":PID1-P T" <<<"$PING_OUT"
+grep -q ":CGROUP2-P T" <<<"$PING_OUT"
+echo "[smoke] PASS: PID 1 verified over ttyS1 control socket (cgroup2 active)"
+
+# 3. Verify :HEARTBEAT is running
+LIST_OUT="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" list)"
+echo "[smoke] list -> $LIST_OUT"
+grep -q ":NAME :HEARTBEAT" <<<"$LIST_OUT"
+grep -q ":STATE :RUNNING" <<<"$LIST_OUT"
+echo "[smoke] PASS: :HEARTBEAT service running under PID 1"
+
+# 4. Trigger :CRASH-DEMO, verify pending fault, resolve via :DISABLE-SERVICE
+"$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :start-service :args (:name :crash-demo))' >/dev/null
+FAULT_ID=""
+for _ in $(seq 1 30); do
+  FAULTS_OUT="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" faults)"
+  if grep -q ":SERVICE :CRASH-DEMO" <<<"$FAULTS_OUT"; then
+    FAULT_ID="$(sed -n 's/.*:ID \([0-9][0-9]*\).*/\1/p' <<<"$FAULTS_OUT" | head -n1)"
+    break
+  fi
+  sleep 0.2
+done
+if [[ -z "$FAULT_ID" ]]; then
+  echo "[smoke] FAIL: expected pending fault for :CRASH-DEMO" >&2
+  exit 1
+fi
+echo "[smoke] PASS: :CRASH-DEMO entered pending fault id=$FAULT_ID"
+
+RESOLVE_OUT="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" "(:op :invoke-restart :args (:fault-id $FAULT_ID :restart :disable-service))")"
+grep -q ":STATE :DISABLED" <<<"$RESOLVE_OUT"
+echo "[smoke] PASS: resolved fault $FAULT_ID via :DISABLE-SERVICE"
+
+# 5. Clean poweroff via serial control bridge -> verify QEMU exits cleanly without kernel panic
+PWR_OUT="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" poweroff)"
+echo "[smoke] poweroff -> $PWR_OUT"
+grep -q ":ACTION :POWEROFF" <<<"$PWR_OUT"
+
+EXITED=0
+for _ in $(seq 1 50); do
+  if ! kill -0 "$QEMU_PID" 2>/dev/null; then
+    EXITED=1
+    break
+  fi
+  sleep 0.2
+done
+
+if [[ "$EXITED" -ne 1 ]]; then
+  echo "[smoke] FAIL: QEMU did not power off cleanly within 10s" >&2
+  cat "$SERIAL_LOG" >&2 || true
+  exit 1
+fi
+
+wait "$QEMU_PID"
+QEMU_PID=""
+
+if grep -qi "Kernel panic" "$SERIAL_LOG"; then
+  echo "[smoke] FAIL: Kernel panic detected in serial log!" >&2
+  cat "$SERIAL_LOG" >&2
+  exit 1
+fi
+
+echo "[smoke] PASS: Clean PID 1 poweroff with zero kernel panics!"
+echo "--- ttyS0 boot log (tail) ---"
+tail -n 25 "$SERIAL_LOG"
