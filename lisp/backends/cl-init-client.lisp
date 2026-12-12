@@ -1,26 +1,32 @@
 (in-package #:cl-lblm)
 
-;;; ---------------------------------------------------------------------------
-;;; cl-init Control Socket Client Backend (Stub — wires up in Milestone 1)
-;;; ---------------------------------------------------------------------------
+;;; cl-init v0. Each request has its own connection, so ID 1 is unique on
+;;; that connection. Only successful subscriptions keep the connection open.
 
 (defclass cl-init-backend (os-backend)
-  ((socket-path :initarg :socket-path
-                :reader cl-init-socket-path
-                :initform "/run/cl-init/control.sock"))
-  (:default-initargs :name :cl-init)
-  (:documentation "Client backend speaking cl-init's s-expression control protocol."))
+  ((socket-path :initarg :socket-path :reader cl-init-socket-path)
+   (timeout-seconds :initarg :timeout-seconds :reader cl-init-timeout-seconds)
+   (max-response-bytes :initarg :max-response-bytes :reader cl-init-max-response-bytes))
+  (:default-initargs :name :cl-init :socket-path "/run/cl-init/control.sock"
+                     :timeout-seconds 5 :max-response-bytes 1048576))
 
-(defun make-cl-init-backend (&key (socket-path "/run/cl-init/control.sock"))
-  (make-instance 'cl-init-backend :socket-path socket-path))
+(defmethod initialize-instance :after ((backend cl-init-backend) &key)
+  (with-slots (socket-path timeout-seconds max-response-bytes) backend
+    (check-type socket-path (or string pathname))
+    (setf socket-path (namestring socket-path))
+    (check-type timeout-seconds (real (0)))
+    (check-type max-response-bytes (integer 1 *))))
+
+(defun make-cl-init-backend (&rest options &key socket-path timeout-seconds max-response-bytes)
+  "Connect on demand to SOCKET-PATH (default /run/cl-init/control.sock).
+TIMEOUT-SECONDS covers a complete request (default 5). MAX-RESPONSE-BYTES
+bounds each UTF-8 frame (default 1 MiB)."
+  (declare (ignore socket-path timeout-seconds max-response-bytes))
+  (apply #'make-instance 'cl-init-backend options))
 
 (defmethod backend-capabilities ((backend cl-init-backend))
-  '(:services :logs :restarts :generations :power :control-socket))
-
-(defmethod list-os-services ((backend cl-init-backend))
-  ;; Milestone 1: send (:id N :op :list-services :args nil) over Unix socket
-  ;; and hydrate OS-SERVICE CLOS instances.
-  nil)
+  '(:services :logs :faults :restarts :events :power :control-socket
+    :mounts :network-links :generations))
 
 (defmethod list-os-mounts ((backend cl-init-backend))
   (list-os-mounts (make-linux-host-backend)))
@@ -28,10 +34,356 @@
 (defmethod list-os-network-links ((backend cl-init-backend))
   (list-os-network-links (make-linux-host-backend)))
 
+;;; Framing and transport
+
+(defstruct (channel (:constructor %make-channel (backend operation)))
+  backend operation socket
+  (input (make-array 4096 :element-type '(unsigned-byte 8)))
+  (start 0) (end 0)
+  (line (make-array 256 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
+
+(defun %fail (channel condition type message &rest args)
+  (error condition :backend (channel-backend channel) :operation (channel-operation channel)
+                   :type type :message (apply #'format nil message args)))
+
+(defun %connection-error (channel type message &rest args)
+  (apply #'%fail channel 'os-connection-error type message args))
+
+(defun %protocol-error (channel message &rest args)
+  (apply #'%fail channel 'os-protocol-error :protocol-error message args))
+
+(defmacro with-socket-errors ((channel) &body body)
+  `(handler-case (progn ,@body)
+     ((or sb-bsd-sockets:socket-error sb-posix:syscall-error) (cause)
+       (%connection-error ,channel :socket-error "~A: ~A"
+                          (cl-init-socket-path (channel-backend ,channel)) cause))))
+
+(defun %close-channel (channel)
+  (let ((socket (channel-socket channel)))
+    (when socket
+      (setf (channel-socket channel) nil)
+      (sb-bsd-sockets:socket-close socket))))
+
+(defun %deadline (seconds)
+  (+ (get-internal-real-time) (ceiling (* seconds internal-time-units-per-second))))
+
+(defun %wait-ready (socket direction deadline)
+  (let ((remaining (- deadline (get-internal-real-time))))
+    (and (plusp remaining)
+         (sb-sys:wait-until-fd-usable
+          (sb-bsd-sockets:socket-file-descriptor socket)
+          direction (/ remaining internal-time-units-per-second) nil))))
+
+(defun %send-request (channel args deadline)
+  (let* ((text (with-standard-io-syntax
+                 (let ((*package* (find-package :cl-lblm))
+                       (*read-eval* nil)
+                       (*print-gensym* nil)
+                       (*print-readably* nil))
+                   (format nil "~S" (list :id 1 :op (channel-operation channel) :args args)))))
+         (bytes (sb-ext:string-to-octets (concatenate 'string text (string #\Newline))
+                                        :external-format :utf-8))
+         (socket (channel-socket channel)))
+    (when (or (find #\Newline text) (> (length bytes) 65536))
+      (%protocol-error channel "Request must fit in one 65536-byte line"))
+    (loop with offset = 0
+          while (< offset (length bytes))
+          unless (%wait-ready socket :output deadline)
+            do (%connection-error channel :timeout "Timed out sending request")
+          do (let ((sent (sb-bsd-sockets:socket-send
+                          socket (if (zerop offset) bytes (subseq bytes offset))
+                          nil :nosignal t)))
+               (when (eql sent 0)
+                 (%connection-error channel :closed "Socket closed during write"))
+               (incf offset (or sent 0))))))
+
+(defun %read-frame (channel deadline)
+  "Keep both a partial line and any bytes following a newline across calls.
+A NIL deadline means poll the nonblocking socket without waiting."
+  (let ((socket (channel-socket channel))
+        (input (channel-input channel))
+        (line (channel-line channel))
+        (limit (cl-init-max-response-bytes (channel-backend channel))))
+    (unless socket
+      (%connection-error channel :closed "Subscription is closed"))
+    (loop
+      (loop while (< (channel-start channel) (channel-end channel))
+            for byte = (aref input (channel-start channel))
+            do (incf (channel-start channel))
+               (when (= byte 10)
+                 (return-from %read-frame
+                   (prog1 (copy-seq line) (setf (fill-pointer line) 0))))
+               (when (>= (length line) limit)
+                 (%protocol-error channel "Response exceeds ~D bytes" limit))
+               (vector-push-extend byte line))
+      (when (and deadline (not (%wait-ready socket :input deadline)))
+        (return nil))
+      (multiple-value-bind (data count)
+          (sb-bsd-sockets:socket-receive socket input nil)
+        (declare (ignore data))
+        (cond ((null count) (unless deadline (return nil)))
+              ((zerop count)
+               (%connection-error channel :closed "Peer closed before a complete line"))
+              (t (setf (channel-start channel) 0 (channel-end channel) count)))))))
+
+;;; Only the data subset of the reader is needed. In particular, *READ-EVAL*
+;;; alone would still allow #S constructors, shared/circular data and #n(...)
+;;; allocations. Quoted strings (including log messages) may contain any of these.
+
+(defun %check-syntax (channel text)
+  (let ((depth 0) (quote nil) (escaped nil) (token-length 0))
+    (loop for ch across text do
+      (cond (escaped (setf escaped nil))
+            ((char= ch #\\) (setf escaped t))
+            (quote (when (char= ch quote) (setf quote nil)))
+            ((find ch "\"|") (setf quote ch))
+            ((char= ch #\()
+             (setf token-length 0)
+             (when (> (incf depth) 64)
+               (%protocol-error channel "Excessive nesting")))
+            ((char= ch #\)) (decf depth) (setf token-length 0))
+            ((member ch '(#\Space #\Tab #\Return #\Page)) (setf token-length 0))
+            ((or (find ch "#';,`")
+                 (and (char= ch #\:) (plusp token-length))
+                 (> (incf token-length) 1024))
+             (%protocol-error channel "Invalid data token"))))))
+
+(defun %parse-frame (channel bytes)
+  (handler-case
+      (with-standard-io-syntax
+        (let* ((*read-eval* nil)
+               (*package* (find-package :cl-lblm))
+               (text (sb-ext:octets-to-string bytes :external-format :utf-8)))
+          (%check-syntax channel text)
+          (multiple-value-bind (form end) (read-from-string text)
+            (unless (every (lambda (ch) (member ch '(#\Space #\Tab #\Return #\Page)))
+                           (subseq text end))
+              (%protocol-error channel "Trailing data after response"))
+            form)))
+    (os-protocol-error (c) (error c))
+    (error (c) (%protocol-error channel "Invalid UTF-8 s-expression: ~A" c))))
+
+;;; Validate plists before GETF. Dotted pairs are legitimate inside uevent
+;;; properties, but never in an envelope or a list of records.
+
+(defun %proper-list-p (value)
+  (handler-case (integerp (list-length value))
+    (type-error () nil)))
+
+(defun %plist-p (value)
+  (loop with seen = (make-hash-table :test #'eq)
+        for tail = value then (cddr tail)
+        until (null tail)
+        always (and (consp tail) (consp (cdr tail)) (keywordp (car tail))
+                    (not (gethash (car tail) seen))
+                    (setf (gethash (car tail) seen) t))))
+
+(defun %present-p (plist key)
+  (loop for (field) on plist by #'cddr thereis (eq field key)))
+
+(defun %symbol-list-p (value)
+  (and (%proper-list-p value) (every #'symbolp value)))
+
+(defun %fields (channel data &rest fields)
+  "Validate the field types. Optional fields accept NIL."
+  (unless (%plist-p data)
+    (%protocol-error channel "Expected a property list with unique keyword keys"))
+  (loop for (key type) on fields by #'cddr
+        unless (typep (getf data key) type)
+          do (%protocol-error channel "Invalid or missing ~S" key))
+  data)
+
+(defun %response (channel bytes)
+  (let* ((reply (%fields channel (%parse-frame channel bytes) :id '(eql 1) :ok 'boolean))
+         (ok (getf reply :ok)))
+    (unless (and (%present-p reply :ok)
+                 (%present-p reply (if ok :result :error))
+                 (not (%present-p reply (if ok :error :result))))
+      (%protocol-error channel "Invalid response envelope"))
+    (if ok
+        (getf reply :result)
+        (let ((detail (%fields channel (getf reply :error)
+                               :type 'keyword :message 'string
+                               :restarts '(satisfies %proper-list-p))))
+          (error 'os-remote-error :backend (channel-backend channel)
+                                  :operation (channel-operation channel)
+                                  :type (getf detail :type) :message (getf detail :message)
+                                  :restarts (getf detail :restarts))))))
+
+(defun %request (backend operation args decode)
+  "Run DECODE on the result while we still own the socket. A subscription
+takes ownership only after validating its acknowledgement."
+  (let ((channel (%make-channel backend operation))
+        (deadline (%deadline (cl-init-timeout-seconds backend)))
+        (keep-open nil))
+    (with-socket-errors (channel)
+      (unwind-protect
+           (let ((socket (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
+             (setf (channel-socket channel) socket
+                   (sb-bsd-sockets:non-blocking-mode socket) t)
+             (sb-bsd-sockets:socket-connect socket (cl-init-socket-path backend))
+             (%send-request channel args deadline)
+             (let ((bytes (or (%read-frame channel deadline)
+                              (%connection-error channel :timeout "Timed out awaiting reply"))))
+               (prog1 (funcall decode channel (%response channel bytes))
+                 (setf keep-open (eq operation :subscribe-events)))))
+        (unless keep-open (%close-channel channel))))))
+
+;;; Domain snapshots. Select known initargs explicitly so wire extensions
+;;; cannot affect instance construction.
+
+(defun %service (channel data)
+  (%fields channel data :name '(and symbol (not null)) :state 'keyword
+           :pid '(or null (integer 1 *)) :dependencies '(satisfies %symbol-list-p)
+           :description '(or null string) :command '(satisfies %proper-list-p)
+           :autostart 'boolean :cgroup '(or null string)
+           :restart-policy '(or null keyword)
+           :restart-count '(or null (integer 0 *)) :max-restarts '(or null (integer 0 *))
+           :exit-status '(satisfies %plist-p))
+  (unless (every #'stringp (getf data :command))
+    (%protocol-error channel "Invalid service command"))
+  (when (getf data :cgroup-stats)
+    (%fields channel (getf data :cgroup-stats)
+             :memory-bytes '(or null (integer 0 *)) :pids '(or null (integer 0 *))))
+  (when (getf data :last-fault)
+    (%fields channel (getf data :last-fault)
+             :reason 'keyword :message 'string :timestamp 'integer :exit-code '(or null integer)))
+  (make-instance 'os-service
+                 :name (getf data :name) :state (getf data :state) :pid (getf data :pid)
+                 :dependencies (getf data :dependencies) :description (or (getf data :description) "")
+                 :command (getf data :command) :autostart (getf data :autostart)
+                 :cgroup (getf data :cgroup) :cgroup-stats (getf data :cgroup-stats)
+                 :restart-policy (getf data :restart-policy)
+                 :restart-count (or (getf data :restart-count) 0)
+                 :max-restarts (getf data :max-restarts)
+                 :exit-status (getf data :exit-status) :last-fault (getf data :last-fault)))
+
+(defun %log-record (channel data)
+  (%fields channel data :timestamp 'integer :level 'keyword
+           :subsystem '(and symbol (not null)) :message 'string)
+  (make-instance 'os-log-record
+                 :timestamp (getf data :timestamp) :level (getf data :level)
+                 :subsystem (getf data :subsystem) :message (getf data :message)
+                 :data (getf data :data)))
+
+(defun %fault (channel data)
+  (%fields channel data :id '(integer 1 *) :service '(and symbol (not null))
+           :reason 'keyword :message 'string :exit-code '(or null integer)
+           :timestamp 'integer :restarts '(satisfies %symbol-list-p))
+  (make-instance 'os-fault
+                 :id (getf data :id) :service (getf data :service)
+                 :reason (getf data :reason) :message (getf data :message)
+                 :exit-code (getf data :exit-code) :timestamp (getf data :timestamp)
+                 :restarts (getf data :restarts)))
+
+(defun %records (decode)
+  (lambda (channel records)
+    (unless (%proper-list-p records)
+      (%protocol-error channel "Expected a list of records"))
+    (mapcar (lambda (record) (funcall decode channel record)) records)))
+
+;;; Public operations
+
+(defun %wire-name (name)
+  ;; Unqualified manifest names belong to the peer's package. Print only the
+  ;; symbol name, even when called from a package unknown to the supervisor.
+  (check-type name (and symbol (not null)))
+  (if (keywordp name) name (make-symbol (symbol-name name))))
+
+(defmethod ping-os-backend ((backend cl-init-backend))
+  (%request backend :ping nil
+            (lambda (channel result)
+              (%fields channel result :pong '(eql t) :protocol-version '(eql 0)
+                       :pid '(integer 1 *) :uptime-seconds '(integer 0 *)))))
+
+(defmethod list-os-services ((backend cl-init-backend))
+  (%request backend :list-services nil (%records #'%service)))
+
 (defmethod list-os-logs ((backend cl-init-backend) &key (limit 50) subsystem)
-  (declare (ignore limit subsystem))
-  nil)
+  (check-type limit (or null (integer 0 *)))
+  (%request backend :recent-logs (list :limit limit :subsystem (and subsystem (%wire-name subsystem)))
+            (%records #'%log-record)))
+
+(defmethod list-os-faults ((backend cl-init-backend))
+  (%request backend :list-faults nil (%records #'%fault)))
 
 (defmethod inspect-os-object ((backend cl-init-backend) kind name)
-  (declare (ignore kind name))
-  nil)
+  (case kind
+    ((:mount :network-link)
+     (inspect-os-object (make-linux-host-backend) kind name))
+    (:service
+     (%request backend :inspect-object (list :kind kind :name (%wire-name name)) #'%service))
+    (:fault
+     (check-type name (integer 1 *))
+     (%request backend :inspect-object (list :kind kind :name name) #'%fault))
+    (otherwise (%unsupported backend :inspect-object))))
+
+(defun %control-service (backend operation name)
+  (%request backend operation (list :name (%wire-name name)) #'%service))
+
+(defmethod start-os-service ((backend cl-init-backend) name)
+  (%control-service backend :start-service name))
+
+(defmethod stop-os-service ((backend cl-init-backend) name)
+  (%control-service backend :stop-service name))
+
+(defmethod restart-os-service ((backend cl-init-backend) name)
+  (%control-service backend :restart-service name))
+
+(defmethod invoke-os-restart ((backend cl-init-backend) fault-id restart)
+  (check-type fault-id (integer 1 *))
+  (check-type restart keyword)
+  (%request backend :invoke-restart (list :fault-id fault-id :restart restart)
+            (lambda (channel result)
+              (%fields channel result :fault-id (list 'eql fault-id)
+                       :action (list 'eql restart) :service '(and symbol (not null))
+                       :state 'keyword))))
+
+(defmethod request-os-power ((backend cl-init-backend) action)
+  ;; In v0 a NIL action silently defaults to :STOP on the server.
+  (check-type action (member :stop :reboot :poweroff :halt :suspend))
+  (%request backend :system-power (list :action action)
+            (lambda (channel result)
+              (%fields channel result :accepted '(eql t) :action (list 'eql action)))))
+
+(defclass cl-init-event-stream (os-event-stream)
+  ((channel :initarg :channel :reader event-channel)
+   (topics :initarg :topics :reader event-topics)))
+
+(defmethod open-os-event-stream ((backend cl-init-backend)
+                                 &key (topics '(:service :log :uevent)))
+  (unless (and (consp topics) (%proper-list-p topics)
+               (subsetp topics '(:service :log :uevent)))
+    (error 'os-backend-error :backend backend :operation :subscribe-events
+                             :type :invalid-topics :message "Expected service, log or uevent topics"))
+  (%request backend :subscribe-events (list :topics topics)
+            (lambda (channel result)
+              (%fields channel result :subscribed '(satisfies %symbol-list-p))
+              (unless (equal topics (getf result :subscribed))
+                (%protocol-error channel "Subscription acknowledgement does not match topics"))
+              (setf (channel-operation channel) :read-event)
+              (make-instance 'cl-init-event-stream :channel channel
+                             :topics (getf result :subscribed)))))
+
+(defmethod read-os-event ((stream cl-init-event-stream) &key (timeout-seconds 0))
+  (check-type timeout-seconds (real 0 *))
+  (let ((channel (event-channel stream))
+        (deadline (when (plusp timeout-seconds) (%deadline timeout-seconds))))
+    ;; After a framing error the next byte may still be part of the bad line.
+    (handler-case
+        (with-socket-errors (channel)
+          (let ((bytes (%read-frame channel deadline)))
+            (when bytes
+              (let ((event (%parse-frame channel bytes)))
+                (%fields channel event :event 'keyword :timestamp 'integer
+                         :topic (cons 'member (event-topics stream)) :data '(satisfies %plist-p))
+                (unless (%present-p event :data)
+                  (%protocol-error channel "Missing event data"))
+                event))))
+      (os-backend-error (failure)
+        (%close-channel channel)
+        (error failure)))))
+
+(defmethod close-os-event-stream ((stream cl-init-event-stream))
+  (let ((channel (event-channel stream)))
+    (with-socket-errors (channel) (%close-channel channel))))

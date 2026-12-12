@@ -55,7 +55,7 @@ if [[ -r /dev/kvm && -w /dev/kvm ]]; then
   KVM_ARGS=(-enable-kvm -cpu host)
 fi
 
-RAM_MB="${LILAC_VM_RAM:-1024}"
+RAM_MB="${LILAC_VM_RAM:-768}"
 echo "[smoke] Booting QEMU minimal image (ram=${RAM_MB}M timeout=${TIMEOUT_SECS}s)..."
 qemu-system-x86_64 \
   "${KVM_ARGS[@]}" \
@@ -99,14 +99,17 @@ echo "[smoke] ping -> $PING_OUT"
 grep -q ":PID 1" <<<"$PING_OUT"
 grep -q ":PID1-P T" <<<"$PING_OUT"
 grep -q ":CGROUP2-P T" <<<"$PING_OUT"
-echo "[smoke] PASS: PID 1 verified over ttyS1 control socket (cgroup2 active)"
+grep -q ":UEVENT-P T" <<<"$PING_OUT"
+echo "[smoke] PASS: PID 1 verified over ttyS1 control socket (cgroup2 + netlink uevent active)"
 
-# 3. Verify :HEARTBEAT is running
+# 3. Verify :HEARTBEAT is running with live cgroup2 memory/pids telemetry
 LIST_OUT="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" list)"
 echo "[smoke] list -> $LIST_OUT"
 grep -q ":NAME :HEARTBEAT" <<<"$LIST_OUT"
 grep -q ":STATE :RUNNING" <<<"$LIST_OUT"
-echo "[smoke] PASS: :HEARTBEAT service running under PID 1"
+grep -q ":MEMORY-BYTES [0-9]" <<<"$LIST_OUT"
+grep -q ":PIDS [1-9]" <<<"$LIST_OUT"
+echo "[smoke] PASS: :HEARTBEAT service running under PID 1 with live cgroup2 telemetry"
 
 # 4. Trigger :CRASH-DEMO, verify pending fault, resolve via :DISABLE-SERVICE
 "$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :start-service :args (:name :crash-demo))' >/dev/null

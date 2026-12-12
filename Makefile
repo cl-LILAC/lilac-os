@@ -1,7 +1,7 @@
 SBCL         ?= sbcl
 LILAC_INIT   ?= ../lilac-init
 
-.PHONY: test check-image-tools stage-minimal image-minimal qemu-serial smoke-qemu-serial image boot-qemu clean
+.PHONY: test check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial image boot-qemu clean
 
 test:
 	$(SBCL) --noinform --non-interactive --load tests/run-tests.lisp
@@ -40,6 +40,9 @@ stage-minimal:
 
 image-minimal: check-image-tools stage-minimal
 	cd image/minimal && mkosi -f build
+
+image-minimal-fresh: check-image-tools stage-minimal
+	cd image/minimal && mkosi -ff build
 
 qemu-serial:
 	./scripts/run-qemu-serial.sh

@@ -5,11 +5,31 @@
    #:os-backend
    #:backend-name
    #:backend-capabilities
+   #:os-backend-error
+   #:os-connection-error
+   #:os-protocol-error
+   #:os-remote-error
+   #:os-error-backend
+   #:os-error-operation
+   #:os-error-type
+   #:os-error-message
+   #:os-error-restarts
+   #:ping-os-backend
    #:list-os-services
    #:list-os-mounts
    #:list-os-network-links
    #:list-os-logs
+   #:list-os-faults
    #:inspect-os-object
+   #:start-os-service
+   #:stop-os-service
+   #:restart-os-service
+   #:invoke-os-restart
+   #:request-os-power
+   #:os-event-stream
+   #:open-os-event-stream
+   #:read-os-event
+   #:close-os-event-stream
    ;; First-class OS domain objects (Presentation-ready)
    #:os-service
    #:os-service-name
@@ -17,6 +37,15 @@
    #:os-service-pid
    #:os-service-dependencies
    #:os-service-description
+   #:os-service-command
+   #:os-service-autostart
+   #:os-service-cgroup
+   #:os-service-cgroup-stats
+   #:os-service-restart-policy
+   #:os-service-restart-count
+   #:os-service-max-restarts
+   #:os-service-exit-status
+   #:os-service-last-fault
    #:os-mount
    #:os-mount-source
    #:os-mount-target
@@ -32,6 +61,15 @@
    #:os-log-level
    #:os-log-subsystem
    #:os-log-message
+   #:os-log-data
+   #:os-fault
+   #:os-fault-id
+   #:os-fault-service
+   #:os-fault-reason
+   #:os-fault-message
+   #:os-fault-exit-code
+   #:os-fault-timestamp
+   #:os-fault-restarts
    ;; Foreign guest apps (Pillar 4)
    #:foreign-guest-app
    #:guest-name
@@ -49,4 +87,6 @@
    #:make-linux-host-backend
    #:cl-init-backend
    #:cl-init-socket-path
+   #:cl-init-timeout-seconds
+   #:cl-init-max-response-bytes
    #:make-cl-init-backend))
