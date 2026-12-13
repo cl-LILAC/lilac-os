@@ -333,6 +333,144 @@
             (otherwise
              (%ctl-parse-error base "Unknown net subcommand ~S" (first args))))))))
 
+(defun %ctl-parse-os (rest base)
+  (unless rest
+    (return-from %ctl-parse-os
+      (%ctl-parse-error base "Usage: os <list|create|activate|confirm|rollback|delete|prune> ...")))
+  (let ((sub (%ctl-to-keyword (first rest)))
+        (tail (rest rest)))
+    (case sub
+      (:list
+       (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
+         (when args
+           (return-from %ctl-parse-os
+             (%ctl-parse-error base "Unexpected arguments for os list: ~{~A~^ ~}" args)))
+         (append base (list :command :os :subcommand :list))))
+      (:create
+       (let ((description nil)
+             (source-subvol nil)
+             (pinned nil)
+             (sexp (getf base :sexp))
+             (pos nil)
+             (cur tail))
+         (loop while cur do
+           (let ((tok (pop cur)))
+             (cond
+               ((string= tok "--sexp")
+                (setf sexp t))
+               ((string= tok "--pinned")
+                (setf pinned t))
+               ((string= tok "--description")
+                (unless cur
+                  (return-from %ctl-parse-os
+                    (%ctl-parse-error base "Missing value for --description")))
+                (setf description (pop cur)))
+               ((string= tok "--source")
+                (unless cur
+                  (return-from %ctl-parse-os
+                    (%ctl-parse-error base "Missing value for --source")))
+                (setf source-subvol (pop cur)))
+               ((and (> (length tok) 0) (char= (char tok 0) #\-))
+                (return-from %ctl-parse-os
+                  (%ctl-parse-error base "Unknown os create option: ~A" tok)))
+               (t (push tok pos)))))
+         (setf pos (nreverse pos))
+         (unless (= (length pos) 1)
+           (return-from %ctl-parse-os
+             (%ctl-parse-error base "Usage: os create <id> [--description TEXT] [--pinned] [--source SUBVOL]")))
+         (let ((opts (copy-list base)))
+           (setf (getf opts :sexp) sexp)
+           (append opts (list :command :os
+                              :subcommand :create
+                              :id (first pos)
+                              :description description
+                              :source-subvol source-subvol
+                              :pinned pinned)))))
+      (:activate
+       (let ((trial t)
+             (max-boots 2)
+             (sexp (getf base :sexp))
+             (pos nil)
+             (cur tail))
+         (loop while cur do
+           (let ((tok (pop cur)))
+             (cond
+               ((string= tok "--sexp")
+                (setf sexp t))
+               ((string= tok "--no-trial")
+                (setf trial nil))
+               ((string= tok "--max-boots")
+                (unless cur
+                  (return-from %ctl-parse-os
+                    (%ctl-parse-error base "Missing value for --max-boots")))
+                (let* ((raw (pop cur))
+                       (val (%ctl-parse-int raw :min 1)))
+                  (unless val
+                    (return-from %ctl-parse-os
+                      (%ctl-parse-error base "Invalid --max-boots ~S (expected positive integer)" raw)))
+                  (setf max-boots val)))
+               ((and (> (length tok) 0) (char= (char tok 0) #\-))
+                (return-from %ctl-parse-os
+                  (%ctl-parse-error base "Unknown os activate option: ~A" tok)))
+               (t (push tok pos)))))
+         (setf pos (nreverse pos))
+         (unless (= (length pos) 1)
+           (return-from %ctl-parse-os
+             (%ctl-parse-error base "Usage: os activate <id> [--no-trial] [--max-boots N]")))
+         (let ((opts (copy-list base)))
+           (setf (getf opts :sexp) sexp)
+           (append opts (list :command :os
+                              :subcommand :activate
+                              :id (first pos)
+                              :trial trial
+                              :max-trial-boots max-boots)))))
+      (:confirm
+       (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
+         (when args
+           (return-from %ctl-parse-os
+             (%ctl-parse-error base "Unexpected arguments for os confirm: ~{~A~^ ~}" args)))
+         (append base (list :command :os :subcommand :confirm))))
+      (:rollback
+       (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
+         (when (> (length args) 1)
+           (return-from %ctl-parse-os
+             (%ctl-parse-error base "Usage: os rollback [id]")))
+         (append base (list :command :os :subcommand :rollback :id (first args)))))
+      (:delete
+       (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
+         (unless (= (length args) 1)
+           (return-from %ctl-parse-os
+             (%ctl-parse-error base "Usage: os delete <id>")))
+         (append base (list :command :os :subcommand :delete :id (first args)))))
+      (:prune
+       (let ((keep 5)
+             (sexp (getf base :sexp))
+             (cur tail))
+         (loop while cur do
+           (let ((tok (pop cur)))
+             (cond
+               ((string= tok "--sexp")
+                (setf sexp t))
+               ((string= tok "--keep")
+                (unless cur
+                  (return-from %ctl-parse-os
+                    (%ctl-parse-error base "Missing value for --keep")))
+                (let* ((raw (pop cur))
+                       (val (%ctl-parse-int raw :min 0)))
+                  (unless val
+                    (return-from %ctl-parse-os
+                      (%ctl-parse-error base "Invalid --keep ~S (expected non-negative integer)" raw)))
+                  (setf keep val)))
+               (t
+                (return-from %ctl-parse-os
+                  (%ctl-parse-error base "Unknown os prune option or argument: ~A" tok))))))
+         (let ((opts (copy-list base)))
+           (setf (getf opts :sexp) sexp)
+           (append opts (list :command :os :subcommand :prune :keep keep)))))
+      (otherwise
+       (%ctl-parse-error base "Unknown os subcommand ~S (expected list, create, activate, confirm, rollback, delete, or prune)"
+                         (first rest))))))
+
 (defun %ctl-parse-power (rest base)
   (multiple-value-bind (args base) (%ctl-extract-trailing-sexp rest base)
     (unless (= (length args) 1)
@@ -418,6 +556,7 @@ Returns a plist describing global socket/format options and the parsed command."
           (:logs       (%ctl-parse-logs tail base))
           (:log-submit (%ctl-parse-log-submit tail base))
           (:gen        (%ctl-parse-gen tail base))
+          (:os         (%ctl-parse-os tail base))
           (:mounts     (%ctl-parse-no-arg-command :mounts tail base))
           (:net        (%ctl-parse-net tail base))
           (:providers  (%ctl-parse-no-arg-command :providers tail base))
@@ -507,6 +646,18 @@ Returns a plist describing global socket/format options and the parsed command."
            :capabilities (os-host-provider-capabilities obj)
            :healthy-p (os-host-provider-healthy-p obj)
            :details (os-host-provider-details obj)))
+    (os-snapshot
+     (list :id (os-snapshot-id obj)
+           :subvol (os-snapshot-subvol obj)
+           :status (os-snapshot-status obj)
+           :active-p (os-snapshot-active-p obj)
+           :known-good-p (os-snapshot-known-good-p obj)
+           :trial-p (os-snapshot-trial-p obj)
+           :unhealthy-p (os-snapshot-unhealthy-p obj)
+           :pinned-p (os-snapshot-pinned-p obj)
+           :description (os-snapshot-description obj)
+           :created-at (os-snapshot-created-at obj)
+           :metadata (os-snapshot-metadata obj)))
     (cons
      (cons (%ctl-to-sexp (car obj))
            (%ctl-to-sexp (cdr obj))))
@@ -585,6 +736,13 @@ Returns a plist describing global socket/format options and the parsed command."
   (format stream "  gen activate <slot> <id> [--no-trial] [--grace SECS] [--max-failures N]~%")
   (format stream "  gen rollback <slot> [id]~%")
   (format stream "  gen confirm <slot>~%")
+  (format stream "  os list~%")
+  (format stream "  os create <id> [--description TEXT] [--pinned]~%")
+  (format stream "  os activate <id> [--no-trial] [--max-boots N]~%")
+  (format stream "  os confirm~%")
+  (format stream "  os rollback [id]~%")
+  (format stream "  os delete <id>~%")
+  (format stream "  os prune [--keep N]~%")
   (format stream "  mounts~%")
   (format stream "  net [status|links|routes|dns|up <iface>|down <iface>|dhcp <iface>|set-dns <ip>...]~%")
   (format stream "  providers~%")
@@ -687,6 +845,22 @@ Returns a plist describing global socket/format options and the parsed command."
                        (%ctl-str (os-generation-status g))
                        (%ctl-str (os-generation-description g) "")))
                gens))))
+
+(defun %ctl-print-snapshots-table (snapshots stream)
+  (if (null snapshots)
+      (format stream "No OS snapshots found.~%")
+      (%ctl-print-table
+       stream
+       '("ID" "SUBVOL" "ACTIVE" "STATUS" "PINNED" "CREATED" "DESCRIPTION")
+       (mapcar (lambda (s)
+                 (list (%ctl-str (os-snapshot-id s))
+                       (%ctl-str (os-snapshot-subvol s))
+                       (if (os-snapshot-active-p s) "*" "")
+                       (%ctl-str (os-snapshot-status s))
+                       (if (os-snapshot-pinned-p s) "yes" "")
+                       (%ctl-format-timestamp (os-snapshot-created-at s))
+                       (%ctl-str (os-snapshot-description s) "")))
+               snapshots))))
 
 (defun %ctl-print-mounts-table (mounts stream)
   (if (null mounts)
@@ -969,6 +1143,63 @@ output to STREAM. Returns (values structured-result exit-code)."
                               (%ctl-str (os-generation-slot gen))
                               (os-generation-id gen)
                               (%ctl-str (os-generation-status gen)))))))))
+
+        (:os
+         (ecase sub
+           (:list
+            (let ((snaps (list-os-snapshots backend)))
+              (emit snaps (lambda () (%ctl-print-snapshots-table snaps stream)))))
+           (:create
+            (let ((snap (create-os-snapshot backend
+                                            (getf parsed-opts :id)
+                                            :description (getf parsed-opts :description)
+                                            :source-subvol (getf parsed-opts :source-subvol)
+                                            :pinned (getf parsed-opts :pinned))))
+              (emit snap
+                    (lambda ()
+                      (format stream "Created OS snapshot ~A (~A~@[, pinned~])~%"
+                              (os-snapshot-id snap)
+                              (os-snapshot-subvol snap)
+                              (os-snapshot-pinned-p snap))))))
+           (:activate
+            (let ((snap (activate-os-snapshot backend
+                                              (getf parsed-opts :id)
+                                              :trial (getf parsed-opts :trial)
+                                              :max-trial-boots (getf parsed-opts :max-trial-boots))))
+              (emit snap
+                    (lambda ()
+                      (format stream "Activated OS snapshot ~A (subvol: ~A, status: ~A)~%"
+                              (os-snapshot-id snap)
+                              (os-snapshot-subvol snap)
+                              (%ctl-str (os-snapshot-status snap)))))))
+           (:confirm
+            (let ((snap (confirm-os-snapshot-healthy backend)))
+              (emit snap
+                    (lambda ()
+                      (format stream "Confirmed OS snapshot ~A healthy (status: ~A)~%"
+                              (os-snapshot-id snap)
+                              (%ctl-str (os-snapshot-status snap)))))))
+           (:rollback
+            (let ((res (rollback-os-snapshot backend :id (getf parsed-opts :id))))
+              (emit res
+                    (lambda ()
+                      (format stream "Staged OS rollback: ~A -> ~A~%"
+                              (%ctl-str (getf res :from))
+                              (%ctl-str (getf res :to)))))))
+           (:delete
+            (let ((res (delete-os-snapshot backend (getf parsed-opts :id))))
+              (emit res
+                    (lambda ()
+                      (format stream "Deleted OS snapshot ~A~%"
+                              (%ctl-str (getf res :id)))))))
+           (:prune
+            (let ((deleted (prune-os-snapshots backend :keep (getf parsed-opts :keep))))
+              (emit deleted
+                    (lambda ()
+                      (if deleted
+                          (format stream "Pruned ~D OS snapshot(s): ~{~A~^, ~}~%"
+                                  (length deleted) deleted)
+                          (format stream "No OS snapshots pruned.~%"))))))))
 
         (:mounts
          (let ((mounts (list-os-mounts backend)))

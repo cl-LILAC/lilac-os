@@ -970,6 +970,146 @@
                                       :search-domains search-domains
                                       :source :mock)))
 
+;; Mock Gear-2 OS snapshot provider for live hostd <-> hostd-backend <-> system <-> lilac-ctl tests
+(defclass mock-snapshot-provider (snapshot-provider)
+  ((entries      :initform (list (list :id "os-001"
+                                       :subvol "@root"
+                                       :description "Initial LILAC OS installation"
+                                       :created-at 1000
+                                       :pinned nil
+                                       :metadata '(:profile :minimal)))
+                 :accessor mock-snap-entries)
+   (active-id    :initform "os-001" :accessor mock-snap-active)
+   (known-good   :initform "os-001" :accessor mock-snap-known-good)
+   (trial-id     :initform nil      :accessor mock-snap-trial)
+   (unhealthy    :initform nil      :accessor mock-snap-unhealthy)
+   (next-ts      :initform 2000     :accessor mock-snap-next-ts))
+  (:default-initargs :name :mock-snapshot :domain :snapshot))
+
+(defmethod provider-capabilities ((p mock-snapshot-provider))
+  '(:os-snapshots :os-snapshot-create :os-snapshot-delete
+    :os-snapshot-activate :os-snapshot-rollback :os-snapshot-prune))
+
+(defun %mock-snap->obj (p entry)
+  (let* ((id (getf entry :id))
+         (active-p (and (mock-snap-active p) (string= id (mock-snap-active p))))
+         (known-good-p (and (mock-snap-known-good p) (string= id (mock-snap-known-good p))))
+         (trial-p (and (mock-snap-trial p) (string= id (mock-snap-trial p))))
+         (unhealthy-p (and (member id (mock-snap-unhealthy p) :test #'string=) t))
+         (pinned-p (and (getf entry :pinned) t))
+         (status (cond
+                   (trial-p :trial)
+                   (unhealthy-p :unhealthy)
+                   (known-good-p :known-good)
+                   (t :available))))
+    (make-instance 'os-snapshot
+                   :id id
+                   :subvol (getf entry :subvol)
+                   :status status
+                   :active-p active-p
+                   :known-good-p known-good-p
+                   :trial-p trial-p
+                   :unhealthy-p unhealthy-p
+                   :pinned-p pinned-p
+                   :description (or (getf entry :description) "")
+                   :created-at (getf entry :created-at)
+                   :metadata (getf entry :metadata))))
+
+(defmethod provider-list-snapshots ((p mock-snapshot-provider))
+  (sort (mapcar (lambda (e) (%mock-snap->obj p e)) (mock-snap-entries p))
+        (lambda (a b)
+          (let ((ta (or (os-snapshot-created-at a) 0))
+                (tb (or (os-snapshot-created-at b) 0)))
+            (or (< ta tb)
+                (and (= ta tb) (string< (os-snapshot-id a) (os-snapshot-id b))))))))
+
+(defmethod provider-create-snapshot ((p mock-snapshot-provider) id
+                                     &key description source-subvol pinned)
+  (declare (ignore source-subvol))
+  (when (find id (mock-snap-entries p) :key (lambda (e) (getf e :id)) :test #'string=)
+    (error "OS snapshot ~A already exists" id))
+  (let ((entry (list :id id
+                     :subvol (format nil "@snapshots/~A" id)
+                     :description (or description "")
+                     :created-at (incf (mock-snap-next-ts p) 10)
+                     :pinned (not (null pinned))
+                     :metadata nil)))
+    (setf (mock-snap-entries p) (append (mock-snap-entries p) (list entry)))
+    (%mock-snap->obj p entry)))
+
+(defmethod provider-activate-snapshot ((p mock-snapshot-provider) id
+                                       &key (trial t) (max-trial-boots 2))
+  (declare (ignore max-trial-boots))
+  (let ((entry (find id (mock-snap-entries p) :key (lambda (e) (getf e :id)) :test #'string=)))
+    (unless entry
+      (error "OS snapshot ~A not found" id))
+    (setf (mock-snap-active p) id
+          (mock-snap-trial p) (if trial id nil)
+          (mock-snap-unhealthy p) (remove id (mock-snap-unhealthy p) :test #'string=))
+    (unless trial
+      (setf (mock-snap-known-good p) id))
+    (%mock-snap->obj p entry)))
+
+(defmethod provider-confirm-snapshot ((p mock-snapshot-provider))
+  (let* ((id (mock-snap-active p))
+         (entry (and id (find id (mock-snap-entries p)
+                              :key (lambda (e) (getf e :id)) :test #'string=))))
+    (unless entry
+      (error "No active OS snapshot to confirm"))
+    (setf (mock-snap-known-good p) id
+          (mock-snap-trial p) nil
+          (mock-snap-unhealthy p) (remove id (mock-snap-unhealthy p) :test #'string=))
+    (%mock-snap->obj p entry)))
+
+(defmethod provider-rollback-snapshot ((p mock-snapshot-provider) &key id)
+  (let ((old (mock-snap-active p))
+        (target (or id (mock-snap-known-good p))))
+    (unless (and target
+                 (find target (mock-snap-entries p)
+                       :key (lambda (e) (getf e :id)) :test #'string=))
+      (error "Rollback target ~A not found" target))
+    (setf (mock-snap-active p) target
+          (mock-snap-trial p) nil)
+    (list :slot :os :from old :to target :rolled-back t)))
+
+(defmethod provider-delete-snapshot ((p mock-snapshot-provider) id)
+  (let ((entry (find id (mock-snap-entries p) :key (lambda (e) (getf e :id)) :test #'string=)))
+    (unless entry
+      (error "OS snapshot ~A not found" id))
+    (when (or (and (mock-snap-active p) (string= id (mock-snap-active p)))
+              (and (mock-snap-known-good p) (string= id (mock-snap-known-good p)))
+              (and (mock-snap-trial p) (string= id (mock-snap-trial p)))
+              (getf entry :pinned)
+              (string= (getf entry :subvol) "@root"))
+      (error "Refusing to delete protected OS snapshot ~A" id))
+    (setf (mock-snap-entries p)
+          (remove id (mock-snap-entries p) :key (lambda (e) (getf e :id)) :test #'string=)
+          (mock-snap-unhealthy p)
+          (remove id (mock-snap-unhealthy p) :test #'string=))
+    (list :deleted t :id id)))
+
+(defmethod provider-prune-snapshots ((p mock-snapshot-provider) &key (keep 5))
+  (let* ((all (provider-list-snapshots p))
+         (candidates (remove-if (lambda (s)
+                                  (or (os-snapshot-active-p s)
+                                      (os-snapshot-known-good-p s)
+                                      (os-snapshot-trial-p s)
+                                      (os-snapshot-pinned-p s)
+                                      (string= (os-snapshot-subvol s) "@root")))
+                                all))
+         (newest-first (sort candidates
+                             (lambda (a b)
+                               (let ((ta (or (os-snapshot-created-at a) 0))
+                                     (tb (or (os-snapshot-created-at b) 0)))
+                                 (or (> ta tb)
+                                     (and (= ta tb) (string> (os-snapshot-id a) (os-snapshot-id b))))))))
+         (to-del (reverse (nthcdr keep newest-first)))
+         (deleted nil))
+    (dolist (s to-del)
+      (provider-delete-snapshot p (os-snapshot-id s))
+      (push (os-snapshot-id s) deleted))
+    (nreverse deleted)))
+
 (defun test-hostd-system-and-ctl (directory)
   ;; Pure network parser & validator checks
   (check "valid-interface-name-p accepts real interface names and rejects traversal/shell chars"
@@ -1000,18 +1140,94 @@
                 (eql 100 (os-network-route-metric (first routes)))
                 (string= "10.0.2.0/24" (os-network-route-destination (second routes))))))
   (let* ((resolv-path (format nil "~A/resolv.conf" directory))
-         (lp (make-linux-network-provider :resolv-conf-path resolv-path :auto-dhcp nil)))
-    (provider-set-dns lp '("1.1.1.1" "9.9.9.9") :search-domains '("watson.lan"))
-    (let ((dns (provider-get-dns lp)))
-      (check "linux-network-provider atomically writes and re-reads resolv.conf"
-             (and (equal '("1.1.1.1" "9.9.9.9") (os-dns-nameservers dns))
-                  (equal '("watson.lan") (os-dns-search-domains dns))))))
+         (net-cfg-path (format nil "~A/network.sexp" directory))
+         (evil-cfg-path (format nil "~A/evil-network.sexp" directory))
+         (lp (make-linux-network-provider :resolv-conf-path resolv-path
+                                          :config-path net-cfg-path
+                                          :auto-dhcp nil)))
+    (unwind-protect
+         (progn
+           (provider-set-dns lp '("1.1.1.1" "9.9.9.9") :search-domains '("watson.lan"))
+           (let ((dns (provider-get-dns lp)))
+             (check "linux-network-provider atomically writes and re-reads resolv.conf"
+                    (and (equal '("1.1.1.1" "9.9.9.9") (os-dns-nameservers dns))
+                         (equal '("watson.lan") (os-dns-search-domains dns)))))
+           (write-text net-cfg-path
+                       (format nil "; Static network config~%~
+                                    (:mode :static :interface \"eth0\" :address \"10.42.0.10/24\" ~
+                                     :gateway \"10.42.0.1\" :dns (\"1.1.1.1\") :search-domains (\"lilac.lan\"))~%"))
+           (let ((cfg (cl-lblm::%read-network-config net-cfg-path))
+                 (health (provider-health lp)))
+             (check "linux-network-provider parses persistent static network.sexp cleanly"
+                    (and (eq :static (getf cfg :mode))
+                         (string= "eth0" (getf cfg :interface))
+                         (string= "10.42.0.10/24" (getf cfg :address))
+                         (string= "10.42.0.1" (getf cfg :gateway))
+                         (equal '("1.1.1.1") (getf cfg :dns))
+                         (equal '("lilac.lan") (getf cfg :search-domains))
+                         (string= net-cfg-path (getf (getf health :details) :config-path)))))
+           (setf *evaluated* nil)
+           (write-text evil-cfg-path
+                       "(:mode :static :interface #.(setf cl-lblm-tests::*evaluated* t))")
+           (check "network.sexp reader rejects #.(...) read-eval and missing files safely"
+                  (and (null (cl-lblm::%read-network-config evil-cfg-path))
+                       (not *evaluated*)
+                       (null (cl-lblm::%read-network-config (format nil "~A/absent.sexp" directory))))))
+      (when (probe-file net-cfg-path) (delete-file net-cfg-path))
+      (when (probe-file evil-cfg-path) (delete-file evil-cfg-path))))
 
-  ;; Live hostd-server <-> hostd-backend + lilac-system-backend + lilac-ctl
+  ;; btrfs-snapshot-provider pure ledger & default hostd-server registration checks
+  (let* ((os-gens-dir (format nil "~A/os-generations" directory))
+         (bp (make-btrfs-snapshot-provider :generations-dir os-gens-dir :root-device nil))
+         (default-srv (make-hostd-server :socket-path (format nil "~A/default-unused.sock" directory)
+                                         :auto-dhcp nil)))
+    (unwind-protect
+         (progn
+           (check "default hostd-server registers both linux-network and btrfs-snapshot providers"
+                  (let ((names (mapcar #'provider-name (list-registered-host-providers default-srv))))
+                    (and (member :linux-network names)
+                         (member :btrfs-snapshot names))))
+           (check "btrfs-snapshot-provider health is always safe even without btrfs root"
+                  (let ((h (provider-health bp)))
+                    (and (getf h :healthy-p)
+                         (listp (getf h :details)))))
+           ;; Seed os-001 + os-002 descriptors & state.sexp on disk and verify pure ledger ops
+           (write-text (format nil "~A/os-001/generation.sexp" os-gens-dir)
+                       "(:id \"os-001\" :subvol \"@root\" :description \"Baseline\" :created-at 100 :pinned nil :metadata (:profile :minimal))")
+           (write-text (format nil "~A/os-002/generation.sexp" os-gens-dir)
+                       "(:id \"os-002\" :subvol \"@snapshots/os-002\" :description \"Upgrade\" :created-at 200 :pinned t :metadata nil)")
+           (write-text (format nil "~A/state.sexp" os-gens-dir)
+                       "(:slot :os :active \"os-001\" :known-good \"os-001\" :trial nil :trial-boot-attempts 0 :max-trial-boots 2 :unhealthy nil :last-rollback nil)")
+           (let ((snaps (provider-list-snapshots bp)))
+             (check "btrfs-snapshot-provider lists and hydrates os-generations from disk"
+                    (and (= 2 (length snaps))
+                         (equal '("os-001" "os-002") (mapcar #'os-snapshot-id snaps))
+                         (os-snapshot-active-p (first snaps))
+                         (os-snapshot-known-good-p (first snaps))
+                         (os-snapshot-pinned-p (second snaps)))))
+           (let ((act (provider-activate-snapshot bp "os-002" :trial t :max-trial-boots 3)))
+             (check "btrfs-snapshot-provider activate writes trial state atomically"
+                    (and (eq :trial (os-snapshot-status act))
+                         (os-snapshot-active-p act)
+                         (os-snapshot-trial-p act))))
+           (let ((rb (provider-rollback-snapshot bp)))
+             (check "btrfs-snapshot-provider rollback stages return to known-good"
+                    (and (eq :os (getf rb :slot))
+                         (string= "os-002" (getf rb :from))
+                         (string= "os-001" (getf rb :to))
+                         (getf rb :rolled-back))))
+           (check "btrfs-snapshot-provider refuses deletion of active, pinned, or @root snapshots"
+                  (and (signals error (provider-delete-snapshot bp "os-001"))
+                       (signals error (provider-delete-snapshot bp "os-002")))))
+      (when (probe-file os-gens-dir)
+        (sb-ext:delete-directory (format nil "~A/" os-gens-dir) :recursive t))))
+
+  ;; Live hostd-server <-> hostd-backend + lilac-system-backend + lilac-ctl (network + snapshots)
   (let* ((hostd-sock (format nil "~A/hostd.sock" directory))
          (missing-sock (format nil "~A/missing.sock" directory))
-         (mock (make-instance 'mock-network-provider))
-         (srv (make-hostd-server :socket-path hostd-sock :providers (list mock)))
+         (mock-net (make-instance 'mock-network-provider))
+         (mock-snap (make-instance 'mock-snapshot-provider))
+         (srv (make-hostd-server :socket-path hostd-sock :providers (list mock-net mock-snap)))
          (srv-thread nil))
     (unwind-protect
          (progn
@@ -1019,14 +1235,15 @@
            (setf srv-thread (sb-thread:make-thread (lambda () (run-hostd srv))
                                                    :name "test-hostd"))
            (let ((hc (make-hostd-backend :socket-path hostd-sock :timeout-seconds 5.0)))
-             (check "hostd-backend :ping reports live lilac-hostd"
+             (check "hostd-backend :ping reports live lilac-hostd with network and snapshot providers"
                     (let ((p (ping-os-backend hc)))
-                      (and (getf p :pong) (equal '(:mock-net) (getf p :providers)))))
-             (check "hostd-backend :list-providers reports registered mock network provider"
+                      (and (getf p :pong) (equal '(:mock-net :mock-snapshot) (getf p :providers)))))
+             (check "hostd-backend :list-providers reports registered mock network and snapshot providers"
                     (let ((provs (list-os-host-providers hc)))
-                      (and (= 1 (length provs))
-                           (eq :network (os-host-provider-domain (first provs)))
-                           (os-host-provider-healthy-p (first provs)))))
+                      (and (= 2 (length provs))
+                           (find :network provs :key #'os-host-provider-domain)
+                           (find :snapshot provs :key #'os-host-provider-domain)
+                           (every #'os-host-provider-healthy-p provs))))
              (check "hostd-backend :net-dhcp configures link and route via pluggable provider"
                     (let ((res (request-os-network-dhcp hc "eth0"))
                           (links (list-os-network-links hc))
@@ -1053,7 +1270,7 @@
                            (getf (getf p :host) :ok)))
                (check "lilac-system-backend routes mounts to fallback and network/providers to hostd"
                       (and (listp (list-os-mounts sys))
-                           (= 1 (length (list-os-host-providers sys)))
+                           (= 2 (length (list-os-host-providers sys)))
                            (= 1 (length (list-os-network-routes sys)))))
                ;; Test offline hostd fallback to linux-host-backend for links
                (let ((sys-fb (make-lilac-system-backend :init-backend nil
@@ -1062,6 +1279,116 @@
                  (check "lilac-system-backend falls back to linux-host for links when hostd offline"
                         (not (null (find "lo" (list-os-network-links sys-fb)
                                          :key #'os-network-link-name :test #'string=)))))
+               ;; Gear-2 OS Snapshot full lifecycle via lilac-system-backend & lilac-ctl os
+               (check "unsafe OS snapshot IDs are refused client-side before hitting hostd"
+                      (and (signals os-backend-error (create-os-snapshot sys "../evil"))
+                           (signals os-backend-error (activate-os-snapshot sys "a/b"))
+                           (signals os-backend-error (delete-os-snapshot sys ""))))
+               (let ((init-snaps (list-os-snapshots sys)))
+                 (check "list-os-snapshots returns initial os-001 through hostd -> system backend"
+                        (and (= 1 (length init-snaps))
+                             (typep (first init-snaps) 'os-snapshot)
+                             (string= "os-001" (os-snapshot-id (first init-snaps)))
+                             (os-snapshot-active-p (first init-snaps))
+                             (os-snapshot-known-good-p (first init-snaps)))))
+               ;; lilac-ctl os create (normal + pinned)
+               (let ((out (make-string-output-stream)))
+                 (multiple-value-bind (res rc)
+                     (execute-ctl-command sys
+                                          (parse-ctl-args '("--sexp" "os" "create" "os-002"
+                                                            "--description" "Pre-upgrade"))
+                                          :stream out)
+                   (declare (ignore res))
+                   (let* ((*read-eval* nil)
+                          (form (read-from-string (get-output-stream-string out))))
+                     (check "lilac-ctl --sexp os create creates snapshot and emits readable plist"
+                            (and (zerop rc)
+                                 (string= "os-002" (getf form :id))
+                                 (string= "@snapshots/os-002" (getf form :subvol))
+                                 (string= "Pre-upgrade" (getf form :description))
+                                 (eq :available (getf form :status)))))))
+               (create-os-snapshot sys "os-003" :description "Pinned release" :pinned t)
+               (create-os-snapshot sys "os-004" :description "Scratch old")
+               (create-os-snapshot sys "os-005" :description "Scratch newer")
+               ;; lilac-ctl os activate (trial) -> rollback -> activate -> confirm
+               (let ((out (make-string-output-stream)))
+                 (multiple-value-bind (res rc)
+                     (execute-ctl-command sys
+                                          (parse-ctl-args '("--sexp" "os" "activate" "os-002" "--max-boots" "3"))
+                                          :stream out)
+                   (declare (ignore res))
+                   (let* ((*read-eval* nil)
+                          (form (read-from-string (get-output-stream-string out))))
+                     (check "lilac-ctl --sexp os activate stages trial OS snapshot"
+                            (and (zerop rc)
+                                 (string= "os-002" (getf form :id))
+                                 (getf form :active-p)
+                                 (getf form :trial-p)
+                                 (eq :trial (getf form :status)))))))
+               (let ((out (make-string-output-stream)))
+                 (multiple-value-bind (res rc)
+                     (execute-ctl-command sys (parse-ctl-args '("--sexp" "os" "rollback")) :stream out)
+                   (declare (ignore res))
+                   (let* ((*read-eval* nil)
+                          (form (read-from-string (get-output-stream-string out))))
+                     (check "lilac-ctl --sexp os rollback returns to known-good os-001"
+                            (and (zerop rc)
+                                 (eq :os (getf form :slot))
+                                 (string= "os-002" (getf form :from))
+                                 (string= "os-001" (getf form :to))
+                                 (getf form :rolled-back))))))
+               (activate-os-snapshot sys "os-002" :trial t)
+               (let ((out (make-string-output-stream)))
+                 (multiple-value-bind (res rc)
+                     (execute-ctl-command sys (parse-ctl-args '("--sexp" "os" "confirm")) :stream out)
+                   (declare (ignore res))
+                   (let* ((*read-eval* nil)
+                          (form (read-from-string (get-output-stream-string out))))
+                     (check "lilac-ctl --sexp os confirm promotes active trial snapshot to known-good"
+                            (and (zerop rc)
+                                 (string= "os-002" (getf form :id))
+                                 (getf form :known-good-p)
+                                 (not (getf form :trial-p))
+                                 (eq :known-good (getf form :status)))))))
+               ;; Refusal to delete active/known-good or pinned snapshot
+               (check "delete-os-snapshot refuses active/known-good and pinned snapshots over RPC"
+                      (and (signals os-remote-error (delete-os-snapshot sys "os-002"))
+                           (signals os-remote-error (delete-os-snapshot sys "os-003"))
+                           (signals os-remote-error (delete-os-snapshot sys "os-001"))))
+               ;; Prune --keep 1 deletes os-004, retains os-001 (@root), os-002 (active/good), os-003 (pinned), os-005 (newest 1)
+               (let ((out (make-string-output-stream)))
+                 (multiple-value-bind (res rc)
+                     (execute-ctl-command sys (parse-ctl-args '("--sexp" "os" "prune" "--keep" "1")) :stream out)
+                   (declare (ignore res))
+                   (let* ((*read-eval* nil)
+                          (form (read-from-string (get-output-stream-string out))))
+                     (check "lilac-ctl --sexp os prune keeps active/known-good/pinned/@root + newest keep"
+                            (and (zerop rc)
+                                 (equal '("os-004") form)
+                                 (equal '("os-001" "os-002" "os-003" "os-005")
+                                        (mapcar #'os-snapshot-id (list-os-snapshots sys))))))))
+               ;; Explicit delete of unpinned inactive os-005 via lilac-ctl
+               (let ((out (make-string-output-stream)))
+                 (multiple-value-bind (res rc)
+                     (execute-ctl-command sys (parse-ctl-args '("--sexp" "os" "delete" "os-005")) :stream out)
+                   (declare (ignore res))
+                   (let* ((*read-eval* nil)
+                          (form (read-from-string (get-output-stream-string out))))
+                     (check "lilac-ctl --sexp os delete removes unpinned inactive snapshot"
+                            (and (zerop rc)
+                                 (getf form :deleted)
+                                 (string= "os-005" (getf form :id)))))))
+               ;; Human-readable lilac-ctl os list table
+               (let ((out (make-string-output-stream)))
+                 (multiple-value-bind (res rc)
+                     (execute-ctl-command sys (parse-ctl-args '("os" "list")) :stream out)
+                   (declare (ignore res))
+                   (let ((txt (get-output-stream-string out)))
+                     (check "lilac-ctl os list renders human table with SUBVOL, STATUS, PINNED"
+                            (and (zerop rc)
+                                 (search "SUBVOL" txt)
+                                 (search "os-002" txt)
+                                 (search "@snapshots/os-003" txt))))))
                ;; lilac-ctl CLI parser & execution (human + --sexp)
                (let ((parsed (parse-ctl-args '("--sexp" "net" "links"))))
                  (check "parse-ctl-args parses global --sexp and net subcommand"

@@ -42,7 +42,7 @@
 
 (defmethod backend-capabilities ((backend hostd-backend))
   '(:host-providers :network-links :network-routes :network-dns
-    :network-control :network-dhcp))
+    :network-control :network-dhcp :os-snapshots))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Transport, framing, and strict safe s-expression decoding
@@ -292,6 +292,52 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
                  :search-domains (getf plist :search-domains)
                  :source (getf plist :source)))
 
+(defun %hydrate-os-snapshot (backend op plist)
+  (%hostd-validate-fields backend op plist
+                          :id 'string
+                          :subvol 'string
+                          :status '(member :trial :unhealthy :known-good :available)
+                          :active-p 'boolean
+                          :known-good-p 'boolean
+                          :trial-p 'boolean
+                          :unhealthy-p 'boolean
+                          :pinned-p 'boolean
+                          :description '(or null string)
+                          :created-at '(or null (integer 0 *))
+                          :metadata '(satisfies %plist-p))
+  (let* ((id (getf plist :id))
+         (subvol (getf plist :subvol))
+         (status (getf plist :status))
+         (known-good-p (getf plist :known-good-p))
+         (trial-p (getf plist :trial-p))
+         (unhealthy-p (getf plist :unhealthy-p))
+         (expected-status (cond
+                            (trial-p :trial)
+                            (unhealthy-p :unhealthy)
+                            (known-good-p :known-good)
+                            (t :available))))
+    (unless (%valid-snapshot-id-p id)
+      (error 'os-protocol-error :backend backend :operation op
+                                :message (format nil "Unsafe OS snapshot id ~S" id)))
+    (unless (%valid-snapshot-subvol-p subvol)
+      (error 'os-protocol-error :backend backend :operation op
+                                :message (format nil "Unsafe OS snapshot subvol ~S" subvol)))
+    (unless (eq status expected-status)
+      (error 'os-protocol-error :backend backend :operation op
+                                :message (format nil "Snapshot ~A status ~S contradicts flags" id status)))
+    (make-instance 'os-snapshot
+                   :id id
+                   :subvol subvol
+                   :status status
+                   :active-p (getf plist :active-p)
+                   :known-good-p known-good-p
+                   :trial-p trial-p
+                   :unhealthy-p unhealthy-p
+                   :pinned-p (getf plist :pinned-p)
+                   :description (or (getf plist :description) "")
+                   :created-at (getf plist :created-at)
+                   :metadata (getf plist :metadata))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; OS Backend Protocol Methods
 ;;; ---------------------------------------------------------------------------
@@ -371,6 +417,119 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
                                    (list :nameservers nameservers
                                          :search-domains search-domains))))
 
+(defmethod list-os-snapshots ((backend hostd-backend))
+  (let ((rows (%hostd-rpc backend :os-list nil)))
+    (unless (%proper-list-p rows)
+      (error 'os-protocol-error :backend backend :operation :os-list
+                                :message "Expected list of OS snapshots from lilac-hostd"))
+    (mapcar (lambda (row) (%hydrate-os-snapshot backend :os-list row)) rows)))
+
+(defmethod create-os-snapshot ((backend hostd-backend) id &key description source-subvol pinned)
+  (unless (%valid-snapshot-id-p id)
+    (error 'os-backend-error :backend backend :operation :os-create
+                             :type :invalid-args
+                             :message (format nil "Invalid OS snapshot id ~S" id)))
+  (unless (typep description '(or null string))
+    (error 'os-backend-error :backend backend :operation :os-create
+                             :type :invalid-args
+                             :message "Snapshot DESCRIPTION must be a string or NIL"))
+  (when (and source-subvol (not (%valid-snapshot-subvol-p source-subvol)))
+    (error 'os-backend-error :backend backend :operation :os-create
+                             :type :invalid-args
+                             :message (format nil "Invalid OS snapshot source-subvol ~S" source-subvol)))
+  (let ((snap (%hydrate-os-snapshot
+               backend :os-create
+               (%hostd-rpc backend :os-create
+                           (list :id id
+                                 :description description
+                                 :source-subvol source-subvol
+                                 :pinned (and pinned t))))))
+    (unless (string= (os-snapshot-id snap) id)
+      (error 'os-protocol-error :backend backend :operation :os-create
+                                :message (format nil "Created snapshot id ~S does not match requested ~S"
+                                                 (os-snapshot-id snap) id)))
+    snap))
+
+(defmethod delete-os-snapshot ((backend hostd-backend) id)
+  (unless (%valid-snapshot-id-p id)
+    (error 'os-backend-error :backend backend :operation :os-delete
+                             :type :invalid-args
+                             :message (format nil "Invalid OS snapshot id ~S" id)))
+  (let ((res (%hostd-rpc backend :os-delete (list :id id))))
+    (%hostd-validate-fields backend :os-delete res
+                            :deleted '(eql t)
+                            :id 'string)
+    (unless (string= (getf res :id) id)
+      (error 'os-protocol-error :backend backend :operation :os-delete
+                                :message (format nil "Deleted snapshot id ~S does not match requested ~S"
+                                                 (getf res :id) id)))
+    res))
+
+(defmethod activate-os-snapshot ((backend hostd-backend) id &key (trial t) (max-trial-boots 2))
+  (unless (%valid-snapshot-id-p id)
+    (error 'os-backend-error :backend backend :operation :os-activate
+                             :type :invalid-args
+                             :message (format nil "Invalid OS snapshot id ~S" id)))
+  (unless (typep trial 'boolean)
+    (error 'os-backend-error :backend backend :operation :os-activate
+                             :type :invalid-args
+                             :message "TRIAL must be a boolean"))
+  (unless (or (null max-trial-boots) (typep max-trial-boots '(integer 1 *)))
+    (error 'os-backend-error :backend backend :operation :os-activate
+                             :type :invalid-args
+                             :message "MAX-TRIAL-BOOTS must be a positive integer"))
+  (let ((snap (%hydrate-os-snapshot
+               backend :os-activate
+               (%hostd-rpc backend :os-activate
+                           (list :id id
+                                 :trial (and trial t)
+                                 :max-trial-boots (or max-trial-boots 2))))))
+    (unless (and (string= (os-snapshot-id snap) id)
+                 (os-snapshot-active-p snap))
+      (error 'os-protocol-error :backend backend :operation :os-activate
+                                :message (format nil "Activation reply did not activate ~A" id)))
+    snap))
+
+(defmethod confirm-os-snapshot-healthy ((backend hostd-backend))
+  (let ((snap (%hydrate-os-snapshot backend :os-confirm (%hostd-rpc backend :os-confirm nil))))
+    (unless (and (os-snapshot-known-good-p snap)
+                 (not (os-snapshot-trial-p snap)))
+      (error 'os-protocol-error :backend backend :operation :os-confirm
+                                :message "Confirmation reply did not promote snapshot to known-good"))
+    snap))
+
+(defmethod rollback-os-snapshot ((backend hostd-backend) &key id)
+  (when (and id (not (%valid-snapshot-id-p id)))
+    (error 'os-backend-error :backend backend :operation :os-rollback
+                             :type :invalid-args
+                             :message (format nil "Invalid OS snapshot id ~S" id)))
+  (let ((res (%hostd-rpc backend :os-rollback (list :id id))))
+    (%hostd-validate-fields backend :os-rollback res
+                            :slot '(eql :os)
+                            :from '(or null string)
+                            :to 'string
+                            :rolled-back '(eql t))
+    (unless (%valid-snapshot-id-p (getf res :to))
+      (error 'os-protocol-error :backend backend :operation :os-rollback
+                                :message (format nil "Unsafe rollback target id ~S" (getf res :to))))
+    (when (and id (string/= (getf res :to) id))
+      (error 'os-protocol-error :backend backend :operation :os-rollback
+                                :message (format nil "Rollback target ~S does not match requested ~S"
+                                                 (getf res :to) id)))
+    res))
+
+(defmethod prune-os-snapshots ((backend hostd-backend) &key (keep 5))
+  (unless (typep keep '(integer 0 *))
+    (error 'os-backend-error :backend backend :operation :os-prune
+                             :type :invalid-args
+                             :message "KEEP must be a non-negative integer"))
+  (let ((res (%hostd-rpc backend :os-prune (list :keep keep))))
+    (unless (and (%string-list-p res)
+                 (every #'%valid-snapshot-id-p res))
+      (error 'os-protocol-error :backend backend :operation :os-prune
+                                :message "Expected list of valid deleted snapshot IDs from lilac-hostd"))
+    res))
+
 (defmethod inspect-os-object ((backend hostd-backend) kind name)
   (case kind
     (:network-link
@@ -382,4 +541,8 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
            :key #'os-host-provider-name :test #'eq))
     (:dns
      (os-network-dns backend))
+    ((:snapshot :os-snapshot)
+     (when (stringp name)
+       (find name (list-os-snapshots backend)
+             :key #'os-snapshot-id :test #'string=)))
     (otherwise nil)))

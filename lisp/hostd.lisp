@@ -66,21 +66,28 @@
                             (providers nil providers-supplied-p)
                             (sys-net-dir "/sys/class/net")
                             (resolv-conf-path "/etc/resolv.conf")
+                            (network-config-path "/etc/lilac/network.sexp")
+                            (os-generations-dir "/var/lib/lilac/os-generations")
                             (auto-dhcp t)
                             (dhcp-timeout 15))
   "Construct a HOSTD-SERVER. Unless :PROVIDERS is explicitly supplied, registers
-a default LINUX-NETWORK-PROVIDER."
+default LINUX-NETWORK-PROVIDER and BTRFS-SNAPSHOT-PROVIDER instances."
   (check-type socket-path string)
   (let ((srv (make-instance 'hostd-server :socket-path socket-path)))
     (if providers-supplied-p
         (dolist (p providers)
           (register-host-provider srv p))
-        (register-host-provider
-         srv
-         (make-linux-network-provider :sys-net-dir sys-net-dir
-                                      :resolv-conf-path resolv-conf-path
-                                      :auto-dhcp auto-dhcp
-                                      :dhcp-timeout dhcp-timeout)))
+        (progn
+          (register-host-provider
+           srv
+           (make-linux-network-provider :sys-net-dir sys-net-dir
+                                        :resolv-conf-path resolv-conf-path
+                                        :config-path network-config-path
+                                        :auto-dhcp auto-dhcp
+                                        :dhcp-timeout dhcp-timeout))
+          (register-host-provider
+           srv
+           (make-btrfs-snapshot-provider :generations-dir os-generations-dir))))
     srv))
 
 ;;; ---------------------------------------------------------------------------
@@ -235,6 +242,19 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
         :search-domains (os-dns-search-domains dns)
         :source (os-dns-source dns)))
 
+(defun %os-snapshot->plist (snap)
+  (list :id (os-snapshot-id snap)
+        :subvol (os-snapshot-subvol snap)
+        :status (os-snapshot-status snap)
+        :active-p (and (os-snapshot-active-p snap) t)
+        :known-good-p (and (os-snapshot-known-good-p snap) t)
+        :trial-p (and (os-snapshot-trial-p snap) t)
+        :unhealthy-p (and (os-snapshot-unhealthy-p snap) t)
+        :pinned-p (and (os-snapshot-pinned-p snap) t)
+        :description (or (os-snapshot-description snap) "")
+        :created-at (os-snapshot-created-at snap)
+        :metadata (os-snapshot-metadata snap)))
+
 ;;; ---------------------------------------------------------------------------
 ;;; RPC Dispatch
 ;;; ---------------------------------------------------------------------------
@@ -249,6 +269,15 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
     (unless (typep p 'network-provider)
       (return-from %require-network-provider nil))
     p))
+
+(defun %require-snapshot-provider (srv)
+  (let ((p (find-host-provider srv :snapshot)))
+    (unless (typep p 'snapshot-provider)
+      (return-from %require-snapshot-provider nil))
+    p))
+
+(defun %hostd-plist-key-present-p (plist key)
+  (loop for (field) on plist by #'cddr thereis (eq field key)))
 
 (defun %dispatch-hostd-request (srv req)
   (let ((id (getf req :id))
@@ -346,6 +375,108 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
                                      :routes (mapcar #'%network-route->plist (provider-list-routes p))
                                      :dns (%dns-config->plist (provider-get-dns p))))
                  (%hostd-error-reply id :provider-not-found "No :network provider registered"))))
+          (:os-list
+           (let ((p (%require-snapshot-provider srv)))
+             (if p
+                 (list :id id :ok t
+                       :result (mapcar #'%os-snapshot->plist (provider-list-snapshots p)))
+                 (%hostd-error-reply id :provider-not-found "No :snapshot provider registered"))))
+          (:os-create
+           (let ((p (%require-snapshot-provider srv)))
+             (cond
+               ((null p)
+                (%hostd-error-reply id :provider-not-found "No :snapshot provider registered"))
+               ((not (and (%plist-p args) (%valid-snapshot-id-p (getf args :id))))
+                (%hostd-error-reply id :invalid-args
+                                    ":os-create requires plist with valid snapshot :id"))
+               ((not (and (typep (getf args :description) '(or null string))
+                          (or (null (getf args :source-subvol))
+                              (%valid-snapshot-subvol-p (getf args :source-subvol)))
+                          (typep (getf args :pinned) 'boolean)))
+                (%hostd-error-reply id :invalid-args
+                                    ":os-create optional :description, :source-subvol, or :pinned invalid"))
+               (t
+                (let ((snap (provider-create-snapshot p (getf args :id)
+                                                      :description (getf args :description)
+                                                      :source-subvol (getf args :source-subvol)
+                                                      :pinned (getf args :pinned))))
+                  (list :id id :ok t
+                        :result (if (typep snap 'os-snapshot)
+                                    (%os-snapshot->plist snap)
+                                    snap)))))))
+          (:os-delete
+           (let ((p (%require-snapshot-provider srv)))
+             (cond
+               ((null p)
+                (%hostd-error-reply id :provider-not-found "No :snapshot provider registered"))
+               ((not (and (%plist-p args) (%valid-snapshot-id-p (getf args :id))))
+                (%hostd-error-reply id :invalid-args
+                                    ":os-delete requires plist with valid snapshot :id"))
+               (t
+                (list :id id :ok t
+                      :result (provider-delete-snapshot p (getf args :id)))))))
+          (:os-activate
+           (let ((p (%require-snapshot-provider srv)))
+             (cond
+               ((null p)
+                (%hostd-error-reply id :provider-not-found "No :snapshot provider registered"))
+               ((not (and (%plist-p args) (%valid-snapshot-id-p (getf args :id))))
+                (%hostd-error-reply id :invalid-args
+                                    ":os-activate requires plist with valid snapshot :id"))
+               (t
+                (let ((trial (if (%hostd-plist-key-present-p args :trial)
+                                 (getf args :trial)
+                                 t))
+                      (max-boots (getf args :max-trial-boots)))
+                  (if (and (typep trial 'boolean)
+                           (or (null max-boots) (typep max-boots '(integer 1 *))))
+                      (let ((snap (provider-activate-snapshot
+                                   p (getf args :id)
+                                   :trial trial
+                                   :max-trial-boots (or max-boots 2))))
+                        (list :id id :ok t
+                              :result (if (typep snap 'os-snapshot)
+                                          (%os-snapshot->plist snap)
+                                          snap)))
+                      (%hostd-error-reply id :invalid-args
+                                          ":os-activate requires boolean :trial and positive integer :max-trial-boots")))))))
+          (:os-confirm
+           (let ((p (%require-snapshot-provider srv)))
+             (if p
+                 (let ((snap (provider-confirm-snapshot p)))
+                   (list :id id :ok t
+                         :result (if (typep snap 'os-snapshot)
+                                     (%os-snapshot->plist snap)
+                                     snap)))
+                 (%hostd-error-reply id :provider-not-found "No :snapshot provider registered"))))
+          (:os-rollback
+           (let ((p (%require-snapshot-provider srv)))
+             (cond
+               ((null p)
+                (%hostd-error-reply id :provider-not-found "No :snapshot provider registered"))
+               ((and args (not (%plist-p args)))
+                (%hostd-error-reply id :invalid-args ":os-rollback args must be NIL or a plist"))
+               ((and args (getf args :id) (not (%valid-snapshot-id-p (getf args :id))))
+                (%hostd-error-reply id :invalid-args ":os-rollback :id must be a valid snapshot slug"))
+               (t
+                (list :id id :ok t
+                      :result (provider-rollback-snapshot p :id (and args (getf args :id))))))))
+          (:os-prune
+           (let ((p (%require-snapshot-provider srv)))
+             (cond
+               ((null p)
+                (%hostd-error-reply id :provider-not-found "No :snapshot provider registered"))
+               ((and args (not (%plist-p args)))
+                (%hostd-error-reply id :invalid-args ":os-prune args must be NIL or a plist"))
+               (t
+                (let ((keep (if (and args (%hostd-plist-key-present-p args :keep))
+                                (getf args :keep)
+                                5)))
+                  (if (typep keep '(integer 0 *))
+                      (list :id id :ok t
+                            :result (provider-prune-snapshots p :keep keep))
+                      (%hostd-error-reply id :invalid-args
+                                          ":os-prune :keep must be a non-negative integer")))))))
           (:shutdown
            (setf (%hostd-shutdown-requested srv) t)
            (list :id id :ok t :result (list :accepted t :action :shutdown)))
@@ -515,6 +646,8 @@ LILAC_NOTIFY_FD readiness."
         (socket *default-hostd-socket-path*)
         (sys-net-dir "/sys/class/net")
         (resolv-conf "/etc/resolv.conf")
+        (network-config "/etc/lilac/network.sexp")
+        (os-generations-dir "/var/lib/lilac/os-generations")
         (auto-dhcp t)
         (dhcp-timeout 15)
         (ctl-expr nil)
@@ -523,17 +656,19 @@ LILAC_NOTIFY_FD readiness."
     (loop while (< i n) do
       (let ((a (nth i argv)))
         (cond
-          ((string= a "--serve")        (setf mode :serve))
-          ((string= a "--socket")       (when (< (1+ i) n) (incf i) (setf socket (nth i argv))))
-          ((string= a "--sys-net-dir")  (when (< (1+ i) n) (incf i) (setf sys-net-dir (nth i argv))))
-          ((string= a "--resolv-conf")  (when (< (1+ i) n) (incf i) (setf resolv-conf (nth i argv))))
+          ((string= a "--serve")              (setf mode :serve))
+          ((string= a "--socket")             (when (< (1+ i) n) (incf i) (setf socket (nth i argv))))
+          ((string= a "--sys-net-dir")        (when (< (1+ i) n) (incf i) (setf sys-net-dir (nth i argv))))
+          ((string= a "--resolv-conf")        (when (< (1+ i) n) (incf i) (setf resolv-conf (nth i argv))))
+          ((string= a "--network-config")     (when (< (1+ i) n) (incf i) (setf network-config (nth i argv))))
+          ((string= a "--os-generations-dir") (when (< (1+ i) n) (incf i) (setf os-generations-dir (nth i argv))))
           ((string= a "--dhcp-timeout")
            (when (< (1+ i) n)
              (incf i)
              (let ((parsed (ignore-errors (parse-integer (nth i argv)))))
                (when (and parsed (<= 1 parsed 300))
                  (setf dhcp-timeout parsed)))))
-          ((string= a "--no-auto-dhcp") (setf auto-dhcp nil))
+          ((string= a "--no-auto-dhcp")       (setf auto-dhcp nil))
           ((string= a "--ctl")
            (setf mode :ctl)
            (when (< (1+ i) n) (incf i) (setf socket (nth i argv)))
@@ -542,7 +677,8 @@ LILAC_NOTIFY_FD readiness."
            (setf mode :help))))
       (incf i))
     (list :mode mode :socket socket :sys-net-dir sys-net-dir
-          :resolv-conf resolv-conf :auto-dhcp auto-dhcp
+          :resolv-conf resolv-conf :network-config network-config
+          :os-generations-dir os-generations-dir :auto-dhcp auto-dhcp
           :dhcp-timeout dhcp-timeout :ctl-expr ctl-expr)))
 
 (defun lilac-hostd-cli-main ()
@@ -552,8 +688,8 @@ LILAC_NOTIFY_FD readiness."
     (case mode
       (:help
        (format t "Usage: lilac-hostd [--serve | --ctl SOCKET EXPR | --help]~%")
-       (format t "  --serve [--socket PATH] [--no-auto-dhcp] [--resolv-conf PATH] [--sys-net-dir PATH] [--dhcp-timeout SECS]~%")
-       (format t "  --ctl SOCKET (ping|providers|links|routes|dns|status|shutdown|'<sexp>')~%")
+       (format t "  --serve [--socket PATH] [--no-auto-dhcp] [--resolv-conf PATH] [--network-config PATH] [--os-generations-dir PATH] [--sys-net-dir PATH] [--dhcp-timeout SECS]~%")
+       (format t "  --ctl SOCKET (ping|providers|links|routes|dns|status|snapshots|shutdown|'<sexp>')~%")
        (sb-ext:exit :code 0))
       (:ctl
        (handler-case
@@ -576,6 +712,9 @@ LILAC_NOTIFY_FD readiness."
                          ((or (string-equal expr "status")
                               (string-equal expr "net-status"))
                           (%hostd-rpc backend :net-status nil))
+                         ((or (string-equal expr "snapshots")
+                              (string-equal expr "os-list"))
+                          (%hostd-rpc backend :os-list nil))
                          ((string-equal expr "shutdown")       (%hostd-rpc backend :shutdown nil))
                          (t
                           (let ((form (%hostd-safe-read-request expr)))
@@ -591,6 +730,8 @@ LILAC_NOTIFY_FD readiness."
        (let ((srv (make-hostd-server :socket-path (getf opts :socket)
                                      :sys-net-dir (getf opts :sys-net-dir)
                                      :resolv-conf-path (getf opts :resolv-conf)
+                                     :network-config-path (getf opts :network-config)
+                                     :os-generations-dir (getf opts :os-generations-dir)
                                      :auto-dhcp (getf opts :auto-dhcp)
                                      :dhcp-timeout (getf opts :dhcp-timeout))))
          (%hostd-install-signals srv)

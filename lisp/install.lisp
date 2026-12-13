@@ -406,8 +406,97 @@ strictly excluding TARGET-DISK and its partitions."
                            (getf plan :boot-entry-text))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Live rootfs copy
+;;; Live rootfs copy & user provisioning
 ;;; ---------------------------------------------------------------------------
+
+(defun %inst-join-csv (strings)
+  (with-output-to-string (out)
+    (loop for (s . more) on strings
+          do (write-string s out)
+             (when more (write-char #\, out)))))
+
+(defun %inst-parse-passwd-entry (passwd-path username)
+  "Look up USERNAME in PASSWD-PATH. Returns (VALUES uid gid home) or (VALUES NIL NIL NIL)."
+  (handler-case
+      (with-open-file (in (sb-ext:parse-native-namestring passwd-path)
+                          :direction :input :if-does-not-exist nil
+                          :external-format :utf-8)
+        (when in
+          (loop for line = (read-line in nil nil)
+                while line
+                for fields = (%split-char line #\:)
+                when (and (>= (length fields) 6)
+                          (string= (first fields) username))
+                  do (let ((uid (ignore-errors (parse-integer (third fields))))
+                           (gid (ignore-errors (parse-integer (fourth fields))))
+                           (home (sixth fields)))
+                       (return-from %inst-parse-passwd-entry (values uid gid home))))))
+    (error () nil))
+  (values nil nil nil))
+
+(defun %inst-provision-users (mount-root users stream)
+  "Provision each user plist in USERS inside MOUNT-ROOT using explicit-argv tools (zero /bin/sh)."
+  (let* ((clean-root (%inst-trim-trailing-slash mount-root))
+         (passwd-path (%inst-join-path clean-root "etc/passwd"))
+         (has-groupadd (not (null (%inst-find-program "groupadd")))))
+    (dolist (user users)
+      (let* ((name (getf user :name))
+             (spec-uid (getf user :uid))
+             (groups (getf user :groups))
+             (shell (or (getf user :shell) "/bin/sh"))
+             (auth (getf user :auth))
+             (auth-method (getf auth :method))
+             (csv-groups (when groups (%inst-join-csv groups))))
+        (%inst-log stream "  Provisioning user ~A (uid ~D)..." name spec-uid)
+        ;; Ensure every requested supplementary group exists in target /etc/group
+        (when has-groupadd
+          (dolist (grp groups)
+            (%inst-run "groupadd" (list "-R" clean-root "-f" grp))))
+        ;; Create or update user in target root
+        (multiple-value-bind (existing-uid _existing-gid _existing-home)
+            (%inst-parse-passwd-entry passwd-path name)
+          (declare (ignore _existing-gid _existing-home))
+          (if existing-uid
+              (%inst-run "usermod"
+                         (append (list "-R" clean-root "-s" shell)
+                                 (when csv-groups (list "-aG" csv-groups))
+                                 (list name)))
+              (%inst-run "useradd"
+                         (append (list "-R" clean-root "-m"
+                                       "-u" (princ-to-string spec-uid)
+                                       "-s" shell)
+                                 (when csv-groups (list "-G" csv-groups))
+                                 (list name)))))
+        ;; Read resulting uid/gid from target /etc/passwd (falling back to spec :uid)
+        (multiple-value-bind (pw-uid pw-gid _pw-home)
+            (%inst-parse-passwd-entry passwd-path name)
+          (declare (ignore _pw-home))
+          (let* ((target-uid (or pw-uid spec-uid))
+                 (target-gid (or pw-gid spec-uid))
+                 (owner (format nil "~D:~D" target-uid target-gid))
+                 (home-dir (%inst-join-path clean-root (format nil "home/~A" name))))
+            (%inst-ensure-dir home-dir)
+            (%inst-run "chown" (list owner home-dir))
+            ;; Configure authentication method
+            (case auth-method
+              (:password-hash
+               (let ((hash (getf auth :hash)))
+                 (%inst-run "usermod" (list "-R" clean-root "-p" hash name))))
+              (:ssh-keys
+               (let* ((keys (getf auth :keys))
+                      (ssh-dir (%inst-join-path home-dir ".ssh"))
+                      (auth-keys-path (%inst-join-path ssh-dir "authorized_keys"))
+                      (keys-text (with-output-to-string (out)
+                                   (dolist (k keys)
+                                     (write-string k out)
+                                     (terpri out)))))
+                 (%inst-ensure-dir ssh-dir #o700)
+                 (%inst-write-text-file auth-keys-path keys-text)
+                 (sb-posix:chmod auth-keys-path #o600)
+                 (%inst-run "chown" (list "-R" owner ssh-dir))))
+              (:dev-autologin
+               (%inst-run "passwd" (list "-R" clean-root "-d" name)
+                          :check nil :allow-missing t)))))))))
 
 (defun %inst-top-level-component (abs-path)
   (let* ((trimmed (string-left-trim "/" abs-path))
@@ -473,7 +562,9 @@ installs systemd-boot + kernel + initrds, creates @snapshots/os-001, and unmount
          (subvolumes (%ispec-sort-subvolumes (getf plan :subvolumes)))
          (root-subvol (getf (find "/" subvolumes :key (lambda (s) (getf s :mount)) :test #'string=)
                             :name))
-         (grace-seconds (or (getf (getf storage :generations) :grace-seconds) 15.0))
+         (profile (getf system :profile))
+         (users (getf spec :users))
+         (network (getf spec :network))
          (clean-mount-root (%inst-trim-trailing-slash mount-root))
          (top-dir (format nil "~A-btrfs-top" clean-mount-root))
          (mounted-stack nil))
@@ -538,8 +629,8 @@ installs systemd-boot + kernel + initrds, creates @snapshots/os-001, and unmount
              (%inst-log stream "[7/11] Cloning live rootfs into ~A..." clean-mount-root)
              (%inst-copy-live-rootfs clean-mount-root stream)
 
-             ;; 8. Write target config files
-             (%inst-log stream "[8/11] Writing target configuration and OS generation state...")
+             ;; 8. Write target config files, provision users, and initialize OS generation ledger
+             (%inst-log stream "[8/11] Writing target configuration, provisioning users, and initializing OS generation ledger...")
              (%inst-write-text-file (%inst-join-path clean-mount-root "etc/hostname")
                                     (format nil "~A~%" hostname))
              (%inst-write-text-file (%inst-join-path clean-mount-root "etc/fstab")
@@ -547,15 +638,26 @@ installs systemd-boot + kernel + initrds, creates @snapshots/os-001, and unmount
              (%inst-write-sexp-file (%inst-join-path clean-mount-root "etc/lilac/install-spec.sexp")
                                     spec
                                     :header "Generated by lilac-install")
+             (%inst-write-sexp-file (%inst-join-path clean-mount-root "etc/lilac/network.sexp")
+                                    network
+                                    :header "Generated by lilac-install")
+             (%inst-provision-users clean-mount-root users stream)
+             (%inst-write-sexp-file (%inst-join-path clean-mount-root "var/lib/lilac/os-generations/os-001/generation.sexp")
+                                    (list :id "os-001"
+                                          :subvol root-subvol
+                                          :description "Initial LILAC OS installation"
+                                          :created-at (get-universal-time)
+                                          :pinned nil
+                                          :metadata (list :profile profile)))
              (%inst-write-sexp-file (%inst-join-path clean-mount-root "var/lib/lilac/os-generations/state.sexp")
                                     (list :slot :os
                                           :active "os-001"
                                           :known-good "os-001"
                                           :trial nil
-                                          :trial-failures 0
-                                          :max-trial-failures 2
-                                          :grace-seconds grace-seconds
-                                          :unhealthy nil))
+                                          :trial-boot-attempts 0
+                                          :max-trial-boots 2
+                                          :unhealthy nil
+                                          :last-rollback nil))
 
              ;; 9. Install bootloader + kernel + initrds onto ESP
              (%inst-log stream "[9/11] Installing systemd-boot, kernel (~A), and initrds on ESP..." kver)

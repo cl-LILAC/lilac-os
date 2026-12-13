@@ -24,6 +24,13 @@
    #:request-os-network-dhcp
    #:set-os-dns
    #:list-os-host-providers
+   #:list-os-snapshots
+   #:create-os-snapshot
+   #:delete-os-snapshot
+   #:activate-os-snapshot
+   #:confirm-os-snapshot-healthy
+   #:rollback-os-snapshot
+   #:prune-os-snapshots
    #:list-os-logs
    #:query-os-logs
    #:submit-os-log
@@ -102,6 +109,18 @@
    #:os-host-provider-capabilities
    #:os-host-provider-healthy-p
    #:os-host-provider-details
+   #:os-snapshot
+   #:os-snapshot-id
+   #:os-snapshot-subvol
+   #:os-snapshot-status
+   #:os-snapshot-active-p
+   #:os-snapshot-known-good-p
+   #:os-snapshot-trial-p
+   #:os-snapshot-unhealthy-p
+   #:os-snapshot-pinned-p
+   #:os-snapshot-description
+   #:os-snapshot-created-at
+   #:os-snapshot-metadata
    #:os-log-record
    #:os-log-seq
    #:os-log-source
@@ -181,6 +200,16 @@
    #:parse-ip-route-output
    #:parse-resolv-conf
    #:valid-interface-name-p
+   #:snapshot-provider
+   #:provider-list-snapshots
+   #:provider-create-snapshot
+   #:provider-delete-snapshot
+   #:provider-activate-snapshot
+   #:provider-confirm-snapshot
+   #:provider-rollback-snapshot
+   #:provider-prune-snapshots
+   #:btrfs-snapshot-provider
+   #:make-btrfs-snapshot-provider
    #:hostd-server
    #:hostd-server-running-p
    #:make-hostd-server

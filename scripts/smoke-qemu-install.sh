@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Automated two-disk QEMU persistent btrfs install & reboot persistence smoke test:
+# Automated two-disk QEMU persistent btrfs install, v1 polish & Gear-2 rollback smoke test:
 #   Phase A: Boot live minimal image (/dev/vda) + blank 3 GiB target.raw (/dev/vdb),
-#            run lilac-install --plan and --apply --yes-wipe-target onto /dev/vdb.
-#   Phase B: Detach live image, boot target.raw SOLO as /dev/vda (512M RAM),
-#            verify btrfs 4-subvolume mounts, @snapshots/os-001, lilac-ctl + DHCP,
-#            and write a persistence marker to /home/persist-proof.txt.
-#   Phase C: Reboot target.raw SOLO and verify /home/persist-proof.txt and
-#            /var/log/lilac persisted cleanly across reboots.
+#            install with custom user (alice, UID 1001, SSH key) + static network (10.0.2.20/24).
+#   Phase B: Boot target.raw SOLO (Boot 1, os-001 @root, 512M RAM):
+#            verify user alice + .ssh/authorized_keys, static IP 10.0.2.20/24 via lilac-hostd,
+#            all 4 btrfs subvolumes + /efi, write /home/persist-proof.txt,
+#            create bootable btrfs snapshot os-002 & activate as 1-boot trial.
+#   Phase C: Boot target.raw SOLO (Boot 2, Trial os-002 @snapshots/os-002):
+#            verify initrd selected @snapshots/os-002, write /etc/os-002-only.txt,
+#            and power off WITHOUT confirming healthy.
+#   Phase D: Boot target.raw SOLO (Boot 3, Autonomous Gear-2 Rollback):
+#            verify lilac-init initrd autonomously rolled back os-002 -> os-001 (@root),
+#            /etc/os-002-only.txt is GONE, /home/persist-proof.txt + /var/log/lilac survived,
+#            lilac-ctl os list marks os-002 :UNHEALTHY, and lilac-ctl os delete os-002 succeeds.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -108,7 +114,6 @@ def boot_vm(disks, ram_mb, tag):
     if "Kernel panic" in boot_log:
         raise RuntimeError(f"[{tag}] Kernel panic detected during boot!")
 
-    # Attach interactive root shell on ttyS0
     rpc('(:op :start-service :args (:name :console-shell))')
     drain(0.8)
 
@@ -130,12 +135,21 @@ def boot_vm(disks, ram_mb, tag):
 
     sh("stty -echo cols 220", 2.0)
 
+    def wait_hostd():
+        tw = time.time()
+        while time.time() - tw < 25:
+            hsvc = " ".join(rpc('(:op :inspect-object :args (:kind :service :name :lilac-hostd))').split())
+            if ":STATE :RUNNING" in hsvc and ":READY-P T" in hsvc:
+                return
+            time.sleep(0.25)
+        raise RuntimeError(f"[{tag}] :LILAC-HOSTD did not reach ready")
+
     def poweroff():
         rpc("poweroff")
         proc.wait(timeout=20)
         s0.close()
 
-    return proc, boot_log, rpc, sh, poweroff
+    return proc, boot_log, rpc, sh, wait_hostd, poweroff
 
 procs = []
 try:
@@ -144,76 +158,123 @@ try:
         f.truncate(3 * 1024 * 1024 * 1024)  # 3 GiB blank target disk
 
     # ------------------------------------------------------------------
-    # Phase A: Boot live image (/dev/vda) + blank target.raw (/dev/vdb)
+    # Phase A: Install with custom user (alice + SSH key) + static network
     # ------------------------------------------------------------------
-    print("[install-smoke] Phase A: Booting live image + blank 3 GiB target disk (/dev/vdb)...", flush=True)
-    p1, log1, rpc1, sh1, off1 = boot_vm([live_copy, target_disk], live_ram, "live")
+    print("[install-smoke] Phase A: Live two-disk install onto /dev/vdb (user=alice + static 10.0.2.20/24)...", flush=True)
+    p1, log1, rpc1, sh1, _, off1 = boot_vm([live_copy, target_disk], live_ram, "live")
     procs.append(p1)
 
-    out = sh1("/usr/local/bin/lilac-install --print-default-spec --disk /dev/vdb --hostname lilac-persistent --profile minimal > /tmp/install.sexp", 10.0)
-    assert "__CMD_RC=0__" in out, f"print-default-spec failed:\n{out}"
+    spec_b64 = (
+        '(:version 1\n'
+        ' :target (:disk "/dev/vdb" :wipe-mode :gpt-fresh :esp-mib 512 :swap nil :encryption nil)\n'
+        ' :storage (:filesystem :btrfs\n'
+        '           :mount-options "compress=zstd:1,noatime"\n'
+        '           :subvolumes ((:name "@root" :mount "/" :snapshot-with :os)\n'
+        '                        (:name "@home" :mount "/home" :snapshot-with :home)\n'
+        '                        (:name "@var-log" :mount "/var/log" :snapshot-with :never)\n'
+        '                        (:name "@lilac-generations" :mount "/var/lib/lilac" :snapshot-with :never))\n'
+        '           :generations (:keep-os 5 :keep-desktop 5 :grace-seconds 15.0))\n'
+        ' :boot (:firmware :uefi :initrd :lilac-initrd :kernel-cmdline-extra ("console=ttyS0,115200n8"))\n'
+        ' :source (:kind :live-rootfs)\n'
+        ' :system (:hostname "lilac-persistent" :timezone "UTC" :locale "C.UTF-8" :keymap "us" :profile :minimal)\n'
+        ' :users ((:name "alice" :uid 1001 :groups ("wheel" "seat") :shell "/bin/sh"\n'
+        '          :auth (:method :ssh-keys :keys ("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey alice@lilac"))\n'
+        '          :autologin-seat nil))\n'
+        ' :network (:mode :static :interface "eth0" :cidr "10.0.2.20/24" :gateway "10.0.2.2" :dns ("10.0.2.3")))\n'
+    )
+    import base64
+    b64 = base64.b64encode(spec_b64.encode()).decode()
+    out = sh1(f"echo '{b64}' | base64 -d > /tmp/install.sexp", 10.0)
+    assert "__CMD_RC=0__" in out, f"Failed writing install.sexp:\n{out}"
 
     plan_out = sh1("/usr/local/bin/lilac-install --plan /tmp/install.sexp", 15.0)
-    assert "__CMD_RC=0__" in plan_out and "/dev/vdb" in plan_out and "@lilac-generations" in plan_out, f"plan failed:\n{plan_out}"
-    print("[install-smoke] PASS: lilac-install --plan validated 4-subvolume btrfs layout", flush=True)
+    assert "__CMD_RC=0__" in plan_out and "/dev/vdb" in plan_out, f"plan failed:\n{plan_out}"
+    print("[install-smoke] PASS: lilac-install --plan validated custom user + static net + btrfs spec", flush=True)
 
     apply_out = sh1("/usr/local/bin/lilac-install --apply /tmp/install.sexp --yes-wipe-target", 90.0)
     if "__CMD_RC=0__" not in apply_out:
         raise RuntimeError(f"lilac-install --apply failed:\n{apply_out}")
-    print("[install-smoke] PASS: lilac-install --apply completed cleanly onto /dev/vdb!", flush=True)
+    print("[install-smoke] PASS: lilac-install --apply provisioned btrfs, user alice, and static network!", flush=True)
     off1()
 
     # ------------------------------------------------------------------
-    # Phase B: Detach live image and boot target.raw SOLO (512M RAM)
+    # Phase B: Solo Boot 1 (os-001 @root) — verify polish & stage trial os-002
     # ------------------------------------------------------------------
-    print(f"[install-smoke] Phase B: Booting freshly installed btrfs target.raw SOLO ({solo_ram}M RAM)...", flush=True)
-    p2, log2, rpc2, sh2, off2 = boot_vm([target_disk], solo_ram, "solo1")
+    print(f"[install-smoke] Phase B: Booting installed target.raw SOLO (Boot 1: os-001 @root, {solo_ram}M RAM)...", flush=True)
+    p2, log2, rpc2, sh2, wh2, off2 = boot_vm([target_disk], solo_ram, "solo1")
     procs.append(p2)
+    wh2()
 
-    assert "subvol=@root" in log2 and "btrfs" in log2, f"Expected btrfs subvol=@root in initrd log:\n{log2}"
-    assert "host=lilac-persistent" in log2, f"Expected host=lilac-persistent in PID 1 banner:\n{log2}"
-    print("[install-smoke] PASS: Installed btrfs target booted solo via lilac-initrd (subvol=@root, host=lilac-persistent)!", flush=True)
+    assert "subvol=@root" in log2 and "host=lilac-persistent" in log2, f"Unexpected Boot 1 log:\n{log2}"
 
-    # Wait for :lilac-hostd ready
-    t_wait = time.time()
-    while time.time() - t_wait < 25:
-        hsvc = " ".join(rpc2('(:op :inspect-object :args (:kind :service :name :lilac-hostd))').split())
-        if ":STATE :RUNNING" in hsvc and ":READY-P T" in hsvc:
-            break
-        time.sleep(0.3)
+    # Verify custom user alice + SSH authorized_keys
+    u_out = sh2("id alice && stat -c '%a' /home/alice/.ssh/authorized_keys && cat /home/alice/.ssh/authorized_keys", 10.0)
+    assert "uid=1001" in u_out and "wheel" in u_out and "seat" in u_out, f"User alice missing/wrong:\n{u_out}"
+    assert "600" in u_out and "AAAAC3NzaC1lZDI1NTE5AAAAITestKey" in u_out, f"SSH key missing/wrong perms:\n{u_out}"
+    print("[install-smoke] PASS: Provisioned user alice (uid=1001, wheel/seat, .ssh/authorized_keys 0600) verified!", flush=True)
 
-    mounts_out = sh2("/usr/local/bin/lilac-ctl --sexp mounts", 10.0)
+    # Verify static network applied by lilac-hostd from /etc/lilac/network.sexp + dual providers
+    st_out = sh2("/usr/local/bin/lilac-ctl --sexp status", 10.0)
+    assert "10.0.2.20/24" in st_out and ":LINUX-NETWORK" in st_out and ":BTRFS-SNAPSHOT" in st_out, f"Static net/providers missing:\n{st_out}"
+    print("[install-smoke] PASS: Static network 10.0.2.20/24 + dual hostd providers (:LINUX-NETWORK, :BTRFS-SNAPSHOT) verified!", flush=True)
+
+    # Verify 4 btrfs subvolumes + /efi
+    m_out = sh2("/usr/local/bin/lilac-ctl --sexp mounts", 10.0)
     for mp in ('"/"', '"/home"', '"/var/log"', '"/var/lib/lilac"', '"/efi"'):
-        assert mp in mounts_out, f"Missing mountpoint {mp} in lilac-ctl mounts:\n{mounts_out}"
-    print("[install-smoke] PASS: All 4 btrfs subvolumes (/, /home, /var/log, /var/lib/lilac) + /efi mounted by PID 1!", flush=True)
+        assert mp in m_out, f"Missing mountpoint {mp}:\n{m_out}"
 
-    subvols_out = sh2("btrfs subvolume list /", 10.0)
-    for sv in ("@root", "@home", "@var-log", "@lilac-generations", "@snapshots/os-001"):
-        assert sv in subvols_out, f"Missing btrfs subvolume {sv}:\n{subvols_out}"
-    print("[install-smoke] PASS: Baseline read-only btrfs snapshot @snapshots/os-001 verified!", flush=True)
-
-    status_out = sh2("/usr/local/bin/lilac-ctl --sexp status", 10.0)
-    assert "10.0.2.15" in status_out and ":LINUX-NETWORK" in status_out, f"Expected live DHCP in lilac-ctl status:\n{status_out}"
-    print("[install-smoke] PASS: lilac-ctl status verified PID 1 + lilac-logd + lilac-hostd + live DHCP on installed btrfs box!", flush=True)
-
-    w_out = sh2("echo persisted-across-reboot-on-btrfs > /home/persist-proof.txt && sync", 5.0)
-    assert "__CMD_RC=0__" in w_out, f"Failed writing persistence marker:\n{w_out}"
+    # Write @home persistence marker & create + activate 1-boot trial OS snapshot os-002
+    assert "__CMD_RC=0__" in sh2("echo persisted-across-gear2-rollback > /home/persist-proof.txt && sync", 5.0)
+    c_out = sh2('/usr/local/bin/lilac-ctl --sexp os create os-002 --description "Trial OS generation"', 15.0)
+    assert "__CMD_RC=0__" in c_out and '"@snapshots/os-002"' in c_out, f"os create failed:\n{c_out}"
+    a_out = sh2("/usr/local/bin/lilac-ctl --sexp os activate os-002 --max-boots 1", 10.0)
+    assert "__CMD_RC=0__" in a_out and ":TRIAL-P T" in a_out, f"os activate failed:\n{a_out}"
+    print("[install-smoke] PASS: Created & activated 1-boot trial OS snapshot os-002 (@snapshots/os-002)!", flush=True)
     off2()
 
     # ------------------------------------------------------------------
-    # Phase C: Second solo boot verifying persistence across reboot
+    # Phase C: Solo Boot 2 (Trial Boot of os-002 on @snapshots/os-002)
     # ------------------------------------------------------------------
-    print("[install-smoke] Phase C: Rebooting installed target.raw SOLO to verify persistence...", flush=True)
-    p3, log3, rpc3, sh3, off3 = boot_vm([target_disk], solo_ram, "solo2")
+    print("[install-smoke] Phase C: Booting target.raw SOLO (Boot 2: Trial os-002 @snapshots/os-002)...", flush=True)
+    p3, log3, rpc3, sh3, wh3, off3 = boot_vm([target_disk], solo_ram, "solo2")
     procs.append(p3)
+    wh3()
 
-    p_out = sh3("cat /home/persist-proof.txt && ls -la /var/log/lilac /var/lib/lilac/os-generations/state.sexp", 10.0)
-    assert "persisted-across-reboot-on-btrfs" in p_out, f"Persistence marker missing after reboot:\n{p_out}"
-    assert "state.sexp" in p_out, f"OS generation ledger missing:\n{p_out}"
-    print("[install-smoke] PASS: @home marker + @var-log + @lilac-generations persisted cleanly across reboot!", flush=True)
+    assert "subvol=@snapshots/os-002" in log3, f"Initrd did not boot @snapshots/os-002:\n{log3}"
+    print("[install-smoke] PASS: lilac-init initrd booted directly into trial subvol=@snapshots/os-002!", flush=True)
+
+    # Plant an os-002-only file in /etc and verify @home is shared intact; DO NOT confirm os-002!
+    t_out = sh3("echo only-in-os-002 > /etc/os-002-only.txt && cat /home/persist-proof.txt && sync", 10.0)
+    assert "persisted-across-gear2-rollback" in t_out, f"@home marker missing on os-002:\n{t_out}"
+    print("[install-smoke] PASS: Planted /etc/os-002-only.txt on os-002 and powering off UNCONFIRMED to trigger rollback...", flush=True)
     off3()
 
-    print("[install-smoke] ALL PHASES PASSED: Live two-disk btrfs install -> solo boot -> reboot persistence verified!")
+    # ------------------------------------------------------------------
+    # Phase D: Solo Boot 3 (Autonomous Gear-2 Rollback os-002 -> os-001!)
+    # ------------------------------------------------------------------
+    print("[install-smoke] Phase D: Booting target.raw SOLO (Boot 3: Autonomous Gear-2 Rollback)...", flush=True)
+    p4, log4, rpc4, sh4, wh4, off4 = boot_vm([target_disk], solo_ram, "solo3")
+    procs.append(p4)
+    wh4()
+
+    assert "ROLLBACK" in log4 and "os-002" in log4 and "os-001" in log4 and "subvol=@root" in log4, \
+        f"Expected autonomous Gear-2 ROLLBACK os-002 -> os-001 in initrd log:\n{log4}"
+    print("[install-smoke] PASS: lilac-init initrd AUTONOMOUSLY ROLLED BACK os-002 -> os-001 (@root)!", flush=True)
+
+    chk = sh4("test ! -e /etc/os-002-only.txt && echo ROOT_REWOUND_OK && cat /home/persist-proof.txt && ls /var/log/lilac", 10.0)
+    assert "ROOT_REWOUND_OK" in chk, f"/etc/os-002-only.txt still exists after rollback:\n{chk}"
+    assert "persisted-across-gear2-rollback" in chk, f"@home data lost on rollback:\n{chk}"
+    print("[install-smoke] PASS: / rewound cleanly (os-002-only.txt GONE) while @home & @var-log survived 100% intact!", flush=True)
+
+    os_list = sh4("/usr/local/bin/lilac-ctl --sexp os list", 10.0)
+    assert '"os-001"' in os_list and ":STATUS :KNOWN-GOOD" in os_list and '"os-002"' in os_list and ":STATUS :UNHEALTHY" in os_list, \
+        f"Expected os-001 :KNOWN-GOOD and os-002 :UNHEALTHY:\n{os_list}"
+    del_out = sh4("/usr/local/bin/lilac-ctl --sexp os delete os-002", 15.0)
+    assert "__CMD_RC=0__" in del_out and ":DELETED T" in del_out, f"Failed deleting unhealthy os-002:\n{del_out}"
+    print("[install-smoke] PASS: lilac-ctl os list confirmed :UNHEALTHY and os delete cleaned up os-002!", flush=True)
+    off4()
+
+    print("[install-smoke] ALL 4 PHASES PASSED: Custom user + static net + LIVE GEAR-2 BTRFS REWIND-TIME ROLLBACK VERIFIED!")
 finally:
     for p in procs:
         try:

@@ -272,6 +272,42 @@ builds the default client using the corresponding socket path."
       (list-os-host-providers host))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Gear-2 OS snapshot operations (delegated to lilac-hostd)
+;;; ---------------------------------------------------------------------------
+
+(defmethod list-os-snapshots ((backend lilac-system-backend))
+  (let ((host (system-host-backend backend)))
+    (when host
+      (list-os-snapshots host))))
+
+(defmethod create-os-snapshot ((backend lilac-system-backend) id
+                               &key description source-subvol pinned)
+  (create-os-snapshot (%sys-require-host backend :os-create)
+                      id
+                      :description description
+                      :source-subvol source-subvol
+                      :pinned pinned))
+
+(defmethod delete-os-snapshot ((backend lilac-system-backend) id)
+  (delete-os-snapshot (%sys-require-host backend :os-delete) id))
+
+(defmethod activate-os-snapshot ((backend lilac-system-backend) id
+                                 &key (trial t) (max-trial-boots 2))
+  (activate-os-snapshot (%sys-require-host backend :os-activate)
+                        id
+                        :trial trial
+                        :max-trial-boots max-trial-boots))
+
+(defmethod confirm-os-snapshot-healthy ((backend lilac-system-backend))
+  (confirm-os-snapshot-healthy (%sys-require-host backend :os-confirm)))
+
+(defmethod rollback-os-snapshot ((backend lilac-system-backend) &key id)
+  (rollback-os-snapshot (%sys-require-host backend :os-rollback) :id id))
+
+(defmethod prune-os-snapshots ((backend lilac-system-backend) &key (keep 5))
+  (prune-os-snapshots (%sys-require-host backend :os-prune) :keep keep))
+
+;;; ---------------------------------------------------------------------------
 ;;; Object inspection routing
 ;;; ---------------------------------------------------------------------------
 
@@ -279,6 +315,10 @@ builds the default client using the corresponding socket path."
   (case kind
     ((:service :generation :fault)
      (inspect-os-object (%sys-require-init backend :inspect-object) kind name))
+    ((:snapshot :os-snapshot)
+     (let ((host (system-host-backend backend)))
+       (when host
+         (inspect-os-object host :os-snapshot name))))
     (:mount
      (let ((host (system-host-backend backend))
            (fallback (system-fallback-host-backend backend)))

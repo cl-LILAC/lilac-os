@@ -156,6 +156,57 @@ newlines, whitespace, or control characters."
                 (null (search ":::" str)))
            (%valid-ipv4-p str))))
 
+(defun %valid-cidr-p (str)
+  "Validate strict IPv4 or IPv6 CIDR literal (e.g. \"192.168.1.10/24\" or \"fd00::1/64\")."
+  (when (stringp str)
+    (let ((slash (position #\/ str)))
+      (and slash
+           (null (position #\/ str :start (1+ slash)))
+           (let ((ip (subseq str 0 slash))
+                 (prefix-s (subseq str (1+ slash))))
+             (and (%valid-ip-string-p ip)
+                  (<= 1 (length prefix-s) 3)
+                  (every #'%ascii-digit-p prefix-s)
+                  (let ((prefix (parse-integer prefix-s)))
+                    (if (find #\: ip)
+                        (<= 0 prefix 128)
+                        (<= 0 prefix 32)))))))))
+
+(defun %valid-snapshot-id-p (id)
+  "Validate a Gear-2 OS snapshot ID slug: 1..64 ASCII [A-Za-z0-9._-], not '.', no '..', no '/'."
+  (and (stringp id)
+       (<= 1 (length id) 64)
+       (not (string= id "."))
+       (null (search ".." id))
+       (null (find #\/ id))
+       (every (lambda (ch)
+                (or (%ascii-alnum-p ch)
+                    (char= ch #\.)
+                    (char= ch #\_)
+                    (char= ch #\-)))
+              id)))
+
+(defun %valid-snapshot-subvol-p (subvol)
+  "Validate a relative btrfs subvolume path (e.g. \"@root\" or \"@snapshots/os-001\")."
+  (and (stringp subvol)
+       (<= 1 (length subvol) 192)
+       (not (char= (char subvol 0) #\/))
+       (not (char= (char subvol (1- (length subvol))) #\/))
+       (null (search ".." subvol))
+       (null (search "//" subvol))
+       (every (lambda (seg)
+                (and (<= 1 (length seg) 96)
+                     (not (string= seg "."))
+                     (not (string= seg ".."))
+                     (every (lambda (ch)
+                              (or (%ascii-alnum-p ch)
+                                  (char= ch #\@)
+                                  (char= ch #\.)
+                                  (char= ch #\_)
+                                  (char= ch #\-)))
+                            seg)))
+              (%split-char subvol #\/))))
+
 (defun %valid-search-domain-p (str)
   "Validate a DNS search domain: 1..253 ASCII [A-Za-z0-9.-], no '..', no leading/trailing '-'."
   (and (stringp str)
@@ -445,6 +496,8 @@ daemonizing tools (like dhcpcd) never hold a Lisp pipe open after forking."
                       :initform "/sys/class/net")
    (resolv-conf-path  :initarg :resolv-conf-path  :reader linux-net-resolv-conf-path
                       :initform "/etc/resolv.conf")
+   (config-path       :initarg :config-path       :reader linux-net-config-path
+                      :initform "/etc/lilac/network.sexp")
    (auto-dhcp-p       :initarg :auto-dhcp-p       :reader linux-net-auto-dhcp-p
                       :initform t)
    (dhcp-timeout      :initarg :dhcp-timeout      :reader linux-net-dhcp-timeout
@@ -455,16 +508,41 @@ daemonizing tools (like dhcpcd) never hold a Lisp pipe open after forking."
 
 (defun make-linux-network-provider (&key (sys-net-dir "/sys/class/net")
                                       (resolv-conf-path "/etc/resolv.conf")
+                                      (config-path "/etc/lilac/network.sexp")
                                       (auto-dhcp t)
                                       (dhcp-timeout 15))
   (check-type sys-net-dir string)
   (check-type resolv-conf-path string)
+  (check-type config-path (or null string))
   (check-type dhcp-timeout (integer 1 300))
   (make-instance 'linux-network-provider
                  :sys-net-dir sys-net-dir
                  :resolv-conf-path resolv-conf-path
+                 :config-path config-path
                  :auto-dhcp-p (and auto-dhcp t)
                  :dhcp-timeout dhcp-timeout))
+
+(defun %read-network-config (path)
+  "Pure reader for persistent network.sexp (*READ-EVAL* strictly NIL, no # reader macros).
+Returns a plist when PATH exists and contains a valid plist, or NIL otherwise."
+  (when (and (stringp path) (plusp (length path)))
+    (handler-case
+        (with-open-file (in (sb-ext:parse-native-namestring path)
+                            :direction :input :if-does-not-exist nil
+                            :external-format :utf-8)
+          (when in
+            (with-standard-io-syntax
+              (let* ((*read-eval* nil)
+                     (*readtable* *data-readtable*)
+                     (*package* (find-package :cl-lblm))
+                     (eof (gensym "EOF"))
+                     (form (read in nil eof)))
+                (when (and (not (eq form eof))
+                           (eq (read in nil eof) eof)
+                           (%proper-list-p form)
+                           (%plist-p form))
+                  form)))))
+      (error () nil))))
 
 (defmethod provider-capabilities ((provider linux-network-provider))
   '(:network-links :network-routes :network-dns :network-control :network-dhcp))
@@ -479,6 +557,7 @@ daemonizing tools (like dhcpcd) never hold a Lisp pipe open after forking."
                          :ip-binary ip-bin
                          :dhcp-binary dhcp-bin
                          :resolv-conf (linux-net-resolv-conf-path provider)
+                         :config-path (linux-net-config-path provider)
                          :auto-dhcp-p (linux-net-auto-dhcp-p provider)
                          :auto-dhcp-results (%linux-net-last-dhcp-results provider)))))
 
@@ -634,26 +713,541 @@ daemonizing tools (like dhcpcd) never hold a Lisp pipe open after forking."
          (or (and (>= (length name) 3) (string= (subseq name 0 3) "eth"))
              (and (>= (length name) 2) (string= (subseq name 0 2) "en"))))))
 
+(defun %linux-apply-static-network-config (provider cfg)
+  "Apply static network configuration plist CFG to PROVIDER using direct iproute2 argv calls."
+  (let ((iface (getf cfg :interface))
+        (cidr (or (getf cfg :address) (getf cfg :cidr)))
+        (gateway (getf cfg :gateway))
+        (dns (getf cfg :dns))
+        (search-domains (getf cfg :search-domains)))
+    (unless (valid-interface-name-p iface)
+      (error "Invalid static network :interface ~S" iface))
+    (unless (%valid-cidr-p cidr)
+      (error "Invalid static network :address/:cidr ~S" cidr))
+    (when (and gateway (not (%valid-ip-string-p gateway)))
+      (error "Invalid static network :gateway ~S" gateway))
+    (provider-link-up provider iface)
+    (let ((ip-bin (%find-executable '("ip"))))
+      (unless ip-bin
+        (error "Cannot apply static network config on ~A: ip binary not found" iface))
+      (multiple-value-bind (code out)
+          (%run-program-capture ip-bin (list "addr" "replace" cidr "dev" iface))
+        (unless (zerop code)
+          (error "ip addr replace ~A dev ~A failed (exit ~D): ~A"
+                 cidr iface code (string-trim '(#\Space #\Tab #\Newline #\Return) out))))
+      (when gateway
+        (multiple-value-bind (code out)
+            (%run-program-capture ip-bin (list "route" "replace" "default" "via" gateway "dev" iface))
+          (unless (zerop code)
+            (error "ip route replace default via ~A dev ~A failed (exit ~D): ~A"
+                   gateway iface code (string-trim '(#\Space #\Tab #\Newline #\Return) out))))))
+    (when dns
+      (provider-set-dns provider dns :search-domains search-domains))
+    (list :mode :static :interface iface :address cidr :gateway gateway :ok t)))
+
 (defmethod provider-start ((provider linux-network-provider))
-  (when (linux-net-auto-dhcp-p provider)
-    (let ((results '()))
-      (handler-case
-          (dolist (link (provider-list-links provider))
-            (when (%ethernet-link-p link)
-              (let ((ifname (os-network-link-name link)))
-                (handler-case
-                    (let ((res (provider-run-dhcp provider ifname)))
-                      (push (list :interface ifname :ok t
-                                  :ipv4-addresses (getf res :ipv4-addresses))
-                            results))
-                  (error (c)
-                    (push (list :interface ifname :ok nil :error (princ-to-string c))
-                          results))))))
-        (error (c)
-          (push (list :ok nil :error (princ-to-string c)) results)))
-      (setf (%linux-net-last-dhcp-results provider) (nreverse results))))
+  (let ((cfg (%read-network-config (linux-net-config-path provider))))
+    (cond
+      ((and cfg (eq (getf cfg :mode) :static))
+       (handler-case
+           (setf (%linux-net-last-dhcp-results provider)
+                 (list (%linux-apply-static-network-config provider cfg)))
+         (error (c)
+           (setf (%linux-net-last-dhcp-results provider)
+                 (list (list :mode :static
+                             :interface (getf cfg :interface)
+                             :ok nil
+                             :error (princ-to-string c)))))))
+      ((linux-net-auto-dhcp-p provider)
+       (let ((results '()))
+         (handler-case
+             (dolist (link (provider-list-links provider))
+               (when (%ethernet-link-p link)
+                 (let ((ifname (os-network-link-name link)))
+                   (handler-case
+                       (let ((res (provider-run-dhcp provider ifname)))
+                         (push (list :interface ifname :ok t
+                                     :ipv4-addresses (getf res :ipv4-addresses))
+                               results))
+                     (error (c)
+                       (push (list :interface ifname :ok nil :error (princ-to-string c))
+                             results))))))
+           (error (c)
+             (push (list :ok nil :error (princ-to-string c)) results)))
+         (setf (%linux-net-last-dhcp-results provider) (nreverse results))))))
   t)
 
 (defmethod provider-stop ((provider linux-network-provider))
   (declare (ignore provider))
   t)
+
+;;; ---------------------------------------------------------------------------
+;;; Gear-2 OS Snapshot Provider Protocol
+;;; ---------------------------------------------------------------------------
+
+(defclass snapshot-provider (host-provider)
+  ()
+  (:default-initargs :domain :snapshot)
+  (:documentation "Abstract host provider for Gear-2 OS filesystem snapshot generations."))
+
+(defgeneric provider-list-snapshots (provider)
+  (:documentation "Return a list of OS-SNAPSHOT objects sorted by creation time and ID.")
+  (:method ((provider snapshot-provider))
+    (%provider-unsupported provider :provider-list-snapshots)))
+
+(defgeneric provider-create-snapshot (provider id &key description source-subvol pinned)
+  (:documentation "Create writable OS snapshot ID and return its OS-SNAPSHOT object.")
+  (:method ((provider snapshot-provider) id &key description source-subvol pinned)
+    (declare (ignore id description source-subvol pinned))
+    (%provider-unsupported provider :provider-create-snapshot)))
+
+(defgeneric provider-delete-snapshot (provider id)
+  (:documentation "Delete an inactive, unpinned OS snapshot ID and return (:DELETED T :ID id).")
+  (:method ((provider snapshot-provider) id)
+    (declare (ignore id))
+    (%provider-unsupported provider :provider-delete-snapshot)))
+
+(defgeneric provider-activate-snapshot (provider id &key trial max-trial-boots)
+  (:documentation "Activate OS snapshot ID for next boot (trial by default) and return OS-SNAPSHOT.")
+  (:method ((provider snapshot-provider) id &key (trial t) (max-trial-boots 2))
+    (declare (ignore id trial max-trial-boots))
+    (%provider-unsupported provider :provider-activate-snapshot)))
+
+(defgeneric provider-confirm-snapshot (provider)
+  (:documentation "Promote active OS snapshot to known-good and return updated OS-SNAPSHOT.")
+  (:method ((provider snapshot-provider))
+    (%provider-unsupported provider :provider-confirm-snapshot)))
+
+(defgeneric provider-rollback-snapshot (provider &key id)
+  (:documentation "Stage rollback of OS snapshot slot to known-good (or explicit ID) and return transition plist.")
+  (:method ((provider snapshot-provider) &key id)
+    (declare (ignore id))
+    (%provider-unsupported provider :provider-rollback-snapshot)))
+
+(defgeneric provider-prune-snapshots (provider &key keep)
+  (:documentation "Prune oldest unpinned inactive OS snapshots beyond KEEP and return list of deleted IDs.")
+  (:method ((provider snapshot-provider) &key (keep 5))
+    (declare (ignore keep))
+    (%provider-unsupported provider :provider-prune-snapshots)))
+
+;;; ---------------------------------------------------------------------------
+;;; Concrete Btrfs Snapshot Provider (Gear-2 OS Generations)
+;;; ---------------------------------------------------------------------------
+
+(defclass btrfs-snapshot-provider (snapshot-provider)
+  ((generations-dir :initarg :generations-dir :reader btrfs-snap-generations-dir
+                    :initform "/var/lib/lilac/os-generations")
+   (root-device     :initarg :root-device     :reader btrfs-snap-root-device
+                    :initform nil)
+   (btrfs-top-mount :initarg :btrfs-top-mount :reader btrfs-snap-top-mount
+                    :initform "/run/lilac/btrfs-top"))
+  (:default-initargs :name :btrfs-snapshot :domain :snapshot)
+  (:documentation "Gear-2 OS snapshot provider backed by btrfs subvolumes (@root, @snapshots/*)
+and atomic pure-data generation descriptors under /var/lib/lilac/os-generations."))
+
+(defun make-btrfs-snapshot-provider (&key (generations-dir "/var/lib/lilac/os-generations")
+                                       (root-device nil)
+                                       (btrfs-top-mount "/run/lilac/btrfs-top"))
+  (check-type generations-dir string)
+  (check-type root-device (or null string))
+  (check-type btrfs-top-mount string)
+  (make-instance 'btrfs-snapshot-provider
+                 :generations-dir generations-dir
+                 :root-device root-device
+                 :btrfs-top-mount btrfs-top-mount))
+
+(defmethod provider-capabilities ((provider btrfs-snapshot-provider))
+  '(:os-snapshots :os-snapshot-create :os-snapshot-delete
+    :os-snapshot-activate :os-snapshot-rollback :os-snapshot-prune))
+
+(defun %detect-btrfs-root-device (&optional (mounts-path "/proc/mounts"))
+  "Return the source block device mounted on / with fstype btrfs, or NIL."
+  (handler-case
+      (with-open-file (in mounts-path :direction :input :if-does-not-exist nil
+                                      :external-format :utf-8)
+        (when in
+          (let ((found nil))
+            (loop for line = (read-line in nil nil)
+                  while line
+                  for fields = (%hostd-split-whitespace line)
+                  when (and (>= (length fields) 3)
+                            (string= (second fields) "/")
+                            (string= (third fields) "btrfs"))
+                    do (setf found (first fields)))
+            found)))
+    (error () nil)))
+
+(defun %btrfs-effective-root-device (provider)
+  (or (btrfs-snap-root-device provider)
+      (%detect-btrfs-root-device)))
+
+(defmethod provider-health ((provider btrfs-snapshot-provider))
+  (let* ((root-dev (%btrfs-effective-root-device provider))
+         (btrfs-bin (%find-executable '("btrfs")))
+         (gens-dir (btrfs-snap-generations-dir provider))
+         (gens-present (%exists-p gens-dir)))
+    (if root-dev
+        (list :healthy-p t
+              :details (list :btrfs-available t
+                             :btrfs-root-device root-dev
+                             :btrfs-binary btrfs-bin
+                             :generations-dir gens-dir
+                             :generations-dir-present-p gens-present))
+        (list :healthy-p t
+              :details (list :btrfs-available nil
+                             :btrfs-root-device nil
+                             :btrfs-binary btrfs-bin
+                             :generations-dir gens-dir
+                             :generations-dir-present-p gens-present)))))
+
+(defun %btrfs-trim-dir (path)
+  (let ((trimmed (string-right-trim "/" path)))
+    (if (zerop (length trimmed)) "/" trimmed)))
+
+(defun %with-btrfs-top (provider fn)
+  "Temporarily mount PROVIDER's btrfs root device (subvolid=5) at btrfs-top-mount,
+call (FUNCALL FN top-mount), and ALWAYS unmount in UNWIND-PROTECT."
+  (let ((root-dev (%btrfs-effective-root-device provider)))
+    (unless root-dev
+      (error "Btrfs root filesystem not detected (is / mounted on btrfs?)"))
+    (let ((mount-bin (%find-executable '("mount")))
+          (umount-bin (%find-executable '("umount")))
+          (top (%btrfs-trim-dir (btrfs-snap-top-mount provider)))
+          (mounted nil))
+      (unless (and mount-bin umount-bin)
+        (error "Cannot manage btrfs snapshots: mount/umount binaries not found"))
+      (ensure-directories-exist (sb-ext:parse-native-namestring (format nil "~A/" top)))
+      (unwind-protect
+           (progn
+             (multiple-value-bind (code out)
+                 (%run-program-capture mount-bin (list "-t" "btrfs" "-o" "subvolid=5" root-dev top))
+               (unless (zerop code)
+                 (error "Failed to mount btrfs top-level ~A on ~A (exit ~D): ~A"
+                        root-dev top code (string-trim '(#\Space #\Tab #\Newline #\Return) out)))
+               (setf mounted t))
+             (funcall fn top))
+        (when mounted
+          (ignore-errors (%run-program-capture umount-bin (list top))))))))
+
+(defun %btrfs-read-sexp-file (path)
+  "Read one pure-data s-expression from PATH (*READ-EVAL* NIL, no # macros).
+Returns (VALUES form T) if PATH exists, or (VALUES NIL NIL) if missing."
+  (with-open-file (in (sb-ext:parse-native-namestring path)
+                      :direction :input :if-does-not-exist nil
+                      :external-format :utf-8)
+    (if (null in)
+        (values nil nil)
+        (with-standard-io-syntax
+          (let* ((*read-eval* nil)
+                 (*readtable* *data-readtable*)
+                 (*package* (find-package :cl-lblm))
+                 (eof (gensym "EOF"))
+                 (form (read in nil eof)))
+            (when (eq form eof)
+              (error "~A is empty" path))
+            (unless (eq (read in nil eof) eof)
+              (error "Unexpected trailing form in ~A" path))
+            (values form t))))))
+
+(defun %btrfs-write-sexp-atomic (path form)
+  "Write pure-data s-expression FORM to PATH atomically via temp file + fsync + rename."
+  (let* ((tmp (format nil "~A.tmp.~D.~D" path (sb-posix:getpid) (get-internal-real-time)))
+         (committed nil))
+    (ensure-directories-exist (sb-ext:parse-native-namestring path))
+    (unwind-protect
+         (progn
+           (with-open-file (out (sb-ext:parse-native-namestring tmp)
+                                :direction :output
+                                :if-exists :supersede
+                                :if-does-not-exist :create
+                                :external-format :utf-8)
+             (with-standard-io-syntax
+               (let ((*print-pretty* t)
+                     (*print-case* :downcase)
+                     (*print-circle* nil)
+                     (*print-readably* nil)
+                     (*package* (find-package :cl-lblm)))
+                 (prin1 form out)
+                 (terpri out)))
+             (finish-output out)
+             (ignore-errors (sb-posix:fsync (sb-sys:fd-stream-fd out))))
+           (ignore-errors (sb-posix:chmod tmp #o644))
+           (sb-posix:rename tmp path)
+           (setf committed t))
+      (unless committed
+        (when (%exists-p tmp)
+          (ignore-errors (sb-posix:unlink tmp)))))
+    path))
+
+(defun %btrfs-state-path (provider)
+  (format nil "~A/state.sexp" (%btrfs-trim-dir (btrfs-snap-generations-dir provider))))
+
+(defun %btrfs-descriptor-dir (provider id)
+  (format nil "~A/~A" (%btrfs-trim-dir (btrfs-snap-generations-dir provider)) id))
+
+(defun %btrfs-descriptor-path (provider id)
+  (format nil "~A/generation.sexp" (%btrfs-descriptor-dir provider id)))
+
+(defun %btrfs-default-state ()
+  (list :slot :os
+        :active nil
+        :known-good nil
+        :trial nil
+        :trial-boot-attempts 0
+        :max-trial-boots 2
+        :unhealthy nil
+        :last-rollback nil))
+
+(defun %btrfs-read-state (provider)
+  (let ((path (%btrfs-state-path provider)))
+    (multiple-value-bind (raw present) (%btrfs-read-sexp-file path)
+      (if (not present)
+          (%btrfs-default-state)
+          (progn
+            (unless (and (%proper-list-p raw) (%plist-p raw)
+                         (typep (getf raw :active) '(or null string))
+                         (typep (getf raw :known-good) '(or null string))
+                         (typep (getf raw :trial) '(or null string))
+                         (typep (getf raw :trial-boot-attempts) '(or null (integer 0 *)))
+                         (typep (getf raw :max-trial-boots) '(or null (integer 1 *)))
+                         (%string-list-p (getf raw :unhealthy)))
+              (error "Malformed OS generation state file ~A" path))
+            (list :slot :os
+                  :active (getf raw :active)
+                  :known-good (getf raw :known-good)
+                  :trial (getf raw :trial)
+                  :trial-boot-attempts (or (getf raw :trial-boot-attempts) 0)
+                  :max-trial-boots (or (getf raw :max-trial-boots) 2)
+                  :unhealthy (copy-list (getf raw :unhealthy))
+                  :last-rollback (getf raw :last-rollback)))))))
+
+(defun %btrfs-read-descriptor (provider id)
+  (when (%valid-snapshot-id-p id)
+    (let ((raw (handler-case
+                   (multiple-value-bind (form present)
+                       (%btrfs-read-sexp-file (%btrfs-descriptor-path provider id))
+                     (when present form))
+                 (error () nil))))
+      (when (and (consp raw) (%proper-list-p raw) (%plist-p raw)
+                 (%valid-snapshot-subvol-p (getf raw :subvol))
+                 (typep (getf raw :description) '(or null string))
+                 (typep (getf raw :created-at) '(or null (integer 0 *)))
+                 (typep (getf raw :pinned) 'boolean)
+                 (%proper-list-p (getf raw :metadata))
+                 (%plist-p (getf raw :metadata)))
+        raw))))
+
+(defun %btrfs-hydrate-snapshot (id desc state)
+  (let* ((active-p (and (stringp (getf state :active)) (string= id (getf state :active))))
+         (known-good-p (and (stringp (getf state :known-good)) (string= id (getf state :known-good))))
+         (trial-p (and (stringp (getf state :trial)) (string= id (getf state :trial))))
+         (unhealthy-p (and (member id (getf state :unhealthy) :test #'string=) t))
+         (pinned-p (and (getf desc :pinned) t))
+         (status (cond
+                   (trial-p :trial)
+                   (unhealthy-p :unhealthy)
+                   (known-good-p :known-good)
+                   (t :available))))
+    (make-instance 'os-snapshot
+                   :id id
+                   :subvol (getf desc :subvol)
+                   :status status
+                   :active-p active-p
+                   :known-good-p known-good-p
+                   :trial-p trial-p
+                   :unhealthy-p unhealthy-p
+                   :pinned-p pinned-p
+                   :description (or (getf desc :description) "")
+                   :created-at (getf desc :created-at)
+                   :metadata (getf desc :metadata))))
+
+(defun %snapshot-older-p (a b)
+  (let ((ta (or (os-snapshot-created-at a) 0))
+        (tb (or (os-snapshot-created-at b) 0)))
+    (or (< ta tb)
+        (and (= ta tb) (string< (os-snapshot-id a) (os-snapshot-id b))))))
+
+(defun %snapshot-newer-p (a b)
+  (let ((ta (or (os-snapshot-created-at a) 0))
+        (tb (or (os-snapshot-created-at b) 0)))
+    (or (> ta tb)
+        (and (= ta tb) (string> (os-snapshot-id a) (os-snapshot-id b))))))
+
+(defmethod provider-list-snapshots ((provider btrfs-snapshot-provider))
+  (let* ((gens-dir (%btrfs-trim-dir (btrfs-snap-generations-dir provider)))
+         (state (%btrfs-read-state provider))
+         (snaps nil))
+    (dolist (entry (%directory-entries gens-dir))
+      (when (%valid-snapshot-id-p entry)
+        (let ((desc (%btrfs-read-descriptor provider entry)))
+          (when desc
+            (push (%btrfs-hydrate-snapshot entry desc state) snaps)))))
+    (sort snaps #'%snapshot-older-p)))
+
+(defmethod provider-create-snapshot ((provider btrfs-snapshot-provider) id
+                                     &key description source-subvol pinned)
+  (unless (%valid-snapshot-id-p id)
+    (error "Invalid OS snapshot id ~S (must match [A-Za-z0-9._-]+, max 64, no '..' or '/')" id))
+  (unless (typep description '(or null string))
+    (error "Invalid OS snapshot :description ~S" description))
+  (when (and source-subvol (not (%valid-snapshot-subvol-p source-subvol)))
+    (error "Invalid OS snapshot :source-subvol ~S" source-subvol))
+  (let ((desc-path (%btrfs-descriptor-path provider id)))
+    (when (%exists-p desc-path)
+      (error "OS snapshot ~A already exists" id))
+    (let* ((state (%btrfs-read-state provider))
+           (active-id (getf state :active))
+           (active-desc (and active-id (%btrfs-read-descriptor provider active-id)))
+           (src-subvol (or source-subvol
+                           (and active-desc (getf active-desc :subvol))
+                           "@root"))
+           (btrfs-bin (%find-executable '("btrfs"))))
+      (unless btrfs-bin
+        (error "Cannot create OS snapshot ~A: btrfs binary not found" id))
+      (%with-btrfs-top
+       provider
+       (lambda (top)
+         (let ((snaps-root (format nil "~A/@snapshots" top))
+               (src-path (format nil "~A/~A" top src-subvol))
+               (dst-path (format nil "~A/@snapshots/~A" top id)))
+           (unless (%exists-p snaps-root)
+             (multiple-value-bind (code out)
+                 (%run-program-capture btrfs-bin (list "subvolume" "create" snaps-root))
+               (unless (zerop code)
+                 (error "Failed to create @snapshots subvolume (exit ~D): ~A"
+                        code (string-trim '(#\Space #\Tab #\Newline #\Return) out)))))
+           (when (%exists-p dst-path)
+             (error "Target btrfs subvolume @snapshots/~A already exists" id))
+           (multiple-value-bind (code out)
+               (%run-program-capture btrfs-bin (list "subvolume" "snapshot" src-path dst-path))
+             (unless (zerop code)
+               (error "btrfs subvolume snapshot ~A -> ~A failed (exit ~D): ~A"
+                      src-path dst-path code
+                      (string-trim '(#\Space #\Tab #\Newline #\Return) out)))))))
+      (let ((desc (list :id id
+                        :subvol (format nil "@snapshots/~A" id)
+                        :description (or description "")
+                        :created-at (get-universal-time)
+                        :pinned (not (null pinned))
+                        :metadata nil)))
+        (%btrfs-write-sexp-atomic desc-path desc)
+        (%btrfs-hydrate-snapshot id desc state)))))
+
+(defmethod provider-activate-snapshot ((provider btrfs-snapshot-provider) id
+                                       &key (trial t) (max-trial-boots 2))
+  (unless (%valid-snapshot-id-p id)
+    (error "Invalid OS snapshot id ~S" id))
+  (let ((desc (%btrfs-read-descriptor provider id)))
+    (unless desc
+      (error "OS snapshot ~A not found" id))
+    (let* ((state (%btrfs-read-state provider))
+           (max-boots (max 1 (if (integerp max-trial-boots) max-trial-boots 2)))
+           (unhealthy (remove id (getf state :unhealthy) :test #'string=))
+           (new-state (list :slot :os
+                            :active id
+                            :known-good (if trial (getf state :known-good) id)
+                            :trial (if trial id nil)
+                            :trial-boot-attempts 0
+                            :max-trial-boots (if trial max-boots (or (getf state :max-trial-boots) 2))
+                            :unhealthy unhealthy
+                            :last-rollback (getf state :last-rollback))))
+      (%btrfs-write-sexp-atomic (%btrfs-state-path provider) new-state)
+      (%btrfs-hydrate-snapshot id desc new-state))))
+
+(defmethod provider-confirm-snapshot ((provider btrfs-snapshot-provider))
+  (let* ((state (%btrfs-read-state provider))
+         (active (getf state :active))
+         (desc (and active (%btrfs-read-descriptor provider active))))
+    (unless (and active desc)
+      (error "No active OS snapshot found to confirm"))
+    (let ((new-state (list :slot :os
+                           :active active
+                           :known-good active
+                           :trial nil
+                           :trial-boot-attempts 0
+                           :max-trial-boots (or (getf state :max-trial-boots) 2)
+                           :unhealthy (remove active (getf state :unhealthy) :test #'string=)
+                           :last-rollback (getf state :last-rollback))))
+      (%btrfs-write-sexp-atomic (%btrfs-state-path provider) new-state)
+      (%btrfs-hydrate-snapshot active desc new-state))))
+
+(defmethod provider-rollback-snapshot ((provider btrfs-snapshot-provider) &key id)
+  (when (and id (not (%valid-snapshot-id-p id)))
+    (error "Invalid rollback OS snapshot id ~S" id))
+  (let* ((state (%btrfs-read-state provider))
+         (old-active (getf state :active))
+         (target (or id (getf state :known-good))))
+    (unless target
+      (error "No known-good OS snapshot available for rollback"))
+    (unless (%btrfs-read-descriptor provider target)
+      (error "Target rollback OS snapshot ~A not found" target))
+    (let ((new-state (list :slot :os
+                           :active target
+                           :known-good (getf state :known-good)
+                           :trial nil
+                           :trial-boot-attempts 0
+                           :max-trial-boots (or (getf state :max-trial-boots) 2)
+                           :unhealthy (getf state :unhealthy)
+                           :last-rollback (list :from old-active :to target :reason :manual-rollback))))
+      (%btrfs-write-sexp-atomic (%btrfs-state-path provider) new-state)
+      (list :slot :os :from old-active :to target :rolled-back t))))
+
+(defmethod provider-delete-snapshot ((provider btrfs-snapshot-provider) id)
+  (unless (%valid-snapshot-id-p id)
+    (error "Invalid OS snapshot id ~S" id))
+  (let* ((state (%btrfs-read-state provider))
+         (desc (%btrfs-read-descriptor provider id)))
+    (unless desc
+      (error "OS snapshot ~A not found" id))
+    (when (and (stringp (getf state :active)) (string= id (getf state :active)))
+      (error "Refusing to delete active OS snapshot ~A" id))
+    (when (and (stringp (getf state :known-good)) (string= id (getf state :known-good)))
+      (error "Refusing to delete known-good OS snapshot ~A" id))
+    (when (and (stringp (getf state :trial)) (string= id (getf state :trial)))
+      (error "Refusing to delete trial OS snapshot ~A" id))
+    (when (getf desc :pinned)
+      (error "Refusing to delete pinned OS snapshot ~A" id))
+    (let ((subvol (getf desc :subvol)))
+      (when (string= subvol "@root")
+        (error "Refusing to delete baseline @root subvolume for snapshot ~A" id))
+      (let ((btrfs-bin (%find-executable '("btrfs"))))
+        (unless btrfs-bin
+          (error "Cannot delete OS snapshot ~A: btrfs binary not found" id))
+        (%with-btrfs-top
+         provider
+         (lambda (top)
+           (let ((sub-path (format nil "~A/~A" top subvol)))
+             (when (%exists-p sub-path)
+               (multiple-value-bind (code out)
+                   (%run-program-capture btrfs-bin (list "subvolume" "delete" sub-path))
+                 (unless (zerop code)
+                   (error "btrfs subvolume delete ~A failed (exit ~D): ~A"
+                          sub-path code (string-trim '(#\Space #\Tab #\Newline #\Return) out))))))))))
+    (let ((dir (%btrfs-descriptor-dir provider id)))
+      (when (%exists-p dir)
+        (%delete-tree dir)))
+    (when (member id (getf state :unhealthy) :test #'string=)
+      (let ((new-state (copy-list state)))
+        (setf (getf new-state :unhealthy) (remove id (getf state :unhealthy) :test #'string=))
+        (%btrfs-write-sexp-atomic (%btrfs-state-path provider) new-state)))
+    (list :deleted t :id id)))
+
+(defun %snapshot-protected-p (snap)
+  (or (os-snapshot-active-p snap)
+      (os-snapshot-known-good-p snap)
+      (os-snapshot-trial-p snap)
+      (os-snapshot-pinned-p snap)
+      (string= (os-snapshot-subvol snap) "@root")))
+
+(defmethod provider-prune-snapshots ((provider btrfs-snapshot-provider) &key (keep 5))
+  (unless (and (integerp keep) (>= keep 0))
+    (error "Invalid :keep ~S (expected non-negative integer)" keep))
+  (let* ((all (provider-list-snapshots provider))
+         (candidates (remove-if #'%snapshot-protected-p all))
+         (to-delete (reverse (nthcdr keep (sort candidates #'%snapshot-newer-p))))
+         (deleted nil))
+    (dolist (snap to-delete)
+      (let ((id (os-snapshot-id snap)))
+        (provider-delete-snapshot provider id)
+        (push id deleted)))
+    (nreverse deleted)))

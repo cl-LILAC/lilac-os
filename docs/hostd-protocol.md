@@ -1,6 +1,6 @@
 # lilac-hostd Consolidated Host Daemon Protocol (v0)
 
-`lilac-hostd` is an ordinary supervised `lilac-os` daemon running **above** PID 1 (`lilac-init`). Instead of giving PID 1 or unprivileged desktop sessions direct root capabilities for hardware/subsystem plumbing, `lilac-hostd` consolidates privileged host operations behind pluggable domain providers (starting with `linux-network-provider`, extensible to storage, audio, Bluetooth, and input without changing the wire transport).
+`lilac-hostd` is an ordinary supervised `lilac-os` daemon running **above** PID 1 (`lilac-init`). Instead of giving PID 1 or unprivileged desktop sessions direct root capabilities for hardware/subsystem plumbing, `lilac-hostd` consolidates privileged host operations behind pluggable domain providers (`linux-network-provider` and `btrfs-snapshot-provider` by default, extensible to audio, Bluetooth, and input without changing the wire transport).
 
 - **Default socket:** `/run/lilac/hostd.sock` (mode `0666` so unprivileged desktop users and `lilac-ctl` can reach the daemon)
 - **Readiness:** Writes `ready\n` to `$LILAC_NOTIFY_FD` (`s6`-style via `lilac-spawn --notify-fifo`) after binding `/run/lilac/hostd.sock` and running `provider-start` on registered providers.
@@ -8,8 +8,8 @@
   - Newline-delimited pure-data s-expressions (`*read-eval*` strictly `NIL`).
   - Both server and client reject reader macros (`#`, `#1=` cyclic/shared data, `#.`, `#S`, `#()`, `'`, `` ` ``, `,`, `;`), package-qualified symbols (`pkg:sym`), nesting deeper than 64, tokens longer than 1024 characters, and trailing data.
   - 64 KiB maximum request line length; 64 maximum concurrent clients; 1 MiB default client response cap.
-  - Strict interface name validation (`1..15` ASCII `[A-Za-z0-9._:-]`, no `..`, no `/`, no whitespace, no leading `-`) and strict IPv4/IPv6/domain validation before any syscall or subprocess.
-  - Zero shell execution (`/bin/sh` is never invoked; `ip` and `dhcpcd`/`dhclient`/`udhcpc` are executed directly with argument vectors).
+  - Strict interface name validation (`1..15` ASCII `[A-Za-z0-9._:-]`, no `..`, no `/`, no whitespace, no leading `-`), strict IPv4/IPv6/CIDR/domain validation, and strict OS snapshot ID validation (`1..64` ASCII `[A-Za-z0-9._-]`, not `.`, no `..`, no `/`) before any syscall or subprocess.
+  - Zero shell execution (`/bin/sh` is never invoked; `ip`, `dhcpcd`/`dhclient`/`udhcpc`, `mount`/`umount`, and `btrfs` are executed directly with argument vectors).
 
 ## Framing & Envelopes
 
@@ -86,6 +86,33 @@ Standard error `:type` keywords: `:invalid-args`, `:provider-not-found`, `:unkno
  :nameservers ("10.0.2.3"))
 ```
 
+### OS Snapshot (`os-snapshot`)
+
+```lisp
+(:id "os-002"
+ :subvol "@snapshots/os-002"
+ :status :trial
+ :active-p t
+ :known-good-p nil
+ :trial-p t
+ :unhealthy-p nil
+ :pinned-p nil
+ :description "Kernel upgrade candidate"
+ :created-at 3985000000
+ :metadata nil)
+```
+
+`status` is `:trial`, `:unhealthy`, `:known-good`, or `:available` (in that order of precedence) and must agree with the boolean flags.
+
+### OS Rollback Result
+
+```lisp
+(:slot :os
+ :from "os-002"
+ :to "os-001"
+ :rolled-back t)
+```
+
 ## Wire Operations
 
 | Op | Args | Result |
@@ -100,13 +127,22 @@ Standard error `:type` keywords: `:invalid-args`, `:provider-not-found`, `:unkno
 | `:net-dhcp` | `(:name "eth0")` | DHCP result plist after bringing link up and acquiring a lease. |
 | `:net-set-dns` | `(:nameservers ("1.1.1.1") :search-domains ("lan"))` | Updated DNS configuration plist after atomic `resolv.conf` replacement. |
 | `:net-status` | `nil` | Combined snapshot `(:links (...) :routes (...) :dns (...))`. |
+| `:os-list` | `nil` | List of `os-snapshot` plists sorted by creation time and ID. |
+| `:os-create` | `(:id "os-002" :description "..." :source-subvol nil :pinned nil)` | Newly created writable btrfs `os-snapshot` plist (`@snapshots/<id>`). |
+| `:os-delete` | `(:id "os-002")` | `(:deleted t :id "os-002")` after deleting subvolume & descriptor (refuses active, known-good, trial, pinned, or `@root`). |
+| `:os-activate` | `(:id "os-002" :trial t :max-trial-boots 2)` | Updated `os-snapshot` plist after staging next-boot activation in `state.sexp`. |
+| `:os-confirm` | `nil` | Updated `os-snapshot` plist after promoting the active OS snapshot to `:known-good`. |
+| `:os-rollback` | `(:id nil)` | `(:slot :os :from "..." :to "..." :rolled-back t)` staging rollback to known-good (or explicit `:id`). |
+| `:os-prune` | `(:keep 5)` | List of deleted snapshot ID strings (always keeps active, known-good, trial, pinned, `@root`, plus newest `keep` remaining). |
 | `:shutdown` | `nil` | `(:accepted t :action :shutdown)` |
 
 ## CLI Usage
 
 ```sh
-lilac-hostd --serve [--socket /run/lilac/hostd.sock] [--no-auto-dhcp] [--resolv-conf /etc/resolv.conf]
+lilac-hostd --serve [--socket /run/lilac/hostd.sock] [--no-auto-dhcp] [--resolv-conf /etc/resolv.conf] [--network-config /etc/lilac/network.sexp] [--os-generations-dir /var/lib/lilac/os-generations]
 lilac-hostd --ctl /run/lilac/hostd.sock ping
 lilac-hostd --ctl /run/lilac/hostd.sock links
+lilac-hostd --ctl /run/lilac/hostd.sock snapshots
 lilac-hostd --ctl /run/lilac/hostd.sock '(:op :net-up :args (:name "eth0"))'
+lilac-hostd --ctl /run/lilac/hostd.sock '(:op :os-create :args (:id "os-002" :description "Pre-upgrade"))'
 ```
