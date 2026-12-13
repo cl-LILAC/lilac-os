@@ -1,9 +1,10 @@
 SBCL         ?= sbcl
 SBCL_HEAP_MB ?= 64
 LILAC_INIT   ?= ../lilac-init
+GENERIX_DIR  ?= ../generix
 LOGD_BIN     := build/lilac-logd
 
-.PHONY: test build-logd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial image boot-qemu clean
+.PHONY: test build-logd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop image boot-qemu clean
 
 test:
 	$(SBCL) --noinform --non-interactive --load tests/run-tests.lisp
@@ -65,6 +66,31 @@ qemu-serial:
 smoke-qemu-serial:
 	./scripts/smoke-qemu-serial.sh
 
+stage-desktop: build-logd
+	$(MAKE) -C $(LILAC_INIT) all
+	install -Dm755 $(LILAC_INIT)/build/cl-init image/desktop/mkosi.extra/usr/local/bin/cl-init
+	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/desktop/mkosi.extra/usr/local/libexec/lilac-spawn
+	install -Dm755 $(LOGD_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-logd
+	rm -rf image/desktop/mkosi.extra/opt/generix
+	mkdir -p image/desktop/mkosi.extra/opt/generix/build image/desktop/mkosi.extra/opt/generix/scripts
+	cp -a $(GENERIX_DIR)/generix.asd $(GENERIX_DIR)/lisp $(GENERIX_DIR)/apps image/desktop/mkosi.extra/opt/generix/
+	cp -a $(GENERIX_DIR)/scripts/run-standalone.lisp image/desktop/mkosi.extra/opt/generix/scripts/
+	install -Dm755 $(GENERIX_DIR)/build/libhal_wlroots.so image/desktop/mkosi.extra/opt/generix/build/libhal_wlroots.so
+	install -Dm755 $(GENERIX_DIR)/build/libgenerix_font.so image/desktop/mkosi.extra/opt/generix/build/libgenerix_font.so
+	install -Dm755 $(GENERIX_DIR)/build/libgenerix_pty.so image/desktop/mkosi.extra/opt/generix/build/libgenerix_pty.so
+
+image-desktop: check-image-tools stage-desktop
+	cd image/desktop && mkosi -f build
+
+image-desktop-fresh: check-image-tools stage-desktop
+	cd image/desktop && mkosi -ff build
+
+qemu-desktop:
+	./scripts/run-qemu-desktop.sh
+
+smoke-qemu-desktop:
+	./scripts/smoke-qemu-desktop.sh
+
 image: check-image-tools
 	cd image && mkosi build
 
@@ -77,4 +103,9 @@ clean:
 		image/minimal/mkosi.output image/minimal/mkosi.cache image/minimal/mkosi.builddir \
 		image/minimal/mkosi.extra/usr/local/bin/cl-init \
 		image/minimal/mkosi.extra/usr/local/bin/lilac-logd \
-		image/minimal/mkosi.extra/usr/local/libexec/lilac-spawn
+		image/minimal/mkosi.extra/usr/local/libexec/lilac-spawn \
+		image/desktop/mkosi.output image/desktop/mkosi.cache image/desktop/mkosi.builddir \
+		image/desktop/mkosi.extra/usr/local/bin/cl-init \
+		image/desktop/mkosi.extra/usr/local/bin/lilac-logd \
+		image/desktop/mkosi.extra/usr/local/libexec/lilac-spawn \
+		image/desktop/mkosi.extra/opt/generix
