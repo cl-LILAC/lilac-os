@@ -490,6 +490,100 @@
         (%ctl-parse-error base "Unexpected arguments for ~(~A~): ~{~A~^ ~}" cmd args)))
     (append base (list :command cmd))))
 
+(defun %ctl-parse-reload (rest base)
+  (let ((path nil)
+        (dir nil)
+        (sexp (getf base :sexp))
+        (cur rest))
+    (loop while cur do
+      (let ((tok (pop cur)))
+        (cond
+          ((string= tok "--sexp")
+           (setf sexp t))
+          ((string= tok "--path")
+           (unless cur
+             (return-from %ctl-parse-reload
+               (%ctl-parse-error base "Missing value for --path")))
+           (setf path (pop cur)))
+          ((string= tok "--dir")
+           (unless cur
+             (return-from %ctl-parse-reload
+               (%ctl-parse-error base "Missing value for --dir")))
+           (setf dir (pop cur)))
+          (t
+           (return-from %ctl-parse-reload
+             (%ctl-parse-error base "Unknown reload option or argument: ~A" tok))))))
+    (let ((opts (copy-list base)))
+      (setf (getf opts :sexp) sexp)
+      (append opts (list :command :reload :path path :dir dir)))))
+
+(defun %ctl-parse-import-unit (rest base)
+  (let ((name nil)
+        (instance nil)
+        (autostart nil)
+        (write nil)
+        (out-path nil)
+        (dropin-dir "/etc/lilac/services.d")
+        (dropin-dir-supplied nil)
+        (reload nil)
+        (sexp (getf base :sexp))
+        (pos nil)
+        (cur rest))
+    (loop while cur do
+      (let ((tok (pop cur)))
+        (cond
+          ((string= tok "--sexp")
+           (setf sexp t))
+          ((string= tok "--name")
+           (unless cur
+             (return-from %ctl-parse-import-unit
+               (%ctl-parse-error base "Missing value for --name")))
+           (setf name (pop cur)))
+          ((string= tok "--instance")
+           (unless cur
+             (return-from %ctl-parse-import-unit
+               (%ctl-parse-error base "Missing value for --instance")))
+           (setf instance (pop cur)))
+          ((string= tok "--enable")
+           (setf autostart t))
+          ((string= tok "--write")
+           (setf write t))
+          ((string= tok "--out")
+           (unless cur
+             (return-from %ctl-parse-import-unit
+               (%ctl-parse-error base "Missing value for --out")))
+           (setf out-path (pop cur)))
+          ((string= tok "--dropin-dir")
+           (unless cur
+             (return-from %ctl-parse-import-unit
+               (%ctl-parse-error base "Missing value for --dropin-dir")))
+           (setf dropin-dir (pop cur)
+                 dropin-dir-supplied t))
+          ((string= tok "--reload")
+           (setf reload t))
+          ((and (> (length tok) 0) (char= (char tok 0) #\-))
+           (return-from %ctl-parse-import-unit
+             (%ctl-parse-error base "Unknown import-unit option: ~A" tok)))
+          (t
+           (push tok pos)))))
+    (setf pos (nreverse pos))
+    (unless (= (length pos) 1)
+      (return-from %ctl-parse-import-unit
+        (%ctl-parse-error base
+                          "Usage: import-unit <unit-path-or-name> [--name SLUG] [--instance STR] [--enable] [--write] [--out PATH] [--dropin-dir DIR] [--reload]")))
+    (let ((opts (copy-list base)))
+      (setf (getf opts :sexp) sexp)
+      (append opts (list :command :import-unit
+                         :unit (first pos)
+                         :name name
+                         :instance instance
+                         :autostart autostart
+                         :write write
+                         :out-path out-path
+                         :dropin-dir dropin-dir
+                         :dropin-dir-supplied dropin-dir-supplied
+                         :reload reload)))))
+
 (defun parse-ctl-args (argv)
   "Pure argument parser for lilac-ctl (ARGV excludes the program name).
 Returns a plist describing global socket/format options and the parsed command."
@@ -548,10 +642,12 @@ Returns a plist describing global socket/format options and the parsed command."
           (:help
            (setf (getf base :help) t)
            (append base (list :command :help)))
-          (:status     (%ctl-parse-no-arg-command :status tail base))
-          (:services   (%ctl-parse-no-arg-command :services tail base))
-          (:service    (%ctl-parse-service tail base))
-          (:faults     (%ctl-parse-no-arg-command :faults tail base))
+          (:status      (%ctl-parse-no-arg-command :status tail base))
+          (:services    (%ctl-parse-no-arg-command :services tail base))
+          (:service     (%ctl-parse-service tail base))
+          (:reload      (%ctl-parse-reload tail base))
+          (:import-unit (%ctl-parse-import-unit tail base))
+          (:faults      (%ctl-parse-no-arg-command :faults tail base))
           (:fault      (%ctl-parse-fault tail base))
           (:logs       (%ctl-parse-logs tail base))
           (:log-submit (%ctl-parse-log-submit tail base))
@@ -728,6 +824,8 @@ Returns a plist describing global socket/format options and the parsed command."
   (format stream "  status~%")
   (format stream "  services~%")
   (format stream "  service <start|stop|restart|inspect> <name>~%")
+  (format stream "  reload [--path PATH] [--dir DIR]~%")
+  (format stream "  import-unit <unit> [--name SLUG] [--instance STR] [--enable] [--write] [--out PATH] [--dropin-dir DIR] [--reload]~%")
   (format stream "  faults~%")
   (format stream "  fault resolve <id> <restart>~%")
   (format stream "  logs [--limit N] [--source S] [--level L] [--subsystem S] [--contains STR]~%")
@@ -1059,6 +1157,71 @@ output to STREAM. Returns (values structured-result exit-code)."
                (emit nil
                      (lambda () (format stream "Service ~A not found.~%" (%ctl-str name)))
                      1))))
+
+        (:reload
+         (let ((res (reload-os-manifests backend
+                                         :path (getf parsed-opts :path)
+                                         :dir (getf parsed-opts :dir))))
+           (emit res
+                 (lambda ()
+                   (let ((added (getf res :added))
+                         (updated (getf res :updated))
+                         (total (getf res :total)))
+                     (format stream "Reloaded manifests: ~D total (added: ~A; updated: ~A)~%"
+                             total
+                             (if added
+                                 (%ctl-join-strings (mapcar #'%ctl-str added) ", ")
+                                 "none")
+                             (if updated
+                                 (%ctl-join-strings (mapcar #'%ctl-str updated) ", ")
+                                 "none")))))))
+
+        (:import-unit
+         (let* ((res (import-systemd-unit (getf parsed-opts :unit)
+                                          :name (getf parsed-opts :name)
+                                          :instance (getf parsed-opts :instance)
+                                          :autostart (getf parsed-opts :autostart)
+                                          :write (getf parsed-opts :write)
+                                          :out-path (getf parsed-opts :out-path)
+                                          :dropin-dir (getf parsed-opts :dropin-dir)))
+                (reload-res (when (getf parsed-opts :reload)
+                              (if (getf parsed-opts :dropin-dir-supplied)
+                                  (reload-os-manifests backend :dir (getf parsed-opts :dropin-dir))
+                                  (reload-os-manifests backend))))
+                (full (if reload-res
+                          (append res (list :reload reload-res))
+                          res)))
+           (emit full
+                 (lambda ()
+                   (when (getf res :written)
+                     (format stream "Wrote ~A (service :~A)~%"
+                             (getf res :written)
+                             (%ctl-str (getf res :name))))
+                   (when reload-res
+                     (let ((added (getf reload-res :added))
+                           (updated (getf reload-res :updated))
+                           (total (getf reload-res :total)))
+                       (format stream "Reloaded manifests: ~D total (added: ~A; updated: ~A)~%"
+                               total
+                               (if added
+                                   (%ctl-join-strings (mapcar #'%ctl-str added) ", ")
+                                   "none")
+                               (if updated
+                                   (%ctl-join-strings (mapcar #'%ctl-str updated) ", ")
+                                   "none"))))
+                   (let ((warnings (getf res :warnings))
+                         (notes (getf res :notes)))
+                     (when warnings
+                       (format stream "Warnings (~D):~%" (length warnings))
+                       (dolist (w warnings)
+                         (format stream "  - ~A~%" w)))
+                     (when notes
+                       (format stream "Notes (~D):~%" (length notes))
+                       (dolist (n notes)
+                         (format stream "  - ~A~%" n))))
+                   (when (or (getf res :written) (getf res :warnings) (getf res :notes) reload-res)
+                     (terpri stream))
+                   (write-string (getf res :rendered) stream)))))
 
         (:faults
          (let ((faults (list-os-faults backend)))

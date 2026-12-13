@@ -172,6 +172,9 @@ A NIL deadline means poll the nonblocking socket without waiting."
 (defun %symbol-list-p (value)
   (and (%proper-list-p value) (every #'symbolp value)))
 
+(defun %keyword-list-p (value)
+  (and (%proper-list-p value) (every #'keywordp value)))
+
 (defun %fields (channel data &rest fields)
   "Validate the field types. Optional fields accept NIL."
   (unless (%plist-p data)
@@ -350,6 +353,27 @@ takes ownership only after validating its acknowledgement."
 
 (defmethod restart-os-service ((backend cl-init-backend) name)
   (%control-service backend :restart-service name))
+
+(defmethod reload-os-manifests ((backend cl-init-backend) &key path dir)
+  (check-type path (or null string pathname))
+  (check-type dir (or null string pathname))
+  (let ((args nil))
+    (when dir
+      (setf args (list* :dir (namestring dir) args)))
+    (when path
+      (setf args (list* :path (namestring path) args)))
+    (%request backend :reload-manifests args
+              (lambda (channel result)
+                (%fields channel result
+                         :reloaded 'boolean
+                         :added '(satisfies %keyword-list-p)
+                         :updated '(satisfies %keyword-list-p)
+                         :total '(integer 0 *))
+                (unless (%present-p result :reloaded)
+                  (%protocol-error channel "Missing :RELOADED in reload-manifests reply"))
+                (unless (%present-p result :total)
+                  (%protocol-error channel "Missing :TOTAL in reload-manifests reply"))
+                result))))
 
 (defmethod invoke-os-restart ((backend cl-init-backend) fault-id restart)
   (check-type fault-id (integer 1 *))

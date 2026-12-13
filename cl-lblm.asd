@@ -23,6 +23,7 @@
        (:file "system")))
      (:file "logd")
      (:file "hostd")
+     (:file "unit-import")
      (:file "ctl")
      (:file "install-spec")
      (:file "install")))))

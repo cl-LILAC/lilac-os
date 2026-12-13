@@ -39,6 +39,7 @@
    #:start-os-service
    #:stop-os-service
    #:restart-os-service
+   #:reload-os-manifests
    #:invoke-os-restart
    #:request-os-power
    #:list-os-generations
@@ -234,6 +235,13 @@
    #:parse-ctl-args
    #:execute-ctl-command
    #:lilac-ctl-cli-main
+   ;; Systemd .service -> lilac-init S-expression importer (Path C)
+   #:unit-import-error
+   #:parse-systemd-unit
+   #:translate-systemd-unit
+   #:render-imported-service-lisp
+   #:import-systemd-unit
+   #:find-systemd-unit-file
    ;; Declarative install-spec & persistent btrfs installer (lilac-install)
    #:install-spec-error
    #:install-error

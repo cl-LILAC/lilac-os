@@ -174,6 +174,13 @@
     (declare (ignore name))
     (%unsupported backend :restart-service)))
 
+(defgeneric reload-os-manifests (backend &key path dir)
+  (:documentation "Reload declarative service manifests (and optional drop-in DIR) on BACKEND.
+Returns a plist (:RELOADED boolean :ADDED keywords :UPDATED keywords :TOTAL non-neg-integer).")
+  (:method ((backend os-backend) &key path dir)
+    (declare (ignore path dir))
+    (%unsupported backend :reload-manifests)))
+
 (defgeneric invoke-os-restart (backend fault-id restart)
   (:documentation "Resolve FAULT-ID with a named restart and return the resolution plist.")
   (:method ((backend os-backend) fault-id restart)

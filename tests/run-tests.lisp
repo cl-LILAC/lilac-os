@@ -1469,6 +1469,378 @@
                     (getf res :dry-run)
                     (search "/dev/nvme0n1" (get-output-stream-string out))))))))
 
+;; 10. Path C: systemd .service parser/translator, drop-in writer, and reload-os-manifests.
+(defun test-unit-import-and-reload (directory)
+  (let* ((sshd-unit "[Unit]
+After=network.target sshdgenkeys.service
+Before=ssh-access.target
+Description=OpenSSH Daemon
+Documentation=man:sshd(8) man:sshd_config(5)
+Wants=sshdgenkeys.service ssh-access.target
+
+[Service]
+Type=notify-reload
+ExecStart=/usr/bin/sshd -D
+KillMode=process
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+")
+         (seatd-unit "[Unit]
+Description=Seat management daemon
+Documentation=man:seatd(1)
+
+[Service]
+Type=simple
+# Specify the group you'd like to grant access to seatd
+ExecStart=seatd -g seat
+Restart=always
+RestartSec=1
+
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectControlGroups=true
+PrivateTmp=true
+ProtectProc=invisible
+ProcSubset=pid
+UMask=0077
+NoNewPrivileges=true
+RestrictSUIDSGID=true
+PrivateNetwork=true
+IPAddressDeny=any
+SystemCallFilter=@system-service
+SystemCallFilter=~@resources
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+ProtectKernelLogs=true
+ProtectKernelModules=true
+LockPersonality=true
+RestrictNamespaces=true
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_CHOWN
+RestrictAddressFamilies=AF_UNIX
+RestrictRealtime=true
+MemoryDenyWriteExecute=true
+ProtectClock=true
+ProtectHostname=true
+DevicePolicy=strict
+DeviceAllow=char-/dev/console rw
+DeviceAllow=char-drm rw
+
+[Install]
+WantedBy=multi-user.target
+")
+         (iwd-unit "[Unit]
+Description=Wireless service
+Documentation=man:iwd(8)
+After=network-pre.target
+Before=network.target
+Wants=network.target
+
+[Service]
+Type=dbus
+BusName=net.connman.iwd
+ExecStart=/usr/lib/iwd/iwd
+NotifyAccess=main
+LimitNPROC=1
+Restart=on-failure
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+PrivateTmp=true
+NoNewPrivileges=true
+DevicePolicy=closed
+DeviceAllow=/dev/rfkill rw
+ProtectHome=yes
+ProtectSystem=strict
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ConfigurationDirectory=iwd
+StateDirectory=iwd
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target
+")
+         (tailscaled-unit "[Unit]
+Description=Tailscale node agent
+Documentation=https://tailscale.com/docs/
+Wants=network-pre.target
+After=network-pre.target NetworkManager.service systemd-resolved.service
+
+[Service]
+EnvironmentFile=/etc/default/tailscaled-test-fixture
+ExecStart=/usr/sbin/tailscaled --state=/var/lib/tailscale/tailscaled.state \\
+  # comment inside continuation
+  --socket=/run/tailscale/tailscaled.sock --port=${PORT} $FLAGS
+ExecStopPost=/usr/sbin/tailscaled --cleanup
+Restart=on-failure
+RuntimeDirectory=tailscale
+RuntimeDirectoryMode=0755
+StateDirectory=tailscale
+StateDirectoryMode=0700
+CacheDirectory=tailscale
+CacheDirectoryMode=0750
+Type=notify
+
+[Install]
+WantedBy=multi-user.target
+")
+         (syncthing-unit "[Unit]
+Description=Syncthing - Open Source Continuous File Synchronization for %I
+Documentation=man:syncthing(1)
+After=network.target local-fs.target basic.target
+
+[Service]
+User=%i
+Environment=\"STLOGFORMATTIMESTAMP=\"
+Environment=\"STLOGFORMATLEVELSTRING=false\"
+Environment=\"STLOGFORMATLEVELSYSLOG=true\"
+ExecStart=/usr/bin/old-ignored
+ExecStart=
+ExecStart=/usr/bin/syncthing serve --no-browser --no-restart
+Restart=on-failure
+RestartSec=1
+ProtectSystem=full
+PrivateTmp=disconnected
+NoNewPrivileges=true
+UMask=7027
+
+[Install]
+WantedBy=multi-user.target
+"))
+    ;; 10a. Parser: continuations, comments, repeated keys, empty-value reset
+    (let* ((parsed (parse-systemd-unit syncthing-unit))
+           (svc-entries (cdr (assoc :service parsed)))
+           (execs (remove-if-not (lambda (kv) (string= (car kv) "ExecStart")) svc-entries))
+           (envs  (remove-if-not (lambda (kv) (string= (car kv) "Environment")) svc-entries)))
+      (check "parse-systemd-unit preserves repeated keys and handles empty-value ExecStart= reset"
+             (and (= 1 (length execs))
+                  (string= "/usr/bin/syncthing serve --no-browser --no-restart" (cdar execs))
+                  (= 3 (length envs)))))
+
+    ;; 10b. sshd.service translation
+    (multiple-value-bind (svc warnings notes)
+        (translate-systemd-unit (parse-systemd-unit sshd-unit) :name "sshd.service")
+      (declare (ignore notes))
+      (check "translate-systemd-unit maps sshd.service command, restart, deps, and Type=notify-reload warning"
+             (and (eq :sshd (getf svc :name))
+                  (equal '("/usr/bin/sshd" "-D") (getf svc :command))
+                  (eq :always (getf svc :restart-policy))
+                  (eq :immediate (getf svc :readiness))
+                  (equal '(:lilac-hostd :sshdgenkeys) (getf svc :after))
+                  (equal '(:sshdgenkeys) (getf svc :wants))
+                  (= 1 (length warnings))
+                  (search "notify-reload" (first warnings)))))
+
+    ;; 10c. seatd.service translation: hardening aggregated into 1 summary warning, RestartSec=1
+    (multiple-value-bind (svc warnings notes)
+        (translate-systemd-unit (parse-systemd-unit seatd-unit) :name "seatd.service")
+      (declare (ignore notes))
+      (let ((expected-bin (if (probe-file "/usr/bin/seatd") "/usr/bin/seatd" "seatd")))
+        (check "translate-systemd-unit maps seatd.service and aggregates 25+ hardening keys into 1 warning"
+               (and (eq :seatd (getf svc :name))
+                    (equal (list expected-bin "-g" "seat") (getf svc :command))
+                    (eq :always (getf svc :restart-policy))
+                    (eql 1 (getf svc :backoff-seconds))
+                    (= 1 (length warnings))
+                    (search "hardening" (first warnings))))))
+
+    ;; Bare command resolution check using a guaranteed host binary ('sh')
+    (multiple-value-bind (svc warnings notes)
+        (translate-systemd-unit
+         (parse-systemd-unit (format nil "[Service]~%ExecStart=sh -c \"echo hi\"~%RestartSec=500ms~%"))
+         :name "demo.service")
+      (declare (ignore warnings notes))
+      (check "translate-systemd-unit resolves bare host binary and parses millisecond RestartSec"
+             (and (member (first (getf svc :command)) '("/usr/bin/sh" "/bin/sh") :test #'string=)
+                  (equal '("-c" "echo hi") (rest (getf svc :command)))
+                  (= 0.5 (getf svc :backoff-seconds)))))
+
+    ;; 10d. iwd.service translation: Type=dbus + BusName + StateDirectory + ConfigurationDirectory
+    (multiple-value-bind (svc warnings notes)
+        (translate-systemd-unit (parse-systemd-unit iwd-unit) :name "iwd.service")
+      (declare (ignore notes))
+      (check "translate-systemd-unit maps iwd.service with actionable dbus/state/config + 1 hardening warning"
+             (and (eq :iwd (getf svc :name))
+                  (equal '("/usr/lib/iwd/iwd") (getf svc :command))
+                  (eq :on-failure (getf svc :restart-policy))
+                  (equal '(:lilac-hostd) (getf svc :after))
+                  (equal '(:lilac-hostd) (getf svc :wants))
+                  (= 4 (length warnings))
+                  (some (lambda (w) (and (search "dbus" w) (search "net.connman.iwd" w))) warnings)
+                  (some (lambda (w) (search "StateDirectory" w)) warnings)
+                  (some (lambda (w) (search "ConfigurationDirectory" w)) warnings)
+                  (= 1 (count-if (lambda (w) (search "hardening" w)) warnings)))))
+
+    ;; 10e. tailscaled.service: continuation, EnvironmentFile, $FLAGS/${PORT}, Runtime/State/CacheDirectory
+    (multiple-value-bind (svc warnings notes)
+        (translate-systemd-unit (parse-systemd-unit tailscaled-unit) :name "tailscaled.service")
+      (check "translate-systemd-unit maps tailscaled.service with line continuation and actionable warnings"
+             (and (eq :tailscaled (getf svc :name))
+                  (equal '("/usr/sbin/tailscaled"
+                           "--state=/var/lib/tailscale/tailscaled.state"
+                           "--socket=/run/tailscale/tailscaled.sock"
+                           "--port=${PORT}"
+                           "$FLAGS")
+                         (getf svc :command))
+                  (equal '(:lilac-hostd) (getf svc :after))
+                  (some (lambda (n) (search "NetworkManager.service" n)) notes)
+                  (some (lambda (n) (search "systemd-resolved.service" n)) notes)
+                  (some (lambda (w) (search "EnvironmentFile" w)) warnings)
+                  (some (lambda (w) (and (search "${PORT}" w) (search "$FLAGS" w))) warnings)
+                  (some (lambda (w) (search "RuntimeDirectory" w)) warnings)
+                  (some (lambda (w) (search "StateDirectory" w)) warnings)
+                  (some (lambda (w) (search "CacheDirectory" w)) warnings)
+                  (some (lambda (w) (search "ExecStopPost" w)) warnings)
+                  (some (lambda (w) (search "Type=notify" w)) warnings))))
+
+    ;; 10f. syncthing@.service template instantiation with :instance "alice"
+    (multiple-value-bind (svc warnings notes)
+        (translate-systemd-unit (parse-systemd-unit syncthing-unit)
+                                :name "syncthing@.service" :instance "alice")
+      (declare (ignore notes))
+      (let* ((rendered (render-imported-service-lisp svc
+                                                     :source-path "/usr/lib/systemd/system/syncthing@.service"
+                                                     :warnings warnings))
+             (reread (with-standard-io-syntax
+                       (let ((*read-eval* nil)
+                             (*package* (find-package :cl-lblm)))
+                         (read-from-string rendered)))))
+        (check "translate-systemd-unit expands syncthing@.service %i/%I and rendered .lisp re-reads cleanly"
+               (and (eq :syncthing-alice (getf svc :name))
+                    (string= "alice" (getf svc :user))
+                    (search "for alice" (getf svc :description))
+                    (equal '("STLOGFORMATTIMESTAMP="
+                             "STLOGFORMATLEVELSTRING=false"
+                             "STLOGFORMATLEVELSYSLOG=true")
+                           (getf svc :env))
+                    (equal '("/usr/bin/syncthing" "serve" "--no-browser" "--no-restart")
+                           (getf svc :command))
+                    (eql 1 (getf svc :backoff-seconds))
+                    (equal '(:lilac-hostd) (getf svc :after))
+                    (= 1 (length warnings))
+                    (equal svc reread)))))
+
+    ;; 10g. Type=forking, Type=oneshot + RemainAfterExit=yes, ExecStart= prefixes, RestartSec=1min
+    (multiple-value-bind (svc warnings notes)
+        (translate-systemd-unit
+         (parse-systemd-unit
+          (format nil "[Service]~%Type=oneshot~%RemainAfterExit=yes~%ExecStart=+/usr/bin/setup 'arg one'\\ two~%RestartSec=1min~%"))
+         :name "oneshot-init.service")
+      (declare (ignore notes))
+      (check "translate-systemd-unit handles Type=oneshot, RemainAfterExit, '+' prefix, quoting, and 1min"
+             (and (eq :never (getf svc :restart-policy))
+                  (eql 60 (getf svc :backoff-seconds))
+                  (equal '("/usr/bin/setup" "arg one two") (getf svc :command))
+                  (some (lambda (w) (search "RemainAfterExit" w)) warnings)
+                  (some (lambda (w) (search "+" w)) warnings))))
+
+    ;; 10g2. Real Arch chronyd.service pattern: Environment="OPTIONS=" expands $OPTIONS out of :command
+    (multiple-value-bind (svc warnings notes)
+        (translate-systemd-unit
+         (parse-systemd-unit
+          (format nil "[Unit]~%Description=NTP client/server~%~
+                       [Service]~%Type=notify~%Environment=\"OPTIONS=\"~%~
+                       EnvironmentFile=-/etc/sysconfig/chronyd~%~
+                       ExecStart=/usr/bin/chronyd -n $OPTIONS~%Restart=on-failure~%"))
+         :name "chronyd.service" :autostart t)
+      (check "translate-systemd-unit expands empty $OPTIONS from Environment= out of :command"
+             (and (equal '("/usr/bin/chronyd" "-n") (getf svc :command))
+                  (some (lambda (n) (search "$OPTIONS" n)) notes)
+                  (not (some (lambda (w) (search "unresolved" w)) warnings)))))
+
+    ;; 10h. lilac-ctl import-unit --write atomic drop-in & reload-os-manifests via mock socket
+    (let* ((unit-dir (format nil "~A/units" directory))
+           (dropin-dir (format nil "~A/services.d" directory))
+           (unit-file (format nil "~A/sshd.service" unit-dir))
+           (reload-sock (format nil "~A/reload.sock" directory))
+           (listener (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
+      (ensure-directories-exist (pathname (format nil "~A/" unit-dir)))
+      (with-open-file (out unit-file :direction :output :if-exists :supersede :external-format :utf-8)
+        (write-string sshd-unit out))
+      (unwind-protect
+           (progn
+             (sb-bsd-sockets:socket-bind listener reload-sock)
+             (sb-bsd-sockets:socket-listen listener 4)
+             (let* ((init-client (make-cl-init-backend :socket-path reload-sock :timeout-seconds 2))
+                    (sys (make-lilac-system-backend :init-backend init-client
+                                                    :logd-backend nil
+                                                    :host-backend nil)))
+               ;; Default os-backend rejects reload-os-manifests
+               (check "read-only linux-host backend rejects reload-os-manifests"
+                      (signals os-backend-error (reload-os-manifests (make-linux-host-backend))))
+               ;; Atomic --write via lilac-ctl import-unit
+               (let ((out (make-string-output-stream)))
+                 (multiple-value-bind (res rc)
+                     (execute-ctl-command
+                      sys
+                      (parse-ctl-args (list "--sexp" "import-unit" unit-file
+                                            "--write" "--enable" "--dropin-dir" dropin-dir))
+                      :stream out)
+                   (declare (ignore res))
+                   (let* ((*read-eval* nil)
+                          (form (read-from-string (get-output-stream-string out)))
+                          (written (getf form :written))
+                          (disk-form (when (and written (probe-file written))
+                                       (with-open-file (in written :external-format :utf-8)
+                                         (read in)))))
+                     (check "lilac-ctl import-unit --write atomically writes readable .lisp drop-in"
+                            (and (zerop rc)
+                                 (getf form :ok)
+                                 (string= (format nil "~A/sshd.lisp" dropin-dir) written)
+                                 (eq :sshd (getf disk-form :name))
+                                 (eq t (getf disk-form :autostart))
+                                 (equal '("/usr/bin/sshd" "-D") (getf disk-form :command)))))))
+               ;; Unsafe --name rejected before writing
+               (check "import-systemd-unit rejects unsafe traversal :name"
+                      (signals unit-import-error
+                               (import-systemd-unit unit-file :name "../evil" :write t :dropin-dir dropin-dir)))
+               ;; lilac-ctl --sexp reload via mock socket
+               (let ((reply-line (format nil "(:id 1 :ok t :result (:reloaded t :added (:sshd) :updated nil :total 3))~%")))
+                 (call-with-reply listener reply-line
+                   (lambda ()
+                     (let ((out (make-string-output-stream)))
+                       (multiple-value-bind (res rc)
+                           (execute-ctl-command sys (parse-ctl-args '("--sexp" "reload")) :stream out)
+                         (declare (ignore res))
+                         (let* ((*read-eval* nil)
+                                (form (read-from-string (get-output-stream-string out))))
+                           (check "lilac-ctl --sexp reload sends :reload-manifests and parses added/updated/total"
+                                  (and (zerop rc)
+                                       (eq t (getf form :reloaded))
+                                       (equal '(:sshd) (getf form :added))
+                                       (null (getf form :updated))
+                                       (eql 3 (getf form :total))))))))))
+               ;; lilac-ctl import-unit --write --reload calls reload-os-manifests
+               (let ((reply-line (format nil "(:id 1 :ok t :result (:reloaded t :added nil :updated (:sshd) :total 3))~%")))
+                 (call-with-reply listener reply-line
+                   (lambda ()
+                     (let ((out (make-string-output-stream)))
+                       (multiple-value-bind (res rc)
+                           (execute-ctl-command
+                            sys
+                            (parse-ctl-args (list "import-unit" unit-file "--write"
+                                                  "--dropin-dir" dropin-dir "--reload"))
+                            :stream out)
+                         (let ((txt (get-output-stream-string out)))
+                           (check "lilac-ctl import-unit --write --reload writes drop-in and reloads supervisor"
+                                  (and (zerop rc)
+                                       (equal '(:sshd) (getf (getf res :reload) :updated))
+                                       (search "Wrote " txt)
+                                       (search "Reloaded manifests: 3 total" txt)
+                                       (search "Warnings (1):" txt)))))))))
+               ;; Wire guard rejects malformed reload-manifests reply
+               (call-with-reply listener (format nil "(:id 1 :ok t :result (:reloaded t :added (\"bad\") :updated nil :total 1))~%")
+                 (lambda ()
+                   (check "reload-os-manifests rejects non-keyword :added list on the wire"
+                          (signals os-protocol-error (reload-os-manifests init-client)))))))
+        (ignore-errors (sb-bsd-sockets:socket-close listener))
+        (when (probe-file reload-sock) (ignore-errors (delete-file reload-sock)))
+        (when (probe-file unit-dir)
+          (ignore-errors (sb-ext:delete-directory (format nil "~A/" unit-dir) :recursive t)))
+        (when (probe-file dropin-dir)
+          (ignore-errors (sb-ext:delete-directory (format nil "~A/" dropin-dir) :recursive t)))))))
+
 ;; Unwind through all cleanup forms even under SBCL --non-interactive.
 (handler-case
     (let* ((directory (sb-posix:mkdtemp "cl-lblm-test-XXXXXX"))
@@ -1486,7 +1858,8 @@
              (test-generation-wire wire)
              (test-generation-files generations)
              (test-hostd-system-and-ctl directory)
-             (test-install-spec-and-planner))
+             (test-install-spec-and-planner)
+             (test-unit-import-and-reload directory))
         (when (probe-file path) (delete-file path))
         (when (probe-file peer) (delete-file peer))
         (when (probe-file wire) (delete-file wire))

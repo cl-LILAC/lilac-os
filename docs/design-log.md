@@ -75,6 +75,14 @@ Records settled decisions, active proposals with explicit trade-offs, known trap
   - **v1 scope discipline:** Dedicated-disk `:gpt-fresh` + unencrypted `btrfs` first; defer LUKS2 and dual-boot partition resizing until persistent `btrfs` install + Gear-2 rollback are proven in two-disk QEMU tests.
   - **Persistent boot support in `lilac-init`:** `parse-mount-options` (separating VFS flags like `noatime` from fs-specific `subvol=@root,compress=zstd:1`) and `mount-fstab` run in PID 1 before supervised daemons start.
 
+### ADR-010: Import-Time `.service` → S-Expression Translator & `services.d/` Drop-Ins
+- **Status:** Agreed (2026-12-13); implementing now.
+- **Problem:** Using Arch Linux gives fast kernels and a massive package ecosystem, but upstream packages ship `/usr/lib/systemd/system/*.service` units. Implementing runtime systemd compatibility in PID 1 would ruin LILAC's simplicity; hand-maintaining 500 init scripts turns LILAC into Artix.
+- **Decision:**
+  - Keep PID 1 (`lilac-init`) 100% pure S-expression manifests — zero `.ini` parsing, zero D-Bus. Add only `/etc/lilac/services.d/*.lisp` drop-in loading and a non-disruptive `(:op :reload-manifests)` RPC.
+  - Keep the host OS surface tiny (~8–12 native core services) and push user/app workloads into Pillar 4 guests.
+  - For upstream Arch host daemons installed via `pacman`, provide an explicit **import-time** translator in `lilac-os` (`lilac-ctl import-unit <unit> [--enable] [--write] [--reload]`) that translates the common `.service` subset into auditable `/etc/lilac/services.d/<name>.lisp` files while loudly reporting unsupported directives (never failing silently).
+
 ---
 
 ## Active Proposals & Open Design Topics

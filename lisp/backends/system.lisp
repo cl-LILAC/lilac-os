@@ -142,6 +142,10 @@ builds the default client using the corresponding socket path."
 (defmethod restart-os-service ((backend lilac-system-backend) name)
   (restart-os-service (%sys-require-init backend :restart-service) name))
 
+(defmethod reload-os-manifests ((backend lilac-system-backend) &key path dir)
+  (reload-os-manifests (%sys-require-init backend :reload-manifests)
+                       :path path :dir dir))
+
 (defmethod list-os-faults ((backend lilac-system-backend))
   (list-os-faults (%sys-require-init backend :list-faults)))
 
