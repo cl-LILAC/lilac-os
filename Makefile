@@ -3,8 +3,9 @@ SBCL_HEAP_MB ?= 64
 LILAC_INIT   ?= ../lilac-init
 GENERIX_DIR  ?= ../generix
 LOGD_BIN     := build/lilac-logd
+INITRD_IMG   := build/lilac-initrd.cpio.zst
 
-.PHONY: test build-logd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop image boot-qemu clean
+.PHONY: test build-logd build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop image boot-qemu clean
 
 test:
 	$(SBCL) --noinform --non-interactive --load tests/run-tests.lisp
@@ -48,8 +49,11 @@ check-image-tools:
 	fi; \
 	exit $$missing
 
-stage-minimal: build-logd
+build-initrd:
 	$(MAKE) -C $(LILAC_INIT) all
+	CL_INIT_DIR=$(LILAC_INIT) ./scripts/build-initrd.sh "$(INITRD_IMG)"
+
+stage-minimal: build-logd build-initrd
 	install -Dm755 $(LILAC_INIT)/build/cl-init image/minimal/mkosi.extra/usr/local/bin/cl-init
 	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/minimal/mkosi.extra/usr/local/libexec/lilac-spawn
 	install -Dm755 $(LOGD_BIN) image/minimal/mkosi.extra/usr/local/bin/lilac-logd
@@ -66,8 +70,7 @@ qemu-serial:
 smoke-qemu-serial:
 	./scripts/smoke-qemu-serial.sh
 
-stage-desktop: build-logd
-	$(MAKE) -C $(LILAC_INIT) all
+stage-desktop: build-logd build-initrd
 	install -Dm755 $(LILAC_INIT)/build/cl-init image/desktop/mkosi.extra/usr/local/bin/cl-init
 	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/desktop/mkosi.extra/usr/local/libexec/lilac-spawn
 	install -Dm755 $(LOGD_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-logd

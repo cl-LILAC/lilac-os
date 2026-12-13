@@ -55,7 +55,7 @@ if [[ -r /dev/kvm && -w /dev/kvm ]]; then
   KVM_ARGS=(-enable-kvm -cpu host)
 fi
 
-RAM_MB="${LILAC_VM_RAM:-768}"
+RAM_MB="${LILAC_VM_RAM:-512}"
 echo "[smoke] Booting QEMU minimal image (ram=${RAM_MB}M timeout=${TIMEOUT_SECS}s)..."
 qemu-system-x86_64 \
   "${KVM_ARGS[@]}" \
