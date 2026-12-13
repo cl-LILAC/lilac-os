@@ -222,6 +222,8 @@
       (when (probe-file manifest) (delete-file manifest)))))
 
 ;; 5. A local peer can split frames and send invalid data deliberately.
+(defvar *request* nil "The last request line a local peer received.")
+
 (defun call-with-reply (listener text request &optional after-reply)
   (let ((thread (sb-thread:make-thread
                  (lambda () (handler-case (funcall request) (error (c) (values nil c))))))
@@ -234,7 +236,7 @@
            (setf peer (sb-bsd-sockets:socket-accept listener))
            (let ((io (sb-bsd-sockets:socket-make-stream
                       peer :input t :output t :external-format :utf-8 :timeout 2)))
-             (read-line io)
+             (setf *request* (read-line io))
              (write-string text io)
              (finish-output io)
              (multiple-value-bind (result failure) (sb-thread:join-thread thread)
@@ -303,20 +305,512 @@
                     (and failure (eq :timeout (os-error-type failure))))))
       (sb-bsd-sockets:socket-close listener))))
 
+;; 6. Generation operations against a local peer, which also shows what was sent.
+
+(defun request-form ()
+  (with-standard-io-syntax
+    (let ((*read-eval* nil) (*package* (find-package :cl-lblm-tests)))
+      (read-from-string *request*))))
+
+(defun reply (result)
+  (with-standard-io-syntax
+    (let ((*print-readably* nil))
+      (format nil "(:id 1 :ok t :result ~S)~%" result))))
+
+(defun override (plist &rest overrides)
+  (let ((plist (copy-list plist)))
+    (loop for (key value) on overrides by #'cddr do (setf (getf plist key) value))
+    plist))
+
+(defun generation-plist (&rest overrides)
+  "The trial generation gen-2 of slot :CORE as cl-init reports it, with OVERRIDES."
+  (apply #'override
+         '(:slot :core :id "gen-2" :command ("/usr/bin/sbcl" "--core" "2.core")
+           :description "Second" :status :trial :active-p t :known-good-p nil :trial-p t
+           :unhealthy-p nil :created-at 200 :metadata (:kind :candidate))
+         overrides))
+
+(defun known-good-plist (&rest overrides)
+  (apply #'generation-plist :status :known-good :known-good-p t :trial-p nil overrides))
+
+(defun service-plist (&rest overrides)
+  (apply #'override
+         '(:name :desk :state :running :pid 7 :dependencies nil :description "Desktop"
+           :command ("/bin/true") :autostart t :cgroup nil :restart-policy :always
+           :restart-count 0 :max-restarts 3 :exit-status nil)
+         overrides))
+
+(defun test-generation-requests (listener client)
+  (let ((generations (call-with-reply listener
+                         (reply (list (known-good-plist :id "gen-1" :active-p nil :description nil
+                                                        :created-at nil :metadata nil)
+                                      (generation-plist)))
+                       (lambda () (list-os-generations client :slot "core")))))
+    (check "list-os-generations asks for one slot and decodes OS-GENERATION objects"
+           (and (equal '(:id 1 :op :list-generations :args (:slot :core)) (request-form))
+                (= 2 (length generations))
+                (every (lambda (generation) (typep generation 'os-generation)) generations)
+                (destructuring-bind (first second) generations
+                  (and (equal "gen-1" (os-generation-id first))
+                       (eq :known-good (os-generation-status first))
+                       (os-generation-known-good-p first)
+                       (not (os-generation-active-p first))
+                       (equal "" (os-generation-description first))
+                       (null (os-generation-created-at first))
+                       (null (os-generation-metadata first))
+                       (eq :core (os-generation-slot second))
+                       (equal "gen-2" (os-generation-id second))
+                       (equal '("/usr/bin/sbcl" "--core" "2.core") (os-generation-command second))
+                       (equal "Second" (os-generation-description second))
+                       (eq :trial (os-generation-status second))
+                       (os-generation-active-p second) (os-generation-trial-p second)
+                       (not (os-generation-known-good-p second))
+                       (not (os-generation-unhealthy-p second))
+                       (eql 200 (os-generation-created-at second))
+                       (equal '(:kind :candidate) (os-generation-metadata second)))))))
+  (let ((generations (call-with-reply listener
+                         (reply (list (generation-plist)
+                                      (generation-plist :slot :desk :status :unhealthy
+                                                        :active-p nil :trial-p nil
+                                                        :unhealthy-p t)))
+                       (lambda () (list-os-generations client)))))
+    (check "list-os-generations without a slot lists every slot"
+           (and (equal '(:id 1 :op :list-generations :args (:slot nil)) (request-form))
+                (equal '(:core :desk) (mapcar #'os-generation-slot generations))
+                (os-generation-unhealthy-p (second generations)))))
+  (let ((generation (call-with-reply listener (reply (generation-plist))
+                      (lambda () (activate-os-generation client 'core "gen-2" :grace-seconds 20
+                                                         :max-trial-failures 3)))))
+    (check "activate-os-generation sends its trial policy and returns the trial generation"
+           (and (equal '(:id 1 :op :activate-generation
+                         :args (:slot :core :id "gen-2" :trial t :grace-seconds 20
+                                :max-trial-failures 3))
+                       (request-form))
+                (equal "gen-2" (os-generation-id generation))
+                (eq :trial (os-generation-status generation))
+                (os-generation-active-p generation))))
+  (let ((generation (call-with-reply listener (reply (known-good-plist))
+                      (lambda () (activate-os-generation client :core "gen-2" :trial nil)))))
+    (check "activate-os-generation can skip the trial"
+           (and (equal '(:slot :core :id "gen-2" :trial nil :grace-seconds nil
+                         :max-trial-failures nil)
+                       (getf (request-form) :args))
+                (not (os-generation-trial-p generation))
+                (os-generation-known-good-p generation))))
+  (let ((transition '(:slot :core :from "gen-2" :to "gen-1" :rolled-back t)))
+    (check "rollback-os-generation returns to known-good and reports the transition"
+           (and (equal transition
+                       (call-with-reply listener (reply transition)
+                         (lambda () (rollback-os-generation client :core))))
+                (equal '(:id 1 :op :rollback-generation :args (:slot :core :id nil))
+                       (request-form))))
+    (check "rollback-os-generation can name its target"
+           (and (equal "gen-1"
+                       (getf (call-with-reply listener (reply transition)
+                               (lambda () (rollback-os-generation client :core :id "gen-1")))
+                             :to))
+                (equal '(:slot :core :id "gen-1") (getf (request-form) :args)))))
+  (let ((generation (call-with-reply listener (reply (known-good-plist))
+                      (lambda () (confirm-os-generation-healthy client :core)))))
+    (check "confirm-os-generation-healthy returns the promoted generation"
+           (and (equal '(:id 1 :op :confirm-generation-healthy :args (:slot :core))
+                       (request-form))
+                (eq :known-good (os-generation-status generation))
+                (os-generation-known-good-p generation)
+                (os-generation-active-p generation))))
+  (let ((failure (call-with-reply listener
+                     (format nil "(:id 1 :ok nil :error (:type :generation-not-found ~
+                                  :message \"No generation gen-9 in slot :CORE\" :restarts nil))~%")
+                   (lambda () (signals os-remote-error
+                                       (activate-os-generation client :core "gen-9"))))))
+    (check "generation errors from the supervisor keep their type and operation"
+           (and failure (eq :generation-not-found (os-error-type failure))
+                (eq :activate-generation (os-error-operation failure))
+                (search "gen-9" (os-error-message failure))))))
+
+(defun test-generation-rejections (listener client path)
+  (flet ((rejected (description result request)
+           (check (format nil "reject generation reply: ~A" description)
+                  (call-with-reply listener (reply result)
+                    (lambda () (signals os-protocol-error (funcall request))))))
+         (list-core () (list-os-generations client :slot :core))
+         (activate (&rest options)
+           (lambda () (apply #'activate-os-generation client :core "gen-2" options)))
+         (rollback (&rest options)
+           (lambda () (apply #'rollback-os-generation client :core options))))
+    (loop for (description plist)
+            in `(("missing :id" ,(let ((plist (generation-plist))) (remf plist :id) plist))
+                 ("id that climbs out of the slot" ,(generation-plist :id "../gen-2"))
+                 ("id with a path separator" ,(generation-plist :id "core/gen-2"))
+                 ("slot that is not a keyword" ,(generation-plist :slot "core"))
+                 ("slot that is not a safe slug" ,(generation-plist :slot :|../CORE|))
+                 ("command with a non-string" ,(generation-plist :command '("/bin/sh" 1)))
+                 ("empty command" ,(generation-plist :command nil))
+                 ("unknown status" ,(generation-plist :status :bogus))
+                 ("status contradicting its flag" ,(generation-plist :status :known-good))
+                 ("flag that is not a boolean" ,(generation-plist :active-p 1))
+                 ("created-at that is not an integer" ,(generation-plist :created-at "now"))
+                 ("metadata that is not a plist" ,(generation-plist :metadata '(:kind)))
+                 ("duplicate keys" ,(append (generation-plist) '(:id "gen-3")))
+                 ("record that is not a plist" (1 2 3))
+                 ("generation of another slot" ,(generation-plist :slot :desk)))
+          do (rejected description (list plist) #'list-core))
+    (rejected "result that is not a list" 42 #'list-core)
+    (rejected "activation of another id" (generation-plist :id "gen-3") (activate))
+    (rejected "activation that left it inactive" (generation-plist :active-p nil) (activate))
+    (rejected "trial when none was requested" (generation-plist) (activate :trial nil))
+    (rejected "promotion still on trial" (generation-plist)
+              (lambda () (confirm-os-generation-healthy client :core)))
+    (rejected "rollback that did not happen"
+              '(:slot :core :from "gen-2" :to "gen-1" :rolled-back nil) (rollback))
+    (rejected "rollback of another slot"
+              '(:slot :desk :from "gen-2" :to "gen-1" :rolled-back t) (rollback))
+    (rejected "rollback to an unsafe id"
+              '(:slot :core :from "gen-2" :to "../gen-1" :rolled-back t) (rollback))
+    (rejected "rollback to another id than requested"
+              '(:slot :core :from "gen-2" :to "gen-1" :rolled-back t) (rollback :id "gen-0")))
+  ;; Nothing listens here: reaching the socket would be a :SOCKET-ERROR instead.
+  (let ((offline (make-cl-init-backend :socket-path (format nil "~A.absent" path))))
+    (check "unsafe slots and ids are refused before anything is sent"
+           (every (lambda (request)
+                    (let ((failure (signals os-backend-error (funcall request))))
+                      (and failure (eq :invalid-generation-slug (os-error-type failure)))))
+                  (list (lambda () (list-os-generations offline :slot "../core"))
+                        (lambda () (activate-os-generation offline :core "../gen-2"))
+                        (lambda () (activate-os-generation offline "a/b" "gen-2"))
+                        (lambda () (activate-os-generation offline :core ""))
+                        (lambda () (rollback-os-generation offline :core :id ".."))
+                        (lambda () (rollback-os-generation offline nil))
+                        (lambda () (confirm-os-generation-healthy offline "")))))))
+
+(defun test-generation-events (listener client)
+  (call-with-reply listener
+      (format nil "(:id 1 :ok t :result (:subscribed (:service :generation)))~%~
+                   (:event :generation-activated :topic :generation :timestamp 10 ~
+                    :data (:slot :core :id \"gen-2\" :trial-p t))~%~
+                   (:event :generation-rolled-back :topic :generation :timestamp 11 ~
+                    :data (:slot :core :from \"gen-2\" :to \"gen-1\" :reason :exit-nonzero))~%~
+                   (:event :generation-promoted :topic :generation :timestamp 12 ~
+                    :data (:slot :core :id \"gen-1\" :reason :explicit-confirm))~%")
+    (lambda () (open-os-event-stream client :topics '(:service :generation)))
+    (lambda (stream io)
+      (declare (ignore io))
+      (unwind-protect
+           (let ((events (loop repeat 3 collect (read-os-event stream :timeout-seconds 1))))
+             (check "open-os-event-stream subscribes to the :generation topic"
+                    (equal '(:id 1 :op :subscribe-events :args (:topics (:service :generation)))
+                           (request-form)))
+             (check "generation events arrive in order with their data"
+                    (and (equal '(:generation-activated :generation-rolled-back
+                                  :generation-promoted)
+                                (mapcar (lambda (event) (getf event :event)) events))
+                         (every (lambda (event) (eq :generation (getf event :topic))) events)
+                         (equal '(:slot :core :id "gen-2" :trial-p t)
+                                (getf (first events) :data))
+                         (equal '(:slot :core :from "gen-2" :to "gen-1" :reason :exit-nonzero)
+                                (getf (second events) :data))
+                         (eq :explicit-confirm (getf (getf (third events) :data) :reason))
+                         (null (read-os-event stream)))))
+        (close-os-event-stream stream))))
+  (call-with-reply listener
+      (format nil "(:id 1 :ok t :result (:subscribed (:service :log :uevent)))~%~
+                   (:event :generation-activated :topic :generation :timestamp 1 ~
+                    :data (:slot :core :id \"gen-2\" :trial-p t))~%")
+    (lambda () (open-os-event-stream client))
+    (lambda (stream io)
+      (declare (ignore io))
+      (unwind-protect
+           (check "the default subscription does not include generation events"
+                  (signals os-protocol-error (read-os-event stream :timeout-seconds 1)))
+        (close-os-event-stream stream))))
+  (check "unknown topics are still refused next to :generation"
+         (let ((failure (signals os-backend-error
+                                 (open-os-event-stream client :topics '(:generation :bogus)))))
+           (and failure (eq :invalid-topics (os-error-type failure))))))
+
+(defun test-generation-service-fields (listener client)
+  (let ((services (call-with-reply listener
+                      (reply (list (service-plist :generation-slot :core
+                                                  :active-generation "gen-2")
+                                   (service-plist :name :plain)))
+                    (lambda () (list-os-services client)))))
+    (check "service snapshots expose their generation slot and active generation"
+           (destructuring-bind (managed plain) services
+             (and (eq :core (os-service-generation-slot managed))
+                  (equal "gen-2" (os-service-active-generation managed))
+                  (null (os-service-generation-slot plain))
+                  (null (os-service-active-generation plain))))))
+  (loop for (description plist)
+          in `(("active generation that is not a string" ,(service-plist :active-generation 42))
+               ("generation slot that is not a symbol" ,(service-plist :generation-slot "core")))
+        do (check (format nil "reject service reply: ~A" description)
+                  (call-with-reply listener (reply (list plist))
+                    (lambda () (signals os-protocol-error (list-os-services client)))))))
+
+(defun test-generation-wire (path)
+  (let ((backend (make-linux-host-backend)))
+    (check "backends without generations list none and reject generation control"
+           (and (null (list-os-generations backend))
+                (null (list-os-generations backend :slot :core))
+                (every (lambda (request)
+                         (let ((failure (signals os-backend-error (funcall request))))
+                           (and failure (eq :unsupported-operation (os-error-type failure)))))
+                       (list (lambda () (activate-os-generation backend :core "gen-1"))
+                             (lambda () (rollback-os-generation backend :core))
+                             (lambda () (confirm-os-generation-healthy backend :core)))))))
+  (let ((listener (make-instance 'sb-bsd-sockets:local-socket :type :stream))
+        (client (make-cl-init-backend :socket-path path :timeout-seconds 2)))
+    (unwind-protect
+         (progn
+           (sb-bsd-sockets:socket-bind listener path)
+           (sb-bsd-sockets:socket-listen listener 4)
+           (test-generation-requests listener client)
+           (test-generation-rejections listener client path)
+           (test-generation-events listener client)
+           (test-generation-service-fields listener client))
+      (sb-bsd-sockets:socket-close listener))))
+
+;; 7. Generation authoring works on plain files, with no supervisor involved.
+
+(defvar *evaluated* nil "Set by #. forms planted in files that must only be read as data.")
+
+(defun file-form (path)
+  (with-open-file (in path :external-format :utf-8)
+    (with-standard-io-syntax
+      (let ((*read-eval* nil)) (read in)))))
+
+(defun write-text (path text)
+  (ensure-directories-exist path)
+  (with-open-file (out path :direction :output :if-exists :supersede :external-format :utf-8)
+    (write-string text out)))
+
+(defun entries (directory)
+  "Sorted names of everything directly inside DIRECTORY."
+  (sort (mapcar (lambda (pathname)
+                  (let ((name (string-right-trim "/" (namestring pathname))))
+                    (subseq name (1+ (position #\/ name :from-end t)))))
+                (directory (format nil "~A/*.*" directory) :resolve-symlinks nil))
+        #'string<))
+
+(defun all-signal-generation-error (function values)
+  (every (lambda (value) (signals os-generation-error (funcall function value))) values))
+
+(defun test-generation-staging (root)
+  (let* ((slot (format nil "~A/core" root))
+         (state (format nil "~A/state.sexp" slot))
+         (command '("/usr/bin/sbcl" "--core" "/var/lib/lilac/cores/1.core"))
+         (first (stage-os-generation :core "gen-1" command :root root :created-at 100
+                                     :description "First λ core"
+                                     :metadata '(:kind :baseline :size 42 :tags ("a" "b")))))
+    (check "stage-os-generation writes a pure-data descriptor"
+           (equal `(:id "gen-1" :command ,command :description "First λ core" :created-at 100
+                    :metadata (:kind :baseline :size 42 :tags ("a" "b")))
+                  (file-form (format nil "~A/gen-1/generation.sexp" slot))))
+    (check "the first generation staged in a slot initialises its state"
+           (and (equal '(:slot :core :active "gen-1" :known-good "gen-1" :trial nil
+                         :trial-failures 0 :max-trial-failures 2 :grace-seconds 15.0
+                         :unhealthy nil)
+                       (file-form state))
+                (typep first 'os-generation) (eq :core (os-generation-slot first))
+                (equal "gen-1" (os-generation-id first))
+                (eq :known-good (os-generation-status first))
+                (os-generation-active-p first) (os-generation-known-good-p first)))
+    (check "staging leaves no temporary files behind"
+           (and (equal '("gen-1" "state.sexp") (entries slot))
+                (equal '("generation.sexp") (entries (format nil "~A/gen-1" slot)))))
+    (let ((second (stage-os-generation "CORE" "gen-2" '("/bin/true") :root root :created-at 200)))
+      (check "later generations are only made available, and state is left alone"
+             (and (eq :available (os-generation-status second))
+                  (not (os-generation-active-p second))
+                  (equal "gen-1" (getf (file-form state) :active))
+                  (equal "gen-1" (getf (file-form state) :known-good)))))
+    (let ((third (stage-os-generation 'core "gen-3" '("/bin/true") :root root :created-at 300
+                                      :set-known-good t)))
+      (check ":set-known-good makes the new generation active and known-good"
+             (and (equal '(:slot :core :active "gen-3" :known-good "gen-3" :trial nil
+                           :trial-failures 0 :max-trial-failures 2 :grace-seconds 15.0
+                           :unhealthy nil)
+                         (file-form state))
+                  (eq :known-good (os-generation-status third))
+                  (os-generation-active-p third))))
+    (check "a staged generation is never overwritten"
+           (and (signals os-generation-error
+                         (stage-os-generation :core "gen-1" '("/bin/false") :root root))
+                (equal command
+                       (getf (file-form (format nil "~A/gen-1/generation.sexp" slot)) :command))))
+    (check "ids that could leave the slot directory are rejected"
+           (and (all-signal-generation-error
+                 (lambda (id) (stage-os-generation :core id '("/bin/true") :root root))
+                 (list "../evil" ".." "." "" "a/b" "a..b" "sp ace" "é" "gen~1"
+                       (make-string 129 :initial-element #\a) nil :gen-9 42))
+                (equal '("gen-1" "gen-2" "gen-3" "state.sexp") (entries slot))
+                (equal '("core") (entries root))))
+    (check "slots that could leave the root are rejected by every operation"
+           (and (every
+                 (lambda (slot)
+                   (and (signals os-generation-error
+                                 (stage-os-generation slot "gen-9" '("/bin/true") :root root))
+                        (signals os-generation-error (read-staged-generations slot :root root))
+                        (signals os-generation-error (prune-os-generations slot :root root))))
+                 (list "../core" ".." "" "a/b" "core/" :|a/b| :|..| nil 42))
+                (equal '("core") (entries root))))
+    (check "commands and metadata must be plain data"
+           (and (all-signal-generation-error
+                 (lambda (command) (stage-os-generation :core "gen-9" command :root root))
+                 (list nil '("") '("/bin/sh" 1) "/bin/sh" '("/bin/sh" . "-c")))
+                (all-signal-generation-error
+                 (lambda (metadata)
+                   (stage-os-generation :core "gen-9" '("/bin/true") :root root
+                                                                     :metadata metadata))
+                 (list '(:symbol private-to-this-package) '(:path #p"/x") '(not-a-keyword 1)
+                       '(:odd) (let ((loop (list :self nil))) (setf (second loop) loop))))
+                (equal '("gen-1" "gen-2" "gen-3" "state.sexp") (entries slot))))))
+
+(defun test-generation-reading (root)
+  (let* ((slot (format nil "~A/core" root))
+         (state (format nil "~A/state.sexp" slot)))
+    ;; As cl-init leaves it part-way through a trial, double-float included.
+    (write-text state (format nil "(:slot :core :active \"gen-2\" :known-good \"gen-1\" ~
+                                   :trial \"gen-2\" :trial-failures 1 :max-trial-failures 2 ~
+                                   :grace-seconds 20.0d0 :unhealthy (\"gen-3\"))~%"))
+    (multiple-value-bind (generations slot-state) (read-staged-generations :core :root root)
+      (check "read-staged-generations reports each generation as cl-init would"
+             (and (every (lambda (generation) (typep generation 'os-generation)) generations)
+                  (equal '("gen-1" "gen-2" "gen-3") (mapcar #'os-generation-id generations))
+                  (equal '(:known-good :trial :unhealthy)
+                         (mapcar #'os-generation-status generations))
+                  (equal '(nil t nil) (mapcar #'os-generation-active-p generations))
+                  (equal '(t nil nil) (mapcar #'os-generation-known-good-p generations))
+                  (equal '(nil t nil) (mapcar #'os-generation-trial-p generations))
+                  (equal '(nil nil t) (mapcar #'os-generation-unhealthy-p generations))
+                  (let ((first (first generations)))
+                    (and (eq :core (os-generation-slot first))
+                         (equal "/usr/bin/sbcl" (first (os-generation-command first)))
+                         (equal "First λ core" (os-generation-description first))
+                         (eql 100 (os-generation-created-at first))
+                         (equal '("a" "b") (getf (os-generation-metadata first) :tags))))))
+      (check "read-staged-generations also returns the slot state"
+             (and (eq :core (getf slot-state :slot))
+                  (equal "gen-2" (getf slot-state :active))
+                  (equal "gen-1" (getf slot-state :known-good))
+                  (equal "gen-2" (getf slot-state :trial))
+                  (eql 1 (getf slot-state :trial-failures))
+                  (= 20 (getf slot-state :grace-seconds))
+                  (equal '("gen-3") (getf slot-state :unhealthy)))))
+    (check "the default root is a special variable callers can rebind"
+           (and (equal "/var/lib/lilac/generations" *default-generations-root*)
+                (let ((*default-generations-root* root))
+                  (= 3 (length (read-staged-generations :core))))))
+    (check "a slot with nothing staged reads as empty, without state"
+           (equal '(nil nil) (multiple-value-list (read-staged-generations :empty :root root))))
+    ;; None of these is a generation cl-init would run.
+    (loop for (id text)
+            in '(("evil-1" "(:id \"evil-1\" :command (\"/bin/true\") :metadata #.(setf cl-lblm-tests::*evaluated* t))")
+                 ("evil-2" "(:id \"evil-2\" :command #1=(\"/bin/true\" . #1#))")
+                 ("evil-3" "(:id \"evil-3\" :command (\"/bin/sh\" 1))")
+                 ("evil-4" "(:id \"evil-4\" :command (\"/bin/true\")")
+                 ("evil-5" "(:id \"evil-5\" :command (\"/bin/true\") :created-at soon)")
+                 ("evil-6" ""))
+          do (write-text (format nil "~A/~A/generation.sexp" slot id) text))
+    (ensure-directories-exist (format nil "~A/half-staged/" slot))
+    (check "descriptors are read as data, and invalid ones are skipped"
+           (and (equal '("gen-1" "gen-2" "gen-3")
+                       (mapcar #'os-generation-id (read-staged-generations :core :root root)))
+                (not *evaluated*)))
+    (check "a state file that cannot be trusted is an error and is never evaluated"
+           (and (all-signal-generation-error
+                 (lambda (text)
+                   (write-text state text)
+                   (read-staged-generations :core :root root))
+                 '("(:active #.(setf cl-lblm-tests::*evaluated* t))"
+                   "(:active \"gen-1\" :active \"gen-2\")"
+                   "(:active gen-1)"
+                   "(:active \"gen-1\" :unhealthy \"gen-2\")"
+                   "(:active \"gen-1\" :trial-failures -1)"
+                   "(:active \"gen-1\""
+                   "(:active . \"gen-1\")"
+                   "42"
+                   ""))
+                (not *evaluated*)))))
+
+(defun test-generation-pruning (root)
+  (let* ((slot (format nil "~A/desk" root))
+         (state (format nil "~A/state.sexp" slot))
+         (outside (format nil "~A/outside/keep.txt" root))
+         (pinned (format nil "(:slot :desk :active \"gen-3\" :known-good \"gen-1\" ~
+                              :trial \"gen-2\" :trial-failures 0 :max-trial-failures 2 ~
+                              :grace-seconds 15.0 :unhealthy nil)~%")))
+    (loop for n from 1 to 6
+          do (stage-os-generation :desk (format nil "gen-~D" n) '("/bin/true")
+                                  :root root :created-at (* 10 n)))
+    ;; gen-5 holds a nested file and a link out of the tree; neither target may go.
+    (write-text outside "precious")
+    (write-text (format nil "~A/gen-5/payload/desk.core" slot) "core image")
+    (sb-posix:symlink (namestring (truename (format nil "~A/outside/" root)))
+                      (format nil "~A/gen-5/link" slot))
+    (ensure-directories-exist (format nil "~A/half-staged/" slot))
+    (write-text (format nil "~A/gen-0~~pruning/generation.sexp" slot) "interrupted earlier")
+    (write-text state pinned)
+    (check "prune keeps the newest generations and returns the ids it removed"
+           (and (equal '("gen-4") (prune-os-generations :desk :root root :keep 2))
+                (equal '("gen-1" "gen-2" "gen-3" "gen-5" "gen-6" "half-staged" "state.sexp")
+                       (entries slot))))
+    (check "prune refuses a slot whose state is malformed or missing"
+           (and (progn (write-text state "(:active \"gen-3\" :active \"gen-1\")")
+                       (signals os-generation-error
+                                (prune-os-generations :desk :root root :keep 0)))
+                (progn (delete-file state)
+                       (signals os-generation-error
+                                (prune-os-generations :desk :root root :keep 0)))
+                (equal '("gen-1" "gen-2" "gen-3" "gen-5" "gen-6" "half-staged")
+                       (entries slot))))
+    (write-text state pinned)
+    (check "active, known-good and trial generations survive even :keep 0"
+           (and (equal '("gen-5" "gen-6") (prune-os-generations :desk :root root :keep 0))
+                (equal '("gen-1" "gen-2" "gen-3" "half-staged" "state.sexp") (entries slot))
+                (equal '(:known-good :trial :available)
+                       (mapcar #'os-generation-status
+                               (read-staged-generations :desk :root root)))
+                (null (prune-os-generations :desk :root root :keep 0))))
+    (check "prune removes links without following them and leaves state untouched"
+           (and (equal "precious" (with-open-file (in outside) (read-line in)))
+                (equal (file-form state) (with-standard-io-syntax (read-from-string pinned)))))
+    ;; Age is creation time, not id order. The slot's first generation is pinned.
+    (loop for (id created-at) in '(("zeta" 1) ("alpha" 2) ("mid" 3) ("beta" 4) ("omega" 5))
+          do (stage-os-generation :web id '("/bin/true") :root root :created-at created-at))
+    (check "prune defaults to keeping three and orders by creation time"
+           (and (equal '("alpha") (prune-os-generations :web :root root))
+                (equal '("beta" "mid" "omega" "state.sexp" "zeta")
+                       (entries (format nil "~A/web" root)))))
+    (check "prune of a slot with nothing staged removes nothing"
+           (null (prune-os-generations :empty :root root)))))
+
+(defun test-generation-files (root)
+  (test-generation-staging root)
+  (test-generation-reading root)
+  (test-generation-pruning root))
+
 ;; Unwind through all cleanup forms even under SBCL --non-interactive.
 (handler-case
     (let* ((directory (sb-posix:mkdtemp "cl-lblm-test-XXXXXX"))
            (path (format nil "~A/control.sock" directory))
-           (peer (format nil "~A/peer.sock" directory)))
+           (peer (format nil "~A/peer.sock" directory))
+           (wire (format nil "~A/generations.sock" directory))
+           (generations (format nil "~A/generations" directory)))
       (unwind-protect
            (progn
              (check "missing socket signals a connection error"
                     (signals os-connection-error
                              (ping-os-backend (make-cl-init-backend :socket-path path))))
              (test-live-backend directory path)
-             (test-wire-guards peer))
+             (test-wire-guards peer)
+             (test-generation-wire wire)
+             (test-generation-files generations))
         (when (probe-file path) (delete-file path))
         (when (probe-file peer) (delete-file peer))
+        (when (probe-file wire) (delete-file wire))
+        (when (probe-file generations)
+          (sb-ext:delete-directory (format nil "~A/" generations) :recursive t))
         (sb-posix:rmdir directory)))
   (error (c)
     (incf *fail*)

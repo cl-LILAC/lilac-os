@@ -29,6 +29,17 @@
  :autostart t
  :description "Unprivileged service gated on :readiness-provider readiness")
 
+(:name :gen-demo
+ :command ("/bin/false")
+ :generation-slot :demo-app
+ :generation-grace-seconds 5.0
+ :dependencies ()
+ :restart-policy :on-failure
+ :max-restarts 5
+ :backoff-seconds 0.1
+ :autostart t
+ :description "Generation-managed service proving automatic PID 1 rollback on trial crash-loop")
+
 (:name :crash-demo
  :command ("/bin/sh" "-c" "echo crash-demo-starting; exit 42")
  :dependencies ()

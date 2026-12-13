@@ -103,11 +103,40 @@
     (declare (ignore action))
     (%unsupported backend :system-power)))
 
+(defgeneric list-os-generations (backend &key slot)
+  (:documentation "Return OS-GENERATION objects for SLOT, or for every slot when SLOT is NIL.")
+  (:method ((backend os-backend) &key slot)
+    (declare (ignore slot))
+    nil))
+
+(defgeneric activate-os-generation (backend slot id &key trial grace-seconds max-trial-failures)
+  (:documentation "Make generation ID the active one for SLOT and return its OS-GENERATION.
+With TRIAL (the default) it stays on probation: unless it is confirmed healthy,
+MAX-TRIAL-FAILURES faults roll SLOT back to its known-good generation.
+GRACE-SECONDS is how long it must run before it counts as healthy.")
+  (:method ((backend os-backend) slot id &key trial grace-seconds max-trial-failures)
+    (declare (ignore slot id trial grace-seconds max-trial-failures))
+    (%unsupported backend :activate-generation)))
+
+(defgeneric rollback-os-generation (backend slot &key id)
+  (:documentation "Return SLOT to its known-good generation, or to ID when given.
+The result is a plist (:SLOT keyword :FROM id-or-NIL :TO id :ROLLED-BACK T).")
+  (:method ((backend os-backend) slot &key id)
+    (declare (ignore slot id))
+    (%unsupported backend :rollback-generation)))
+
+(defgeneric confirm-os-generation-healthy (backend slot)
+  (:documentation "Promote SLOT's active generation to known-good and return its OS-GENERATION.")
+  (:method ((backend os-backend) slot)
+    (declare (ignore slot))
+    (%unsupported backend :confirm-generation-healthy)))
+
 (defclass os-event-stream () ()
   (:documentation "A single-reader subscription. Close it with CLOSE-OS-EVENT-STREAM."))
 
 (defgeneric open-os-event-stream (backend &key topics)
-  (:documentation "Subscribe to TOPICS, defaulting to (:SERVICE :LOG :UEVENT).")
+  (:documentation "Subscribe to TOPICS, defaulting to (:SERVICE :LOG :UEVENT).
+:GENERATION is also a topic, but only for a caller that asks for it.")
   (:method ((backend os-backend) &key topics)
     (declare (ignore topics))
     (%unsupported backend :subscribe-events)))
@@ -138,7 +167,13 @@ Partial messages survive timeouts. Disconnection signals OS-CONNECTION-ERROR."))
    (max-restarts   :initarg :max-restarts   :reader os-service-max-restarts   :initform nil)
    (exit-status    :initarg :exit-status    :reader os-service-exit-status    :initform nil)
    (last-fault     :initarg :last-fault     :reader os-service-last-fault     :initform nil
-                   :documentation "Historical fault plist, independent of pending restarts.")))
+                   :documentation "Historical fault plist, independent of pending restarts.")
+   (generation-slot   :initarg :generation-slot   :reader os-service-generation-slot
+                      :initform nil
+                      :documentation "Slot whose active generation supplies the command, if any.")
+   (active-generation :initarg :active-generation :reader os-service-active-generation
+                      :initform nil
+                      :documentation "Id of the generation the service currently runs, if any.")))
 
 (defclass os-mount ()
   ((source  :initarg :source  :reader os-mount-source)
@@ -168,3 +203,38 @@ Partial messages survive timeouts. Disconnection signals OS-CONNECTION-ERROR."))
    (timestamp :initarg :timestamp :reader os-fault-timestamp)
    (restarts  :initarg :restarts  :reader os-fault-restarts :initform nil))
   (:documentation "A pending service fault with an opaque ID and available restart names."))
+
+(defclass os-generation ()
+  ((slot         :initarg :slot         :reader os-generation-slot)
+   (id           :initarg :id           :reader os-generation-id)
+   (command      :initarg :command      :reader os-generation-command)
+   (description  :initarg :description  :reader os-generation-description  :initform "")
+   (status       :initarg :status       :reader os-generation-status       :initform :available)
+   (active-p     :initarg :active-p     :reader os-generation-active-p     :initform nil)
+   (known-good-p :initarg :known-good-p :reader os-generation-known-good-p :initform nil)
+   (trial-p      :initarg :trial-p      :reader os-generation-trial-p      :initform nil)
+   (unhealthy-p  :initarg :unhealthy-p  :reader os-generation-unhealthy-p  :initform nil)
+   (created-at   :initarg :created-at   :reader os-generation-created-at   :initform nil)
+   (metadata     :initarg :metadata     :reader os-generation-metadata     :initform nil))
+  (:documentation "One version of what a slot runs. SLOT is a keyword and ID a string, both
+safe as path components. STATUS is :TRIAL, :UNHEALTHY, :KNOWN-GOOD or :AVAILABLE,
+in that order of precedence; ACTIVE-P is separate, since any of them may be active."))
+
+;;; ---------------------------------------------------------------------------
+;;; Pure-data predicates, shared by the wire decoder and the on-disk reader
+;;; ---------------------------------------------------------------------------
+
+(defun %proper-list-p (value)
+  (handler-case (integerp (list-length value))
+    (type-error () nil)))
+
+(defun %plist-p (value)
+  (loop with seen = (make-hash-table :test #'eq)
+        for tail = value then (cddr tail)
+        until (null tail)
+        always (and (consp tail) (consp (cdr tail)) (keywordp (car tail))
+                    (not (gethash (car tail) seen))
+                    (setf (gethash (car tail) seen) t))))
+
+(defun %string-list-p (value)
+  (and (%proper-list-p value) (every #'stringp value)))

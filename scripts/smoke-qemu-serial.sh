@@ -149,6 +149,28 @@ RESOLVE_OUT="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" "(:op :invoke-restart :args (:fa
 grep -q ":STATE :DISABLED" <<<"$RESOLVE_OUT"
 echo "[smoke] PASS: resolved fault $FAULT_ID via :DISABLE-SERVICE"
 
+# 4b. Pillar 2: Activate broken trial generation gen-bad -> prove autonomous rollback to gen-good
+"$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :activate-generation :args (:slot :demo-app :id "gen-bad" :trial t :max-trial-failures 2))' >/dev/null
+ROLLBACK_OK=0
+for _ in $(seq 1 40); do
+  GENS_OUT="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :list-generations :args (:slot :demo-app))' | tr '\n' ' ')"
+  SVC_OUT="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :inspect-object :args (:kind :service :name :gen-demo))' | tr '\n' ' ')"
+  if grep -q ':ID "gen-bad".*:STATUS :UNHEALTHY' <<<"$GENS_OUT" && \
+     grep -q ':STATE :RUNNING' <<<"$SVC_OUT" && \
+     grep -q ':ACTIVE-GENERATION "gen-good"' <<<"$SVC_OUT"; then
+    ROLLBACK_OK=1
+    break
+  fi
+  sleep 0.2
+done
+if [[ "$ROLLBACK_OK" -ne 1 ]]; then
+  echo "[smoke] FAIL: expected autonomous rollback from gen-bad to gen-good" >&2
+  "$CL_INIT_BIN" --ctl "$CTL_SOCK" generations >&2 || true
+  "$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :inspect-object :args (:kind :service :name :gen-demo))' >&2 || true
+  exit 1
+fi
+echo "[smoke] PASS: Pillar 2 autonomous rollback recovered :GEN-DEMO from gen-bad -> gen-good"
+
 # 5. Clean poweroff via serial control bridge -> verify QEMU exits cleanly without kernel panic
 PWR_OUT="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" poweroff)"
 echo "[smoke] poweroff -> $PWR_OUT"

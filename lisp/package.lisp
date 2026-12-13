@@ -26,6 +26,10 @@
    #:restart-os-service
    #:invoke-os-restart
    #:request-os-power
+   #:list-os-generations
+   #:activate-os-generation
+   #:rollback-os-generation
+   #:confirm-os-generation-healthy
    #:os-event-stream
    #:open-os-event-stream
    #:read-os-event
@@ -46,6 +50,20 @@
    #:os-service-max-restarts
    #:os-service-exit-status
    #:os-service-last-fault
+   #:os-service-generation-slot
+   #:os-service-active-generation
+   #:os-generation
+   #:os-generation-slot
+   #:os-generation-id
+   #:os-generation-command
+   #:os-generation-description
+   #:os-generation-status
+   #:os-generation-active-p
+   #:os-generation-known-good-p
+   #:os-generation-trial-p
+   #:os-generation-unhealthy-p
+   #:os-generation-created-at
+   #:os-generation-metadata
    #:os-mount
    #:os-mount-source
    #:os-mount-target
@@ -70,6 +88,12 @@
    #:os-fault-exit-code
    #:os-fault-timestamp
    #:os-fault-restarts
+   ;; On-disk generation authoring (Pillar 2)
+   #:*default-generations-root*
+   #:os-generation-error
+   #:stage-os-generation
+   #:read-staged-generations
+   #:prune-os-generations
    ;; Foreign guest apps (Pillar 4)
    #:foreign-guest-app
    #:guest-name

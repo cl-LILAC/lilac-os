@@ -166,18 +166,6 @@ A NIL deadline means poll the nonblocking socket without waiting."
 ;;; Validate plists before GETF. Dotted pairs are legitimate inside uevent
 ;;; properties, but never in an envelope or a list of records.
 
-(defun %proper-list-p (value)
-  (handler-case (integerp (list-length value))
-    (type-error () nil)))
-
-(defun %plist-p (value)
-  (loop with seen = (make-hash-table :test #'eq)
-        for tail = value then (cddr tail)
-        until (null tail)
-        always (and (consp tail) (consp (cdr tail)) (keywordp (car tail))
-                    (not (gethash (car tail) seen))
-                    (setf (gethash (car tail) seen) t))))
-
 (defun %present-p (plist key)
   (loop for (field) on plist by #'cddr thereis (eq field key)))
 
@@ -239,7 +227,8 @@ takes ownership only after validating its acknowledgement."
            :autostart 'boolean :cgroup '(or null string)
            :restart-policy '(or null keyword)
            :restart-count '(or null (integer 0 *)) :max-restarts '(or null (integer 0 *))
-           :exit-status '(satisfies %plist-p))
+           :exit-status '(satisfies %plist-p)
+           :generation-slot 'symbol :active-generation '(or null string))
   (unless (every #'stringp (getf data :command))
     (%protocol-error channel "Invalid service command"))
   (when (getf data :cgroup-stats)
@@ -256,7 +245,9 @@ takes ownership only after validating its acknowledgement."
                  :restart-policy (getf data :restart-policy)
                  :restart-count (or (getf data :restart-count) 0)
                  :max-restarts (getf data :max-restarts)
-                 :exit-status (getf data :exit-status) :last-fault (getf data :last-fault)))
+                 :exit-status (getf data :exit-status) :last-fault (getf data :last-fault)
+                 :generation-slot (getf data :generation-slot)
+                 :active-generation (getf data :active-generation)))
 
 (defun %log-record (channel data)
   (%fields channel data :timestamp 'integer :level 'keyword
@@ -275,6 +266,36 @@ takes ownership only after validating its acknowledgement."
                  :reason (getf data :reason) :message (getf data :message)
                  :exit-code (getf data :exit-code) :timestamp (getf data :timestamp)
                  :restarts (getf data :restarts)))
+
+(defun %wire-slot-p (value)
+  (and (keywordp value) (eq value (%slot-keyword value))))
+
+(defun %generation (channel data)
+  ;; Callers build paths from slots and ids, so a peer may only name safe slugs.
+  (%fields channel data :slot '(satisfies %wire-slot-p) :id '(satisfies %slug-p)
+           :command '(and cons (satisfies %string-list-p)) :description '(or null string)
+           :status '(member :known-good :trial :unhealthy :available)
+           :active-p 'boolean :known-good-p 'boolean :trial-p 'boolean :unhealthy-p 'boolean
+           :created-at '(or null (integer 0 *)) :metadata '(satisfies %plist-p))
+  (let ((flag (getf '(:known-good :known-good-p :trial :trial-p :unhealthy :unhealthy-p)
+                    (getf data :status))))
+    (when (and flag (not (getf data flag)))
+      (%protocol-error channel "Generation status contradicts ~S" flag)))
+  (make-instance 'os-generation
+                 :slot (getf data :slot) :id (getf data :id) :command (getf data :command)
+                 :description (or (getf data :description) "") :status (getf data :status)
+                 :active-p (getf data :active-p) :known-good-p (getf data :known-good-p)
+                 :trial-p (getf data :trial-p) :unhealthy-p (getf data :unhealthy-p)
+                 :created-at (getf data :created-at) :metadata (getf data :metadata)))
+
+(defun %generation-of (slot &optional id)
+  "Decode one generation, which must belong to SLOT and be ID when given."
+  (lambda (channel data)
+    (let ((generation (%generation channel data)))
+      (unless (and (eq slot (os-generation-slot generation))
+                   (or (null id) (string= id (os-generation-id generation))))
+        (%protocol-error channel "Reply describes a different generation"))
+      generation)))
 
 (defun %records (decode)
   (lambda (channel records)
@@ -346,6 +367,64 @@ takes ownership only after validating its acknowledgement."
             (lambda (channel result)
               (%fields channel result :accepted '(eql t) :action (list 'eql action)))))
 
+;;; Generations. A slot or id that is not a safe slug is refused here, with the
+;;; error type cl-init itself would report, before anything is sent.
+
+(defun %invalid-slug (backend operation kind value)
+  (error 'os-backend-error :backend backend :operation operation
+                           :type :invalid-generation-slug
+                           :message (format nil "Invalid generation ~A: ~S" kind value)))
+
+(defun %wire-slot (backend operation slot)
+  (or (%slot-keyword slot) (%invalid-slug backend operation "slot" slot)))
+
+(defun %wire-id (backend operation id)
+  (if (%slug-p id) id (%invalid-slug backend operation "id" id)))
+
+(defmethod list-os-generations ((backend cl-init-backend) &key slot)
+  (let ((slot (and slot (%wire-slot backend :list-generations slot))))
+    (%request backend :list-generations (list :slot slot)
+              (%records (if slot (%generation-of slot) #'%generation)))))
+
+(defmethod activate-os-generation ((backend cl-init-backend) slot id
+                                   &key (trial t) grace-seconds max-trial-failures)
+  (check-type grace-seconds (or null (real (0))))
+  (check-type max-trial-failures (or null (integer 1 *)))
+  (let ((slot (%wire-slot backend :activate-generation slot))
+        (id (%wire-id backend :activate-generation id)))
+    (%request backend :activate-generation
+              (list :slot slot :id id :trial (and trial t) :grace-seconds grace-seconds
+                    :max-trial-failures max-trial-failures)
+              (lambda (channel data)
+                (let ((generation (funcall (%generation-of slot id) channel data)))
+                  ;; A trial of the known-good generation is not a trial.
+                  (unless (and (os-generation-active-p generation)
+                               (or trial (not (os-generation-trial-p generation))))
+                    (%protocol-error channel "Generation was not activated as requested"))
+                  generation)))))
+
+(defmethod rollback-os-generation ((backend cl-init-backend) slot &key id)
+  (let ((slot (%wire-slot backend :rollback-generation slot))
+        (id (and id (%wire-id backend :rollback-generation id))))
+    (%request backend :rollback-generation (list :slot slot :id id)
+              (lambda (channel result)
+                (%fields channel result :slot (list 'eql slot) :from '(or null string)
+                         :to '(satisfies %slug-p) :rolled-back '(eql t))
+                (when (and id (string/= id (getf result :to)))
+                  (%protocol-error channel "Rolled back to a different generation"))
+                result))))
+
+(defmethod confirm-os-generation-healthy ((backend cl-init-backend) slot)
+  (let ((slot (%wire-slot backend :confirm-generation-healthy slot)))
+    (%request backend :confirm-generation-healthy (list :slot slot)
+              (lambda (channel data)
+                (let ((generation (funcall (%generation-of slot) channel data)))
+                  (unless (and (os-generation-active-p generation)
+                               (os-generation-known-good-p generation)
+                               (not (os-generation-trial-p generation)))
+                    (%protocol-error channel "Generation was not promoted"))
+                  generation)))))
+
 (defclass cl-init-event-stream (os-event-stream)
   ((channel :initarg :channel :reader event-channel)
    (topics :initarg :topics :reader event-topics)))
@@ -353,9 +432,10 @@ takes ownership only after validating its acknowledgement."
 (defmethod open-os-event-stream ((backend cl-init-backend)
                                  &key (topics '(:service :log :uevent)))
   (unless (and (consp topics) (%proper-list-p topics)
-               (subsetp topics '(:service :log :uevent)))
+               (subsetp topics '(:service :log :uevent :generation)))
     (error 'os-backend-error :backend backend :operation :subscribe-events
-                             :type :invalid-topics :message "Expected service, log or uevent topics"))
+                             :type :invalid-topics
+                             :message "Expected service, log, uevent or generation topics"))
   (%request backend :subscribe-events (list :topics topics)
             (lambda (channel result)
               (%fields channel result :subscribed '(satisfies %symbol-list-p))

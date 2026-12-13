@@ -9,6 +9,7 @@
     :components
     ((:file "package")
      (:file "os-protocol")
+     (:file "generations")
      (:file "guests")
      (:module "backends"
       :serial t
