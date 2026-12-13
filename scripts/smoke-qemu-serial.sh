@@ -102,14 +102,31 @@ grep -q ":CGROUP2-P T" <<<"$PING_OUT"
 grep -q ":UEVENT-P T" <<<"$PING_OUT"
 echo "[smoke] PASS: PID 1 verified over ttyS1 control socket (cgroup2 + netlink uevent active)"
 
-# 3. Verify :HEARTBEAT is running with live cgroup2 memory/pids telemetry
+# 3. Verify :HEARTBEAT is running with live non-zero byte-0 cgroup2 memory/pids telemetry,
+#    and :READINESS-PROVIDER (:notify-fd) + :UNPRIV-WORKER (nobody) came up cleanly
 LIST_OUT="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" list)"
 echo "[smoke] list -> $LIST_OUT"
 grep -q ":NAME :HEARTBEAT" <<<"$LIST_OUT"
 grep -q ":STATE :RUNNING" <<<"$LIST_OUT"
-grep -q ":MEMORY-BYTES [0-9]" <<<"$LIST_OUT"
+grep -q ":MEMORY-BYTES [1-9]" <<<"$LIST_OUT"
 grep -q ":PIDS [1-9]" <<<"$LIST_OUT"
-echo "[smoke] PASS: :HEARTBEAT service running under PID 1 with live cgroup2 telemetry"
+echo "[smoke] PASS: :HEARTBEAT running with live pre-exec non-zero cgroup2 memory telemetry"
+
+UNPRIV_OK=0
+for _ in $(seq 1 30); do
+  LOGS_OUT="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :recent-logs :args (:limit 50 :subsystem :unpriv-worker))')"
+  if grep -q "user=nobody cwd=/tmp" <<<"$LOGS_OUT"; then
+    UNPRIV_OK=1
+    break
+  fi
+  sleep 0.2
+done
+if [[ "$UNPRIV_OK" -ne 1 ]]; then
+  echo "[smoke] FAIL: expected :UNPRIV-WORKER to run as nobody in /tmp after :READINESS-PROVIDER" >&2
+  "$CL_INIT_BIN" --ctl "$CTL_SOCK" list >&2 || true
+  exit 1
+fi
+echo "[smoke] PASS: :READINESS-PROVIDER (:notify-fd) gated :UNPRIV-WORKER (user=nobody cwd=/tmp)"
 
 # 4. Trigger :CRASH-DEMO, verify pending fault, resolve via :DISABLE-SERVICE
 "$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :start-service :args (:name :crash-demo))' >/dev/null

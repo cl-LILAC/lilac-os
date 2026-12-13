@@ -35,8 +35,9 @@ check-image-tools:
 	exit $$missing
 
 stage-minimal:
-	$(MAKE) -C $(LILAC_INIT) build-image
+	$(MAKE) -C $(LILAC_INIT) all
 	install -Dm755 $(LILAC_INIT)/build/cl-init image/minimal/mkosi.extra/usr/local/bin/cl-init
+	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/minimal/mkosi.extra/usr/local/libexec/lilac-spawn
 
 image-minimal: check-image-tools stage-minimal
 	cd image/minimal && mkosi -f build
@@ -60,4 +61,5 @@ clean:
 	rm -rf build \
 		image/mkosi.output image/mkosi.cache image/mkosi.builddir \
 		image/minimal/mkosi.output image/minimal/mkosi.cache image/minimal/mkosi.builddir \
-		image/minimal/mkosi.extra/usr/local/bin/cl-init
+		image/minimal/mkosi.extra/usr/local/bin/cl-init \
+		image/minimal/mkosi.extra/usr/local/libexec/lilac-spawn

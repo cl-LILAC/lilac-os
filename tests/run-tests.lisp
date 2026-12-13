@@ -108,7 +108,8 @@
                 (eq :service-not-found (os-error-type failure))
                 (search "ABSENT" (os-error-message failure))
                 (null (os-error-restarts failure)))))
-  (let ((stream (open-os-event-stream backend)))
+  (let ((stream (open-os-event-stream backend :topics '(:service)))
+        (log-stream (open-os-event-stream backend :topics '(:log))))
     (unwind-protect
          (progn
            (check "idle subscriptions support polling and bounded waits"
@@ -119,14 +120,19 @@
                     (and (eq :running (os-service-state started))
                          (plusp (os-service-pid started))))
              (let ((first (read-os-event stream :timeout-seconds 2))
-                   (second (read-os-event stream :timeout-seconds 2)))
+                   (second (read-os-event stream :timeout-seconds 2))
+                   (log-ev (read-os-event log-stream :timeout-seconds 2)))
                (check "ordered async service transitions arrive on the subscription"
                       (and (eq :service (getf first :topic))
                            (eq :service-state-changed (getf first :event))
                            (eq :probe (getf (getf first :data) :name))
                            (eq :starting (getf (getf first :data) :to))
                            (eq :running (getf (getf second :data) :to))
-                           (eql (os-service-pid started) (getf (getf second :data) :pid)))))
+                           (eql (os-service-pid started) (getf (getf second :data) :pid))))
+               (check "live :log subscription streams :log-entry envelopes"
+                      (and (eq :log (getf log-ev :topic))
+                           (eq :log-entry (getf log-ev :event))
+                           (stringp (getf (getf log-ev :data) :message)))))
              (check "recent-logs filters stdout and retains structured data"
                     (wait-until
                      (lambda ()
@@ -144,6 +150,7 @@
                     (let ((stopped (stop-os-service backend :probe)))
                       (and (eq :stopped (os-service-state stopped))
                            (null (os-service-pid stopped)))))))
+      (close-os-event-stream log-stream)
       (close-os-event-stream stream))
     (close-os-event-stream stream)
     (check "closed subscriptions report disconnection"

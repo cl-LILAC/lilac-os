@@ -8,7 +8,26 @@
  :max-restarts 5
  :backoff-seconds 0.5
  :autostart t
- :description "Periodic heartbeat service proving live stdout capture and cgroup2 supervision")
+ :description "Periodic heartbeat service proving pre-exec cgroup2 telemetry and stdout capture")
+
+(:name :readiness-provider
+ :command ("/bin/sh" "-c" "echo provider-init; printf 'ready\\n' >&\"$LILAC_NOTIFY_FD\"; exec sleep 300")
+ :dependencies ()
+ :readiness :notify-fd
+ :readiness-timeout 10.0
+ :restart-policy :on-failure
+ :autostart t
+ :description "Proves s6-style :notify-fd readiness before dependent services spawn")
+
+(:name :unpriv-worker
+ :command ("/bin/sh" "-c" "echo \"unpriv-worker uid=$(id -u) user=$(id -un) cwd=$(pwd)\"; exec sleep 300")
+ :dependencies (:readiness-provider)
+ :user "nobody"
+ :working-dir "/tmp"
+ :env ("LILAC_ROLE=unpriv-smoke")
+ :restart-policy :on-failure
+ :autostart t
+ :description "Unprivileged service gated on :readiness-provider readiness")
 
 (:name :crash-demo
  :command ("/bin/sh" "-c" "echo crash-demo-starting; exit 42")
@@ -20,8 +39,10 @@
  :description "On-demand failing service to test crash-loop backoff and remote :invoke-restart")
 
 (:name :console-shell
- :command ("/bin/sh" "-c" "exec /usr/bin/setsid -cw /bin/sh -i </dev/ttyS0 >/dev/ttyS0 2>&1")
+ :command ("/bin/sh" "-i")
+ :stdio (:tty "/dev/ttyS0")
+ :setsid t
  :dependencies ()
  :restart-policy :never
  :autostart nil
- :description "On-demand interactive root shell attached to ttyS0")
+ :description "On-demand interactive root shell attached directly to ttyS0 via lilac-spawn")
