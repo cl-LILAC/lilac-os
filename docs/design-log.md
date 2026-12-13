@@ -23,19 +23,19 @@ Records settled decisions, active proposals with explicit trade-offs, known trap
 - **Decision:** Structured persistent logging (ingesting PID 1 streams, `/dev/kmsg`, and app logs with bounded rotation and composable queries) runs as a supervised `lilac-os` daemon (`lilac-logd`), never inside PID 1.
 
 ### ADR-003: Composite `lilac-system-backend`, `lilac-ctl`, and Decoupled Generix Bridge
-- **Status:** Agreed (2026-12-13); next implementation target.
+- **Status:** Implemented & verified (2026-12-13).
 - **Decision:**
   1. Compose `cl-init`, `lilac-logd`, `linux-host`, and future userspace providers behind a single CLOS `os-protocol` (`lilac-system-backend`).
   2. Build `lilac-ctl` in `lilac-os` on top of the exact same `os-protocol` so CLI, serial, SSH, and desktop share one contract.
-  3. Integrate `lilac-os` into `generix` strictly via an optional adapter/app seam — `generix` remains 100% standalone on standard Linux distros with zero hard dependency on `lilac-init` or `lilac-os`.
+  3. Integrate `lilac-os` into `generix` strictly via an optional external Generix plugin (`plugins/lilac-os-bridge/plugin.lisp`) — `generix` remains 100% standalone on standard Linux distros with zero hard dependency on `lilac-init` or `lilac-os`, while LILAC desktop ships a pre-dumped compressed `generix-desktop` core (<1s start/rollback) loading the bridge automatically.
 - **Guardrail (Future-Kernel Abstraction Trap):** Design `os-protocol` around crisp domain semantics and capability discovery (`backend-capabilities`) rather than leaking Linux paths as mandatory slots — *and* avoid speculative lowest-common-denominator abstractions for a hypothetical custom Lisp kernel until a second concrete backend exists (Rule of Two). Linux-specific details (PIDs, cgroup2 paths) belong in optional metadata/mixins.
 
 ### ADR-004: Pluggable Subsystem Providers (Networking, Audio, Power, Snapshots)
-- **Status:** Agreed in principle (2026-12-13); process topology under discussion (see Proposal P-001).
+- **Status:** Implemented & verified (2026-12-13) — `linux-network-provider`, `btrfs-snapshot-provider`, `linux-power-provider`, and `linux-audio-provider` (`wpctl` PipeWire + ALSA fallback) all active in `lilac-hostd`.
 - **Decision:** Every core userspace subsystem exposes a narrow CLOS domain protocol backed by pluggable providers. Ship pragmatic Linux-backed providers first (`iwd`/`dhcpcd`, PipeWire/WirePlumber, sysfs/evdev power, `btrfs` snapshots) so the OS is daily-drivable early, allowing surgical pure-Lisp rewrites or backend swaps later without breaking callers.
 
 ### ADR-005: Two-Gear Rollback & Bounded Generation History (Pillar 2)
-- **Status:** Gear 1 implemented; Gear 2 + `btrfs` layout agreed in principle (2026-12-13).
+- **Status:** Gear 1 & Gear 2 (`btrfs` snapshots + initrd autonomous trial-boot rollback) implemented & live-verified in QEMU (2026-12-13).
 - **Decision:**
   - **Gear 1 (in-place, <1s, no reboot):** Service/compositor core generations (`save-lisp-and-die` + `state.sexp` grace-window promotion & autonomous rollback via `cl-init`).
   - **Gear 2 (OS-level, reboot):** Snapshot-capable filesystem (`btrfs` first, behind a pluggable `os-snapshot-provider` protocol) paired with core generations so broken system/library/kernel updates can "rewind time" via our own `lilac-init` initrd.
@@ -47,11 +47,11 @@ Records settled decisions, active proposals with explicit trade-offs, known trap
     - `@lilac-generations` — holds `state.sexp`, descriptors, and core images so the rollback ledger itself survives rollback
 
 ### ADR-006: Per-User Session Supervision
-- **Status:** Agreed (2026-12-13).
+- **Status:** Implemented & verified (2026-12-13) — `cl-init --serve` hardened with `LILAC_NOTIFY_FD` readiness, graceful missing-manifest/drop-in isolation, and `stop-all-services` teardown; runs as `:user-session` (`lilac:seat` on `/run/user/1000/cl-init.sock`) alongside `lilac-ctl --user` and the Generix bridge scope toggle.
 - **Decision:** Separate system-level services from per-user session services (`generix`, PipeWire/WirePlumber, portals, user daemons) by spawning an unprivileged per-user `cl-init --serve` instance per seat/login rather than putting every user daemon into PID 1's root manifest.
 
 ### ADR-007: Consolidated `lilac-hostd` With Pluggable In-Process Providers
-- **Status:** Agreed (2026-12-13); implementing Slice 2 now.
+- **Status:** Implemented & verified (2026-12-13) — hosting `:network`, `:snapshot`, `:power`, and `:audio` providers on `/run/lilac/hostd.sock`.
 - **Problem:** Each standalone SBCL executable costs ~11 MiB disk and ~30–50 MiB resident RAM idle. Spawning 6–7 separate SBCL daemons (`netd`, `powerd`, `snapd`, `audiod`, `guestd`, ...) would burn 250–350 MiB idle RAM and break our low-RAM (384–512 MiB) budget.
 - **Decision:** Separate **process isolation boundaries** from **code/module boundaries**:
   - `cl-init` (PID 1 — root, unkillable)
@@ -60,7 +60,7 @@ Records settled decisions, active proposals with explicit trade-offs, known trap
   - Per-user `cl-init --serve` + `generix` + user audio/guests (unprivileged seat user).
 
 ### ADR-008: Tiered Foreign-Guest Containment (Games & DAWs vs. Sandboxed Apps)
-- **Status:** Agreed (2026-12-13).
+- **Status:** Implemented & verified (2026-12-13) — `lisp/guests.lisp` pure planner (`:strict` / `:workspace` / `:passthrough`), `*read-eval* nil` `guests.d/` loader, orthogonal cgroup2 + `lilac-logd` tracking, `lilac-ctl guest <list|plan|run|tiers>`, and `bubblewrap` in desktop image.
 - **Problem:** Strict `bwrap` sandboxing is great for browsers/untrusted apps, but breaks or fights games (Steam/Proton's `pressure-vessel` uses `bwrap`, needs XWayland, `/dev/input`/`hidraw`, Vulkan + 32-bit `lib32`) and DAWs (need `RLIMIT_RTPRIO`/`RLIMIT_MEMLOCK`, raw USB MIDI/ALSA, PipeWire/JACK graph routing, VST3/CLAP/LV2 paths).
 - **Decision:** Keep **cgroup2 resource/lifecycle tracking** orthogonal to **`bwrap` namespace sandboxing** via explicit trust tiers on `foreign-guest-app`:
   - `:strict` — default `bwrap` sandbox (browsers, chat, untrusted GUI apps)
@@ -68,7 +68,7 @@ Records settled decisions, active proposals with explicit trade-offs, known trap
   - `:passthrough` — **no `bwrap` namespace cage**; runs directly with cgroup2 tracking, structured log capture, and optional RT scheduling grants (`:rt-audio t`) for Steam/Proton, DAWs, and trusted heavy native tools.
 
 ### ADR-009: Pure-Data `install-spec.sexp` & Deterministic Two-Phase Installer (`lilac-install`)
-- **Status:** Agreed (2026-12-13); implementing v1 now.
+- **Status:** Implemented & live-verified in 4-phase two-disk QEMU smoke (2026-12-13).
 - **Decision:**
   - Installation is driven by a **strictly pure-data** `install-spec.sexp` (`:version 1`, parsed with `*read-eval* nil`, never `eval`'d as root before disk ops) covering `:target`, `:storage` (`btrfs` + 4-way subvolume split `@root`, `@home`, `@var-log`, `@lilac-generations` at `/var/lib/lilac`), `:boot` (`:uefi` + `lilac-initrd`), `:source` (`:live-rootfs` offline clone in v1), `:system`, `:users` (no plaintext passwords), and `:network`.
   - **Two-phase engine (`plan-install` → `apply-install-plan`):** Planning is 100% pure, dry-runnable, and unit-testable with hard safety guards (refuses disks holding `/` or any mounted partition). Interactive CLI/TUI or future Generix wizards only edit & preview the spec.
@@ -76,7 +76,7 @@ Records settled decisions, active proposals with explicit trade-offs, known trap
   - **Persistent boot support in `lilac-init`:** `parse-mount-options` (separating VFS flags like `noatime` from fs-specific `subvol=@root,compress=zstd:1`) and `mount-fstab` run in PID 1 before supervised daemons start.
 
 ### ADR-010: Import-Time `.service` → S-Expression Translator & `services.d/` Drop-Ins
-- **Status:** Agreed (2026-12-13); implementing now.
+- **Status:** Implemented & live-verified with real `pacman -Sy chrony` → `lilac-ctl import-unit chronyd --enable --write --reload` in QEMU (2026-12-13).
 - **Problem:** Using Arch Linux gives fast kernels and a massive package ecosystem, but upstream packages ship `/usr/lib/systemd/system/*.service` units. Implementing runtime systemd compatibility in PID 1 would ruin LILAC's simplicity; hand-maintaining 500 init scripts turns LILAC into Artix.
 - **Decision:**
   - Keep PID 1 (`lilac-init`) 100% pure S-expression manifests — zero `.ini` parsing, zero D-Bus. Add only `/etc/lilac/services.d/*.lisp` drop-in loading and a non-disruptive `(:op :reload-manifests)` RPC.

@@ -71,7 +71,8 @@
                             (auto-dhcp t)
                             (dhcp-timeout 15))
   "Construct a HOSTD-SERVER. Unless :PROVIDERS is explicitly supplied, registers
-default LINUX-NETWORK-PROVIDER and BTRFS-SNAPSHOT-PROVIDER instances."
+default LINUX-NETWORK-PROVIDER, BTRFS-SNAPSHOT-PROVIDER, LINUX-POWER-PROVIDER,
+and LINUX-AUDIO-PROVIDER instances."
   (check-type socket-path string)
   (let ((srv (make-instance 'hostd-server :socket-path socket-path)))
     (if providers-supplied-p
@@ -87,7 +88,13 @@ default LINUX-NETWORK-PROVIDER and BTRFS-SNAPSHOT-PROVIDER instances."
                                         :dhcp-timeout dhcp-timeout))
           (register-host-provider
            srv
-           (make-btrfs-snapshot-provider :generations-dir os-generations-dir))))
+           (make-btrfs-snapshot-provider :generations-dir os-generations-dir))
+          (register-host-provider
+           srv
+           (make-linux-power-provider))
+          (register-host-provider
+           srv
+           (make-linux-audio-provider))))
     srv))
 
 ;;; ---------------------------------------------------------------------------
@@ -255,6 +262,33 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
         :created-at (os-snapshot-created-at snap)
         :metadata (os-snapshot-metadata snap)))
 
+(defun %power-status->plist (status)
+  (list :ac-online-p (os-power-ac-online-p status)
+        :batteries (os-power-batteries status)
+        :sleep-states (os-power-sleep-states status)
+        :sleep-mode (os-power-sleep-mode status)
+        :backlights (os-power-backlights status)
+        :cpu-governor (os-power-cpu-governor status)
+        :profile (os-power-profile status)))
+
+(defun %audio-node->plist (node)
+  (list :id (os-audio-node-id node)
+        :name (os-audio-node-name node)
+        :kind (os-audio-node-kind node)
+        :volume (os-audio-node-volume node)
+        :muted-p (and (os-audio-node-muted-p node) t)
+        :default-p (and (os-audio-node-default-p node) t)
+        :state (os-audio-node-state node)
+        :metadata (os-audio-node-metadata node)))
+
+(defun %audio-status->plist (status)
+  (list :backend-kind (os-audio-backend-kind status)
+        :sinks (mapcar #'%audio-node->plist (os-audio-sinks status))
+        :sources (mapcar #'%audio-node->plist (os-audio-sources status))
+        :cards (os-audio-cards status)
+        :default-sink (os-audio-default-sink status)
+        :default-source (os-audio-default-source status)))
+
 ;;; ---------------------------------------------------------------------------
 ;;; RPC Dispatch
 ;;; ---------------------------------------------------------------------------
@@ -274,6 +308,18 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
   (let ((p (find-host-provider srv :snapshot)))
     (unless (typep p 'snapshot-provider)
       (return-from %require-snapshot-provider nil))
+    p))
+
+(defun %require-power-provider (srv)
+  (let ((p (find-host-provider srv :power)))
+    (unless (typep p 'power-provider)
+      (return-from %require-power-provider nil))
+    p))
+
+(defun %require-audio-provider (srv)
+  (let ((p (find-host-provider srv :audio)))
+    (unless (typep p 'audio-provider)
+      (return-from %require-audio-provider nil))
     p))
 
 (defun %hostd-plist-key-present-p (plist key)
@@ -477,6 +523,116 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
                             :result (provider-prune-snapshots p :keep keep))
                       (%hostd-error-reply id :invalid-args
                                           ":os-prune :keep must be a non-negative integer")))))))
+          (:power-status
+           (let ((p (%require-power-provider srv)))
+             (if p
+                 (let ((st (provider-power-status p)))
+                   (list :id id :ok t
+                         :result (if (typep st 'os-power-status)
+                                     (%power-status->plist st)
+                                     st)))
+                 (%hostd-error-reply id :provider-not-found "No :power provider registered"))))
+          (:power-set-backlight
+           (let ((p (%require-power-provider srv)))
+             (cond
+               ((null p)
+                (%hostd-error-reply id :provider-not-found "No :power provider registered"))
+               ((not (and (%plist-p args)
+                          (%hostd-plist-key-present-p args :percent)
+                          (%valid-backlight-percent-p (getf args :percent))
+                          (or (null (getf args :device))
+                              (%valid-sysfs-name-p (getf args :device)))))
+                (%hostd-error-reply id :invalid-args
+                                    ":power-set-backlight requires plist with integer :percent 0..100 and optional valid :device"))
+               (t
+                (list :id id :ok t
+                      :result (provider-set-backlight p (getf args :percent)
+                                                      :device (getf args :device)))))))
+          (:power-set-profile
+           (let ((p (%require-power-provider srv)))
+             (cond
+               ((null p)
+                (%hostd-error-reply id :provider-not-found "No :power provider registered"))
+               ((not (and (%plist-p args)
+                          (%valid-power-profile-p (getf args :profile))))
+                (%hostd-error-reply id :invalid-args
+                                    ":power-set-profile requires plist with :profile (:power-saver, :balanced, or :performance)"))
+               (t
+                (list :id id :ok t
+                      :result (provider-set-power-profile p (getf args :profile)))))))
+          (:power-suspend
+           (let ((p (%require-power-provider srv)))
+             (cond
+               ((null p)
+                (%hostd-error-reply id :provider-not-found "No :power provider registered"))
+               ((and args (not (%plist-p args)))
+                (%hostd-error-reply id :invalid-args ":power-suspend args must be NIL or a plist"))
+               ((and args (getf args :state) (not (%valid-suspend-state-p (getf args :state))))
+                (%hostd-error-reply id :invalid-args ":power-suspend :state must be :mem or :freeze"))
+               (t
+                (list :id id :ok t
+                      :result (provider-suspend p :state (or (and args (getf args :state)) :mem)))))))
+          (:audio-status
+           (let ((p (%require-audio-provider srv)))
+             (cond
+               ((null p)
+                (%hostd-error-reply id :provider-not-found "No :audio provider registered"))
+               ((and args (not (%plist-p args)))
+                (%hostd-error-reply id :invalid-args ":audio-status args must be NIL or a plist"))
+               ((and args (not (%valid-runtime-dir-p (getf args :runtime-dir))))
+                (%hostd-error-reply id :invalid-args ":audio-status :runtime-dir must be NIL or a safe absolute path"))
+               (t
+                (let ((st (provider-audio-status p :runtime-dir (and args (getf args :runtime-dir)))))
+                  (list :id id :ok t
+                        :result (if (typep st 'os-audio-status)
+                                    (%audio-status->plist st)
+                                    st)))))))
+          (:audio-set-volume
+           (let ((p (%require-audio-provider srv)))
+             (cond
+               ((null p)
+                (%hostd-error-reply id :provider-not-found "No :audio provider registered"))
+               ((not (and (%plist-p args)
+                          (%valid-audio-node-id-p (getf args :node-id) :allow-default-alias t)
+                          (%hostd-plist-key-present-p args :volume)
+                          (%normalize-audio-volume (getf args :volume))
+                          (%valid-runtime-dir-p (getf args :runtime-dir))))
+                (%hostd-error-reply id :invalid-args
+                                    ":audio-set-volume requires valid :node-id, :volume (0.0..1.5 or 0..150), and optional safe :runtime-dir"))
+               (t
+                (list :id id :ok t
+                      :result (provider-set-audio-volume p (getf args :node-id) (getf args :volume)
+                                                         :runtime-dir (getf args :runtime-dir)))))))
+          (:audio-set-mute
+           (let ((p (%require-audio-provider srv)))
+             (cond
+               ((null p)
+                (%hostd-error-reply id :provider-not-found "No :audio provider registered"))
+               ((not (and (%plist-p args)
+                          (%valid-audio-node-id-p (getf args :node-id) :allow-default-alias t)
+                          (%hostd-plist-key-present-p args :muted)
+                          (%valid-audio-mute-p (getf args :muted))
+                          (%valid-runtime-dir-p (getf args :runtime-dir))))
+                (%hostd-error-reply id :invalid-args
+                                    ":audio-set-mute requires valid :node-id, :muted (T, NIL, or :TOGGLE), and optional safe :runtime-dir"))
+               (t
+                (list :id id :ok t
+                      :result (provider-set-audio-mute p (getf args :node-id) (getf args :muted)
+                                                       :runtime-dir (getf args :runtime-dir)))))))
+          (:audio-set-default
+           (let ((p (%require-audio-provider srv)))
+             (cond
+               ((null p)
+                (%hostd-error-reply id :provider-not-found "No :audio provider registered"))
+               ((not (and (%plist-p args)
+                          (%valid-audio-node-id-p (getf args :node-id) :allow-default-alias nil)
+                          (%valid-runtime-dir-p (getf args :runtime-dir))))
+                (%hostd-error-reply id :invalid-args
+                                    ":audio-set-default requires positive integer :node-id and optional safe :runtime-dir"))
+               (t
+                (list :id id :ok t
+                      :result (provider-set-default-audio-node p (getf args :node-id)
+                                                               :runtime-dir (getf args :runtime-dir)))))))
           (:shutdown
            (setf (%hostd-shutdown-requested srv) t)
            (list :id id :ok t :result (list :accepted t :action :shutdown)))
@@ -689,7 +845,7 @@ LILAC_NOTIFY_FD readiness."
       (:help
        (format t "Usage: lilac-hostd [--serve | --ctl SOCKET EXPR | --help]~%")
        (format t "  --serve [--socket PATH] [--no-auto-dhcp] [--resolv-conf PATH] [--network-config PATH] [--os-generations-dir PATH] [--sys-net-dir PATH] [--dhcp-timeout SECS]~%")
-       (format t "  --ctl SOCKET (ping|providers|links|routes|dns|status|snapshots|shutdown|'<sexp>')~%")
+       (format t "  --ctl SOCKET (ping|providers|links|routes|dns|status|snapshots|power|audio|shutdown|'<sexp>')~%")
        (sb-ext:exit :code 0))
       (:ctl
        (handler-case
@@ -715,6 +871,15 @@ LILAC_NOTIFY_FD readiness."
                          ((or (string-equal expr "snapshots")
                               (string-equal expr "os-list"))
                           (%hostd-rpc backend :os-list nil))
+                         ((or (string-equal expr "power")
+                              (string-equal expr "power-status"))
+                          (%hostd-rpc backend :power-status nil))
+                         ((or (string-equal expr "audio")
+                              (string-equal expr "audio-status"))
+                          (let ((rt (sb-ext:posix-getenv "XDG_RUNTIME_DIR")))
+                            (%hostd-rpc backend :audio-status
+                                        (when (and rt (> (length rt) 0) (%valid-runtime-dir-p rt))
+                                          (list :runtime-dir rt)))))
                          ((string-equal expr "shutdown")       (%hostd-rpc backend :shutdown nil))
                          (t
                           (let ((form (%hostd-safe-read-request expr)))

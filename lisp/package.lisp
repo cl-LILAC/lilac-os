@@ -31,6 +31,14 @@
    #:confirm-os-snapshot-healthy
    #:rollback-os-snapshot
    #:prune-os-snapshots
+   #:get-os-power-status
+   #:set-os-backlight
+   #:set-os-power-profile
+   #:suspend-os
+   #:get-os-audio-status
+   #:set-os-audio-volume
+   #:set-os-audio-mute
+   #:set-os-default-audio-node
    #:list-os-logs
    #:query-os-logs
    #:submit-os-log
@@ -122,6 +130,30 @@
    #:os-snapshot-description
    #:os-snapshot-created-at
    #:os-snapshot-metadata
+   #:os-power-status
+   #:os-power-ac-online-p
+   #:os-power-batteries
+   #:os-power-sleep-states
+   #:os-power-sleep-mode
+   #:os-power-backlights
+   #:os-power-cpu-governor
+   #:os-power-profile
+   #:os-audio-node
+   #:os-audio-node-id
+   #:os-audio-node-name
+   #:os-audio-node-kind
+   #:os-audio-node-volume
+   #:os-audio-node-muted-p
+   #:os-audio-node-default-p
+   #:os-audio-node-state
+   #:os-audio-node-metadata
+   #:os-audio-status
+   #:os-audio-backend-kind
+   #:os-audio-sinks
+   #:os-audio-sources
+   #:os-audio-cards
+   #:os-audio-default-sink
+   #:os-audio-default-source
    #:os-log-record
    #:os-log-seq
    #:os-log-source
@@ -167,17 +199,56 @@
    #:run-logd
    #:lilac-logd-cli-main
    ;; Foreign guest apps (Pillar 4)
+   #:*default-system-guests-dir*
+   #:*default-user-guests-dir*
+   #:guest-launch-error
    #:foreign-guest-app
    #:guest-name
    #:guest-runtime
+   #:guest-tier
    #:guest-command
    #:guest-wayland-p
    #:guest-network-p
+   #:guest-gpu-p
+   #:guest-audio-p
+   #:guest-xwayland-p
+   #:guest-input-devices-p
+   #:guest-rt-audio-p
    #:guest-shared-paths
+   #:guest-ro-paths
+   #:guest-rw-paths
+   #:guest-env
+   #:guest-working-dir
+   #:guest-description
+   #:guest-cgroup-limits
    #:define-foreign-guest
    #:find-foreign-guest
    #:list-foreign-guests
    #:clear-foreign-guests
+   #:guest-launch-plan
+   #:guest-plan-guest
+   #:guest-plan-tier
+   #:guest-plan-argv
+   #:guest-plan-env
+   #:guest-plan-working-dir
+   #:guest-plan-isolation
+   #:guest-plan-warnings
+   #:guest-plan-cgroup
+   #:plan-foreign-guest-launch
+   #:render-guest-launch-plan
+   #:load-foreign-guest-spec
+   #:load-foreign-guest-dir
+   #:running-foreign-guest
+   #:running-guest-id
+   #:running-guest-name
+   #:running-guest-tier
+   #:running-guest-pid
+   #:running-guest-started-at
+   #:running-guest-cgroup
+   #:running-guest-command
+   #:launch-foreign-guest
+   #:list-running-foreign-guests
+   #:stop-foreign-guest
    ;; Consolidated lilac-hostd daemon, pluggable providers & client
    #:*default-hostd-socket-path*
    #:host-provider
@@ -211,6 +282,23 @@
    #:provider-prune-snapshots
    #:btrfs-snapshot-provider
    #:make-btrfs-snapshot-provider
+   #:power-provider
+   #:provider-power-status
+   #:provider-set-backlight
+   #:provider-set-power-profile
+   #:provider-suspend
+   #:linux-power-provider
+   #:make-linux-power-provider
+   #:audio-provider
+   #:provider-audio-status
+   #:provider-set-audio-volume
+   #:provider-set-audio-mute
+   #:provider-set-default-audio-node
+   #:linux-audio-provider
+   #:make-linux-audio-provider
+   #:parse-wpctl-status
+   #:parse-wpctl-volume
+   #:parse-proc-asound-cards
    #:hostd-server
    #:hostd-server-running-p
    #:make-hostd-server
@@ -228,9 +316,11 @@
    ;; Composite system backend & lilac-ctl CLI
    #:lilac-system-backend
    #:system-init-backend
+   #:system-user-init-backend
    #:system-logd-backend
    #:system-host-backend
    #:system-fallback-host-backend
+   #:default-user-init-socket-path
    #:make-lilac-system-backend
    #:parse-ctl-args
    #:execute-ctl-command

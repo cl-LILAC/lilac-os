@@ -23,6 +23,8 @@ image/desktop/mkosi.extra/usr/local/bin/halt
 image/desktop/mkosi.extra/usr/local/bin/shutdown
 image/desktop/mkosi.extra/usr/local/libexec/lilac-spawn
 image/desktop/mkosi.extra/opt/generix/
+image/desktop/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generix-desktop
+image/desktop/mkosi.extra/home/lilac/.config/generix/plugins/lilac-os-bridge/plugin.lisp
 *.fasl
 *.core
 *.raw

@@ -472,16 +472,238 @@
                          (first rest))))))
 
 (defun %ctl-parse-power (rest base)
-  (multiple-value-bind (args base) (%ctl-extract-trailing-sexp rest base)
-    (unless (= (length args) 1)
-      (return-from %ctl-parse-power
-        (%ctl-parse-error base "Usage: power <poweroff|reboot|halt|stop>")))
-    (let ((action (%ctl-to-keyword (first args))))
-      (unless (member action '(:poweroff :reboot :halt :stop) :test #'eq)
-        (return-from %ctl-parse-power
-          (%ctl-parse-error base "Unknown power action ~S (expected poweroff, reboot, halt, or stop)"
-                            (first args))))
-      (append base (list :command :power :subcommand action :action action)))))
+  (when (null rest)
+    (return-from %ctl-parse-power
+      (append base (list :command :power :subcommand :status))))
+  (let ((sub (%ctl-to-keyword (first rest)))
+        (tail (rest rest)))
+    (case sub
+      ((:poweroff :reboot :halt :stop)
+       (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
+         (when args
+           (return-from %ctl-parse-power
+             (%ctl-parse-error base "Unexpected arguments after power ~(~A~): ~{~A~^ ~}" sub args)))
+         (append base (list :command :power :subcommand sub :action sub))))
+      (:status
+       (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
+         (when args
+           (return-from %ctl-parse-power
+             (%ctl-parse-error base "Usage: power status")))
+         (append base (list :command :power :subcommand :status))))
+      (:backlight
+       (let ((device nil)
+             (sexp (getf base :sexp))
+             (pos nil)
+             (cur tail))
+         (loop while cur do
+           (let ((tok (pop cur)))
+             (cond
+               ((string= tok "--sexp") (setf sexp t))
+               ((string= tok "--device")
+                (unless cur
+                  (return-from %ctl-parse-power
+                    (%ctl-parse-error base "Missing value for --device")))
+                (setf device (pop cur)))
+               ((and (> (length tok) 0) (char= (char tok 0) #\-))
+                (return-from %ctl-parse-power
+                  (%ctl-parse-error base "Unknown power backlight option: ~A" tok)))
+               (t (push tok pos)))))
+         (setf pos (nreverse pos))
+         (unless (= (length pos) 1)
+           (return-from %ctl-parse-power
+             (%ctl-parse-error base "Usage: power backlight <0..100> [--device DEV]")))
+         (let ((pct (%ctl-parse-int (first pos) :min 0)))
+           (unless (and pct (<= 0 pct 100))
+             (return-from %ctl-parse-power
+               (%ctl-parse-error base "Invalid backlight percent ~S (expected 0..100)" (first pos))))
+           (let ((opts (copy-list base)))
+             (setf (getf opts :sexp) sexp)
+             (append opts (list :command :power :subcommand :backlight
+                                :percent pct :device device))))))
+      (:profile
+       (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
+         (unless (= (length args) 1)
+           (return-from %ctl-parse-power
+             (%ctl-parse-error base "Usage: power profile <power-saver|balanced|performance>")))
+         (let ((prof (%ctl-to-keyword (first args))))
+           (unless (member prof '(:power-saver :balanced :performance) :test #'eq)
+             (return-from %ctl-parse-power
+               (%ctl-parse-error base "Unknown power profile ~S (expected power-saver, balanced, or performance)"
+                                 (first args))))
+           (append base (list :command :power :subcommand :profile :profile prof)))))
+      (:suspend
+       (let ((state :mem)
+             (sexp (getf base :sexp))
+             (cur tail))
+         (loop while cur do
+           (let ((tok (pop cur)))
+             (cond
+               ((string= tok "--sexp") (setf sexp t))
+               ((string= tok "--state")
+                (unless cur
+                  (return-from %ctl-parse-power
+                    (%ctl-parse-error base "Missing value for --state")))
+                (let ((st (%ctl-to-keyword (pop cur))))
+                  (unless (member st '(:mem :freeze) :test #'eq)
+                    (return-from %ctl-parse-power
+                      (%ctl-parse-error base "Invalid suspend state ~S (expected mem or freeze)" st)))
+                  (setf state st)))
+               (t
+                (return-from %ctl-parse-power
+                  (%ctl-parse-error base "Unknown power suspend option: ~A" tok))))))
+         (let ((opts (copy-list base)))
+           (setf (getf opts :sexp) sexp)
+           (append opts (list :command :power :subcommand :suspend :state state)))))
+      (otherwise
+       (%ctl-parse-error base "Unknown power action ~S (expected status, backlight, profile, suspend, poweroff, reboot, halt, or stop)"
+                         (first rest))))))
+
+(defun %ctl-parse-audio-node-id (raw)
+  (cond
+    ((member raw '("@DEFAULT_AUDIO_SINK@" "@DEFAULT_AUDIO_SOURCE@" "@DEFAULT_SINK@" "@DEFAULT_SOURCE@")
+             :test #'string=)
+     raw)
+    (t (%ctl-parse-int raw :min 1))))
+
+(defun %ctl-parse-audio-volume (raw)
+  (when (and (stringp raw) (> (length raw) 0))
+    (let ((dot (position #\. raw)))
+      (if dot
+          (let ((val (if (string= raw "0.0") 0.0d0 (%ctl-parse-positive-real raw))))
+            (when (and val (<= 0.0d0 val 1.5d0))
+              val))
+          (let ((iv (%ctl-parse-int raw :min 0)))
+            (when (and iv (<= 0 iv 150))
+              iv))))))
+
+(defun %ctl-parse-audio (rest base)
+  (when (null rest)
+    (return-from %ctl-parse-audio
+      (append base (list :command :audio :subcommand :status))))
+  (let ((sub (%ctl-to-keyword (first rest)))
+        (tail (rest rest)))
+    (case sub
+      (:status
+       (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
+         (when args
+           (return-from %ctl-parse-audio
+             (%ctl-parse-error base "Usage: audio status")))
+         (append base (list :command :audio :subcommand :status))))
+      (:volume
+       (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
+         (unless (= (length args) 2)
+           (return-from %ctl-parse-audio
+             (%ctl-parse-error base "Usage: audio volume <node-id|@DEFAULT_AUDIO_SINK@> <0..150|0.0..1.5>")))
+         (let ((node-id (%ctl-parse-audio-node-id (first args)))
+               (vol (%ctl-parse-audio-volume (second args))))
+           (unless node-id
+             (return-from %ctl-parse-audio
+               (%ctl-parse-error base "Invalid audio node id ~S" (first args))))
+           (unless vol
+             (return-from %ctl-parse-audio
+               (%ctl-parse-error base "Invalid audio volume ~S (expected 0..150 percent or 0.0..1.5)" (second args))))
+           (append base (list :command :audio :subcommand :volume
+                              :node-id node-id :volume vol)))))
+      (:mute
+       (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
+         (unless (= (length args) 2)
+           (return-from %ctl-parse-audio
+             (%ctl-parse-error base "Usage: audio mute <node-id|@DEFAULT_AUDIO_SINK@> <on|off|toggle>")))
+         (let ((node-id (%ctl-parse-audio-node-id (first args)))
+               (mode-str (string-downcase (second args))))
+           (unless node-id
+             (return-from %ctl-parse-audio
+               (%ctl-parse-error base "Invalid audio node id ~S" (first args))))
+           (multiple-value-bind (muted valid-p)
+               (cond
+                 ((member mode-str '("on" "1" "true" "yes") :test #'string=) (values t t))
+                 ((member mode-str '("off" "0" "false" "no") :test #'string=) (values nil t))
+                 ((string= mode-str "toggle") (values :toggle t))
+                 (t (values nil nil)))
+             (unless valid-p
+               (return-from %ctl-parse-audio
+                 (%ctl-parse-error base "Invalid mute mode ~S (expected on, off, or toggle)" (second args))))
+             (append base (list :command :audio :subcommand :mute
+                                :node-id node-id :muted muted))))))
+      (:default
+       (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
+         (unless (= (length args) 1)
+           (return-from %ctl-parse-audio
+             (%ctl-parse-error base "Usage: audio default <node-id>")))
+         (let ((node-id (%ctl-parse-int (first args) :min 1)))
+           (unless node-id
+             (return-from %ctl-parse-audio
+               (%ctl-parse-error base "Invalid audio node id ~S (expected positive integer)" (first args))))
+           (append base (list :command :audio :subcommand :default :node-id node-id)))))
+      (otherwise
+       (%ctl-parse-error base "Unknown audio subcommand ~S (expected status, volume, mute, or default)"
+                         (first rest))))))
+
+(defun %ctl-parse-guest (rest base)
+  (when (null rest)
+    (return-from %ctl-parse-guest
+      (append base (list :command :guest :subcommand :list))))
+  (let ((sub (%ctl-to-keyword (first rest)))
+        (tail (rest rest)))
+    (case sub
+      (:list
+       (let ((dir nil)
+             (sexp (getf base :sexp))
+             (cur tail))
+         (loop while cur do
+           (let ((tok (pop cur)))
+             (cond
+               ((string= tok "--sexp") (setf sexp t))
+               ((string= tok "--dir")
+                (unless cur
+                  (return-from %ctl-parse-guest (%ctl-parse-error base "Missing value for --dir")))
+                (setf dir (pop cur)))
+               (t
+                (return-from %ctl-parse-guest
+                  (%ctl-parse-error base "Unknown guest list option: ~A" tok))))))
+         (let ((opts (copy-list base)))
+           (setf (getf opts :sexp) sexp)
+           (append opts (list :command :guest :subcommand :list :dir dir)))))
+      (:tiers
+       (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
+         (when args
+           (return-from %ctl-parse-guest (%ctl-parse-error base "Usage: guest tiers")))
+         (append base (list :command :guest :subcommand :tiers))))
+      ((:plan :run)
+       (let ((dir nil)
+             (sexp (getf base :sexp))
+             (name nil)
+             (extra-args nil)
+             (cur tail))
+         (loop while cur do
+           (let ((tok (pop cur)))
+             (cond
+               ((string= tok "--")
+                (setf extra-args cur)
+                (return))
+               ((and (null name) (string= tok "--sexp")) (setf sexp t))
+               ((and (null name) (string= tok "--dir"))
+                (unless cur
+                  (return-from %ctl-parse-guest (%ctl-parse-error base "Missing value for --dir")))
+                (setf dir (pop cur)))
+               ((and (null name) (> (length tok) 0) (char= (char tok 0) #\-))
+                (return-from %ctl-parse-guest
+                  (%ctl-parse-error base "Unknown guest ~(~A~) option: ~A" sub tok)))
+               ((null name)
+                (setf name tok))
+               (t
+                (setf extra-args (cons tok cur))
+                (return)))))
+         (unless name
+           (return-from %ctl-parse-guest
+             (%ctl-parse-error base "Usage: guest ~(~A~) [--dir DIR] <name> [-- <args...>]" sub)))
+         (let ((opts (copy-list base)))
+           (setf (getf opts :sexp) sexp)
+           (append opts (list :command :guest :subcommand sub
+                              :name name :dir dir :extra-args extra-args)))))
+      (otherwise
+       (%ctl-parse-error base "Unknown guest subcommand ~S (expected list, plan, run, or tiers)"
+                         (first rest))))))
 
 (defun %ctl-parse-no-arg-command (cmd rest base)
   (multiple-value-bind (args base) (%ctl-extract-trailing-sexp rest base)
@@ -588,13 +810,19 @@
   "Pure argument parser for lilac-ctl (ARGV excludes the program name).
 Returns a plist describing global socket/format options and the parsed command."
   (let ((init-sock "/run/cl-init/control.sock")
+        (init-sock-explicit nil)
+        (user-scope nil)
         (logd-sock *default-logd-socket-path*)
         (hostd-sock (%ctl-default-hostd-socket-path))
         (sexp nil)
         (help nil)
         (tail argv))
     (flet ((base-plist ()
-             (list :init-sock init-sock
+             (list :init-sock (if (and user-scope (not init-sock-explicit))
+                                  (or (default-user-init-socket-path)
+                                      "/run/user/1000/cl-init.sock")
+                                  init-sock)
+                   :user-scope user-scope
                    :logd-sock logd-sock
                    :hostd-sock hostd-sock
                    :sexp sexp
@@ -609,12 +837,16 @@ Returns a plist describing global socket/format options and the parsed command."
             ((string= tok "--sexp")
              (setf sexp t)
              (pop tail))
+            ((string= tok "--user")
+             (setf user-scope t)
+             (pop tail))
             ((string= tok "--init-sock")
              (pop tail)
              (unless tail
                (return-from parse-ctl-args
                  (%ctl-parse-error (base-plist) "Missing path after --init-sock")))
-             (setf init-sock (pop tail)))
+             (setf init-sock (pop tail)
+                   init-sock-explicit t))
             ((string= tok "--logd-sock")
              (pop tail)
              (unless tail
@@ -657,6 +889,8 @@ Returns a plist describing global socket/format options and the parsed command."
           (:net        (%ctl-parse-net tail base))
           (:providers  (%ctl-parse-no-arg-command :providers tail base))
           (:power      (%ctl-parse-power tail base))
+          (:audio      (%ctl-parse-audio tail base))
+          (:guest      (%ctl-parse-guest tail base))
           (otherwise
            (%ctl-parse-error base "Unknown command: ~A" cmd-str)))))))
 
@@ -754,6 +988,65 @@ Returns a plist describing global socket/format options and the parsed command."
            :description (os-snapshot-description obj)
            :created-at (os-snapshot-created-at obj)
            :metadata (os-snapshot-metadata obj)))
+    (os-power-status
+     (list :ac-online-p (os-power-ac-online-p obj)
+           :batteries (os-power-batteries obj)
+           :sleep-states (os-power-sleep-states obj)
+           :sleep-mode (os-power-sleep-mode obj)
+           :backlights (os-power-backlights obj)
+           :cpu-governor (os-power-cpu-governor obj)
+           :profile (os-power-profile obj)))
+    (os-audio-node
+     (list :id (os-audio-node-id obj)
+           :name (os-audio-node-name obj)
+           :kind (os-audio-node-kind obj)
+           :volume (os-audio-node-volume obj)
+           :muted-p (os-audio-node-muted-p obj)
+           :default-p (os-audio-node-default-p obj)
+           :state (os-audio-node-state obj)
+           :metadata (os-audio-node-metadata obj)))
+    (os-audio-status
+     (list :backend-kind (os-audio-backend-kind obj)
+           :sinks (%ctl-to-sexp (os-audio-sinks obj))
+           :sources (%ctl-to-sexp (os-audio-sources obj))
+           :cards (os-audio-cards obj)
+           :default-sink (os-audio-default-sink obj)
+           :default-source (os-audio-default-source obj)))
+    (foreign-guest-app
+     (list :name (guest-name obj)
+           :runtime (guest-runtime obj)
+           :tier (guest-tier obj)
+           :command (guest-command obj)
+           :wayland-p (guest-wayland-p obj)
+           :network-p (guest-network-p obj)
+           :gpu-p (guest-gpu-p obj)
+           :audio-p (guest-audio-p obj)
+           :xwayland-p (guest-xwayland-p obj)
+           :input-devices-p (guest-input-devices-p obj)
+           :rt-audio-p (guest-rt-audio-p obj)
+           :ro-paths (guest-ro-paths obj)
+           :rw-paths (guest-rw-paths obj)
+           :shared-paths (guest-shared-paths obj)
+           :working-dir (guest-working-dir obj)
+           :description (guest-description obj)
+           :cgroup-limits (guest-cgroup-limits obj)))
+    (guest-launch-plan
+     (list :guest (guest-name (guest-plan-guest obj))
+           :tier (guest-plan-tier obj)
+           :argv (guest-plan-argv obj)
+           :env (guest-plan-env obj)
+           :working-dir (guest-plan-working-dir obj)
+           :isolation (guest-plan-isolation obj)
+           :warnings (guest-plan-warnings obj)
+           :cgroup (guest-plan-cgroup obj)))
+    (running-foreign-guest
+     (list :id (running-guest-id obj)
+           :name (running-guest-name obj)
+           :tier (running-guest-tier obj)
+           :pid (running-guest-pid obj)
+           :started-at (running-guest-started-at obj)
+           :cgroup (running-guest-cgroup obj)
+           :command (running-guest-command obj)))
     (cons
      (cons (%ctl-to-sexp (car obj))
            (%ctl-to-sexp (cdr obj))))
@@ -815,6 +1108,7 @@ Returns a plist describing global socket/format options and the parsed command."
 (defun %ctl-print-usage (stream)
   (format stream "Usage: lilac-ctl [global-options] <command> [args...]~%~%")
   (format stream "Global options:~%")
+  (format stream "  --user              Target per-user cl-init --serve ($XDG_RUNTIME_DIR/cl-init.sock)~%")
   (format stream "  --init-sock PATH    cl-init control socket (default /run/cl-init/control.sock)~%")
   (format stream "  --logd-sock PATH    lilac-logd socket (default ~A)~%" *default-logd-socket-path*)
   (format stream "  --hostd-sock PATH   lilac-hostd socket (default ~A)~%" (%ctl-default-hostd-socket-path))
@@ -844,7 +1138,9 @@ Returns a plist describing global socket/format options and the parsed command."
   (format stream "  mounts~%")
   (format stream "  net [status|links|routes|dns|up <iface>|down <iface>|dhcp <iface>|set-dns <ip>...]~%")
   (format stream "  providers~%")
-  (format stream "  power <poweroff|reboot|halt|stop>~%"))
+  (format stream "  power [status|backlight <0..100> [--device DEV]|profile <power-saver|balanced|performance>|suspend [--state mem|freeze]|poweroff|reboot|halt|stop]~%")
+  (format stream "  audio [status|volume <node-id> <0..150|0.0..1.5>|mute <node-id> <on|off|toggle>|default <node-id>]~%")
+  (format stream "  guest [list [--dir DIR]|plan [--dir DIR] <name> [-- args...]|run [--dir DIR] <name> [-- args...]|tiers]~%"))
 
 (defun %ctl-print-services-table (services stream)
   (if (null services)
@@ -1035,6 +1331,109 @@ Returns a plist describing global socket/format options and the parsed command."
                            (%ctl-join-strings (mapcar #'%ctl-str (os-host-provider-capabilities p)) ",")
                            "-")))
                providers))))
+
+(defun %ctl-print-power-status (ps stream)
+  (format stream "Power Status~%")
+  (format stream "  AC online:    ~A~%"
+          (cond ((eq (os-power-ac-online-p ps) t) "yes")
+                ((null (os-power-ac-online-p ps)) "no")
+                (t (%ctl-str (os-power-ac-online-p ps)))))
+  (format stream "  Profile:      ~A~@[ (governor: ~A)~]~%"
+          (%ctl-str (os-power-profile ps))
+          (os-power-cpu-governor ps))
+  (format stream "  Sleep states: ~A~@[ (mode: ~A)~]~%"
+          (if (os-power-sleep-states ps)
+              (%ctl-join-strings (mapcar #'%ctl-str (os-power-sleep-states ps)) ", ")
+              "none")
+          (when (os-power-sleep-mode ps) (%ctl-str (os-power-sleep-mode ps))))
+  (if (os-power-batteries ps)
+      (dolist (b (os-power-batteries ps))
+        (format stream "  Battery ~A: ~A~@[, ~D%~]~%"
+                (or (getf b :name) "?")
+                (%ctl-str (getf b :status))
+                (getf b :capacity)))
+      (format stream "  Batteries:    none~%"))
+  (if (os-power-backlights ps)
+      (dolist (bl (os-power-backlights ps))
+        (format stream "  Backlight ~A: ~D% (~D/~D)~%"
+                (or (getf bl :name) "?")
+                (or (getf bl :percent) 0)
+                (or (getf bl :brightness) 0)
+                (or (getf bl :max-brightness) 0)))
+      (format stream "  Backlights:   none~%")))
+
+(defun %ctl-print-audio-status (as stream)
+  (format stream "Audio Backend: ~A~%" (%ctl-str (os-audio-backend-kind as)))
+  (when (os-audio-sinks as)
+    (format stream "~%Sinks:~%")
+    (%ctl-print-table
+     stream
+     '("DEF" "ID" "VOLUME" "MUTED" "NAME")
+     (mapcar (lambda (n)
+               (list (if (os-audio-node-default-p n) "*" "")
+                     (%ctl-str (os-audio-node-id n))
+                     (if (os-audio-node-volume n)
+                         (format nil "~D%" (round (* 100 (os-audio-node-volume n))))
+                         "-")
+                     (if (os-audio-node-muted-p n) "yes" "no")
+                     (%ctl-str (os-audio-node-name n))))
+             (os-audio-sinks as))))
+  (when (os-audio-sources as)
+    (format stream "~%Sources:~%")
+    (%ctl-print-table
+     stream
+     '("DEF" "ID" "VOLUME" "MUTED" "NAME")
+     (mapcar (lambda (n)
+               (list (if (os-audio-node-default-p n) "*" "")
+                     (%ctl-str (os-audio-node-id n))
+                     (if (os-audio-node-volume n)
+                         (format nil "~D%" (round (* 100 (os-audio-node-volume n))))
+                         "-")
+                     (if (os-audio-node-muted-p n) "yes" "no")
+                     (%ctl-str (os-audio-node-name n))))
+             (os-audio-sources as))))
+  (when (os-audio-cards as)
+    (format stream "~%Hardware Cards:~%")
+    (dolist (c (os-audio-cards as))
+      (format stream "  [~D] ~A — ~A~%"
+              (or (getf c :index) 0)
+              (or (getf c :id) "?")
+              (or (getf c :name) (getf c :description) ""))))
+  (when (and (null (os-audio-sinks as))
+             (null (os-audio-sources as))
+             (null (os-audio-cards as)))
+    (format stream "  No audio devices or PipeWire nodes detected.~%")))
+
+(defun %ctl-load-guests-if-needed (&optional explicit-dir)
+  (if explicit-dir
+      (progn
+        (clear-foreign-guests)
+        (load-foreign-guest-dir :dir explicit-dir))
+      (when (null (list-foreign-guests))
+        (load-foreign-guest-dir :dir *default-system-guests-dir*)
+        (load-foreign-guest-dir :dir *default-user-guests-dir*))))
+
+(defun %ctl-print-guests-table (guests stream)
+  (if (null guests)
+      (format stream "No foreign guest apps registered.~%")
+      (%ctl-print-table
+       stream
+       '("NAME" "TIER" "RUNTIME" "GRANTS" "DESCRIPTION")
+       (mapcar (lambda (g)
+                 (let ((grants (remove nil
+                                       (list (when (guest-wayland-p g) "wayland")
+                                             (when (guest-network-p g) "net")
+                                             (when (guest-gpu-p g) "gpu")
+                                             (when (guest-audio-p g) "audio")
+                                             (when (guest-xwayland-p g) "x11")
+                                             (when (guest-input-devices-p g) "input")
+                                             (when (guest-rt-audio-p g) "rt-audio")))))
+                   (list (%ctl-str (guest-name g))
+                         (%ctl-str (guest-tier g))
+                         (%ctl-str (guest-runtime g))
+                         (if grants (%ctl-join-strings grants ",") "-")
+                         (%ctl-str (guest-description g) ""))))
+               guests))))
 
 (defun %ctl-format-component-health (label comp stream)
   (cond
@@ -1433,12 +1832,113 @@ output to STREAM. Returns (values structured-result exit-code)."
            (emit providers (lambda () (%ctl-print-providers-table providers stream)))))
 
         (:power
-         (let* ((action (getf parsed-opts :action))
-                (res (request-os-power backend action)))
-           (emit res
-                 (lambda ()
-                   (format stream "Power action ~A accepted.~%"
-                           (%ctl-str (or (getf res :action) action)))))))
+         (ecase sub
+           ((:poweroff :reboot :halt :stop)
+            (let* ((action (getf parsed-opts :action))
+                   (res (request-os-power backend action)))
+              (emit res
+                    (lambda ()
+                      (format stream "Power action ~A accepted.~%"
+                              (%ctl-str (or (getf res :action) action)))))))
+           (:status
+            (let ((ps (get-os-power-status backend)))
+              (emit ps (lambda () (%ctl-print-power-status ps stream)))))
+           (:backlight
+            (let ((res (set-os-backlight backend (getf parsed-opts :percent)
+                                         :device (getf parsed-opts :device))))
+              (emit res
+                    (lambda ()
+                      (format stream "Backlight ~A set to ~D% (~D/~D)~%"
+                              (or (getf res :device) "default")
+                              (or (getf res :percent) (getf parsed-opts :percent))
+                              (or (getf res :brightness) 0)
+                              (or (getf res :max-brightness) 0))))))
+           (:profile
+            (let ((res (set-os-power-profile backend (getf parsed-opts :profile))))
+              (emit res
+                    (lambda ()
+                      (format stream "Power profile set to ~A (~A~@[, governor ~A~])~%"
+                              (%ctl-str (getf res :profile))
+                              (%ctl-str (getf res :mechanism))
+                              (getf res :governor))))))
+           (:suspend
+            (let ((res (suspend-os backend :state (getf parsed-opts :state))))
+              (emit res
+                    (lambda ()
+                      (format stream "Suspend (~A) accepted.~%"
+                              (%ctl-str (or (getf res :state) (getf parsed-opts :state))))))))))
+
+        (:audio
+         (ecase sub
+           (:status
+            (let ((as (get-os-audio-status backend)))
+              (emit as (lambda () (%ctl-print-audio-status as stream)))))
+           (:volume
+            (let ((res (set-os-audio-volume backend
+                                            (getf parsed-opts :node-id)
+                                            (getf parsed-opts :volume))))
+              (emit res
+                    (lambda ()
+                      (format stream "Audio node ~A volume updated: ~S~%"
+                              (getf parsed-opts :node-id) (%ctl-to-sexp res))))))
+           (:mute
+            (let ((res (set-os-audio-mute backend
+                                          (getf parsed-opts :node-id)
+                                          (getf parsed-opts :muted))))
+              (emit res
+                    (lambda ()
+                      (format stream "Audio node ~A mute updated: ~S~%"
+                              (getf parsed-opts :node-id) (%ctl-to-sexp res))))))
+           (:default
+            (let ((res (set-os-default-audio-node backend (getf parsed-opts :node-id))))
+              (emit res
+                    (lambda ()
+                      (format stream "Default audio node set to ~A.~%"
+                              (getf parsed-opts :node-id))))))))
+
+        (:guest
+         (ecase sub
+           (:tiers
+            (let ((tiers '((:tier :strict :sandbox :bwrap
+                            :description "Default tight bwrap sandbox: unshared namespaces, private tmpfs $HOME, explicit socket/path grants.")
+                           (:tier :workspace :sandbox :bwrap
+                            :description "Interactive workspace bwrap sandbox: PID/UTS/IPC isolation with explicit project, GPU, and audio grants.")
+                           (:tier :passthrough :sandbox :none
+                            :description "Zero bwrap cage for Steam/Proton, DAWs (RT audio/MIDI), and trusted native tools; orthogonal cgroup2 + logd tracking."))))
+              (emit tiers
+                    (lambda ()
+                      (%ctl-print-table
+                       stream
+                       '("TIER" "SANDBOX" "DESCRIPTION")
+                       (mapcar (lambda (row)
+                                 (list (%ctl-str (getf row :tier))
+                                       (%ctl-str (getf row :sandbox))
+                                       (getf row :description)))
+                               tiers))))))
+           (:list
+            (%ctl-load-guests-if-needed (getf parsed-opts :dir))
+            (let ((guests (list-foreign-guests)))
+              (emit guests (lambda () (%ctl-print-guests-table guests stream)))))
+           (:plan
+            (%ctl-load-guests-if-needed (getf parsed-opts :dir))
+            (let ((plan (plan-foreign-guest-launch (getf parsed-opts :name)
+                                                   :extra-args (getf parsed-opts :extra-args))))
+              (emit plan (lambda () (render-guest-launch-plan plan stream)))))
+           (:run
+            (%ctl-load-guests-if-needed (getf parsed-opts :dir))
+            (multiple-value-bind (running exit-code plan)
+                (launch-foreign-guest (getf parsed-opts :name)
+                                      :extra-args (getf parsed-opts :extra-args)
+                                      :wait t
+                                      :backend backend
+                                      :output stream
+                                      :error *error-output*)
+              (let ((res (list :guest running :exit-code exit-code :plan plan)))
+                (if sexp
+                    (progn
+                      (%ctl-write-sexp (%ctl-to-sexp res) stream)
+                      (values (%ctl-to-sexp res) (or exit-code 0)))
+                    (values (%ctl-to-sexp res) (or exit-code 0))))))))
 
         (otherwise
          (let ((res (list :ok nil :error (format nil "Unsupported command ~S" cmd))))

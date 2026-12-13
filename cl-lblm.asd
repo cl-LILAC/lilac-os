@@ -13,6 +13,7 @@
      (:file "generations")
      (:file "log-store")
      (:file "hostd-providers")
+     (:file "hostd-power-audio")
      (:module "backends"
       :serial t
       :components

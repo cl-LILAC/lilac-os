@@ -1,5 +1,5 @@
 (:id "gen-001"
- :command ("/usr/bin/sbcl" "--noinform" "--disable-debugger" "--load" "/opt/generix/scripts/run-standalone.lisp")
- :description "Generix standalone wlroots 0.20 desktop generation"
+ :command ("/var/lib/lilac/generations/desktop/gen-001/generix-desktop")
+ :description "Pre-dumped Generix + cl-lblm standalone wlroots 0.20 desktop generation"
  :created-at 1
- :metadata (:compositor :generix :renderer :pixman))
+ :metadata (:compositor :generix :renderer :pixman :pre-dumped t))

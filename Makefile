@@ -6,12 +6,16 @@ LOGD_BIN     := build/lilac-logd
 HOSTD_BIN    := build/lilac-hostd
 CTL_BIN      := build/lilac-ctl
 INSTALL_BIN  := build/lilac-install
+GENERIX_CORE := build/generix-desktop
 INITRD_IMG   := build/lilac-initrd.cpio.zst
 
-.PHONY: test build-logd build-hostd build-ctl build-install build-bins build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial smoke-qemu-install stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop image boot-qemu clean
+.PHONY: test build-logd build-hostd build-ctl build-install build-generix-core build-bins build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial smoke-qemu-install stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop image boot-qemu clean
 
 test:
 	$(SBCL) --noinform --non-interactive --load tests/run-tests.lisp
+	$(SBCL) --noinform --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-power-audio.lisp
+	$(SBCL) --noinform --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-guests.lisp
+	$(SBCL) --noinform --non-interactive --load tests/test-generix-bridge.lisp
 
 build-logd:
 	mkdir -p build
@@ -58,6 +62,13 @@ build-install:
 	mv -f "$(INSTALL_BIN).tmp" "$(INSTALL_BIN)"
 
 build-bins: build-logd build-hostd build-ctl build-install
+
+build-generix-core:
+	mkdir -p build
+	GENERIX_DIR="$(GENERIX_DIR)" GENERIX_CORE_OUT="$(GENERIX_CORE).tmp" \
+		$(SBCL) --dynamic-space-size 256 --noinform --non-interactive \
+		--load scripts/build-generix-core.lisp
+	mv -f "$(GENERIX_CORE).tmp" "$(GENERIX_CORE)"
 
 check-image-tools:
 	@missing=0; \
@@ -118,7 +129,7 @@ smoke-qemu-serial:
 smoke-qemu-install:
 	./scripts/smoke-qemu-install.sh
 
-stage-desktop: build-bins build-initrd
+stage-desktop: build-bins build-initrd build-generix-core
 	install -Dm755 $(LILAC_INIT)/build/cl-init image/desktop/mkosi.extra/usr/local/bin/cl-init
 	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/desktop/mkosi.extra/usr/local/libexec/lilac-spawn
 	install -Dm755 $(LOGD_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-logd
@@ -129,9 +140,11 @@ stage-desktop: build-bins build-initrd
 	ln -sf lilac-ctl image/desktop/mkosi.extra/usr/local/bin/reboot
 	ln -sf lilac-ctl image/desktop/mkosi.extra/usr/local/bin/halt
 	ln -sf lilac-ctl image/desktop/mkosi.extra/usr/local/bin/shutdown
+	install -Dm755 $(GENERIX_CORE) image/desktop/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generix-desktop
+	install -Dm644 plugins/lilac-os-bridge/plugin.lisp image/desktop/mkosi.extra/home/lilac/.config/generix/plugins/lilac-os-bridge/plugin.lisp
 	rm -rf image/desktop/mkosi.extra/opt/generix
 	mkdir -p image/desktop/mkosi.extra/opt/generix/build image/desktop/mkosi.extra/opt/generix/scripts
-	cp -a $(GENERIX_DIR)/generix.asd $(GENERIX_DIR)/lisp $(GENERIX_DIR)/apps image/desktop/mkosi.extra/opt/generix/
+	cp -a $(GENERIX_DIR)/generix.asd $(GENERIX_DIR)/lisp $(GENERIX_DIR)/apps $(GENERIX_DIR)/assets image/desktop/mkosi.extra/opt/generix/
 	cp -a $(GENERIX_DIR)/scripts/run-standalone.lisp image/desktop/mkosi.extra/opt/generix/scripts/
 	install -Dm755 $(GENERIX_DIR)/build/libhal_wlroots.so image/desktop/mkosi.extra/opt/generix/build/libhal_wlroots.so
 	install -Dm755 $(GENERIX_DIR)/build/libgenerix_font.so image/desktop/mkosi.extra/opt/generix/build/libgenerix_font.so
@@ -180,4 +193,6 @@ clean:
 		image/desktop/mkosi.extra/usr/local/bin/halt \
 		image/desktop/mkosi.extra/usr/local/bin/shutdown \
 		image/desktop/mkosi.extra/usr/local/libexec/lilac-spawn \
+		image/desktop/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generix-desktop \
+		image/desktop/mkosi.extra/home/lilac/.config/generix/plugins/lilac-os-bridge/plugin.lisp \
 		image/desktop/mkosi.extra/opt/generix

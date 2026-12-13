@@ -13,6 +13,9 @@
   ((init-backend          :initarg :init-backend
                           :reader system-init-backend
                           :initform nil)
+   (user-init-backend     :initarg :user-init-backend
+                          :reader system-user-init-backend
+                          :initform nil)
    (logd-backend          :initarg :logd-backend
                           :reader system-logd-backend
                           :initform nil)
@@ -24,29 +27,43 @@
                           :initform nil))
   (:default-initargs :name :lilac-system)
   (:documentation "Composite OS backend routing os-protocol operations across
-cl-init, lilac-logd, lilac-hostd, and a local linux-host fallback."))
+cl-init (and optional user cl-init), lilac-logd, lilac-hostd, and a local linux-host fallback."))
 
 (defun %sys-default-hostd-socket-path ()
   (if (boundp '*default-hostd-socket-path*)
       (symbol-value '*default-hostd-socket-path*)
       "/run/lilac/hostd.sock"))
 
+(defun default-user-init-socket-path ()
+  "Return <XDG_RUNTIME_DIR>/cl-init.sock when XDG_RUNTIME_DIR is set and non-empty, else NIL."
+  (let ((rt (sb-ext:posix-getenv "XDG_RUNTIME_DIR")))
+    (when (and rt (> (length rt) 0))
+      (format nil "~A/cl-init.sock" (string-right-trim "/" rt)))))
+
 (defun make-lilac-system-backend
     (&key (init-backend nil init-supplied-p)
+          (user-init-backend nil user-init-supplied-p)
           (logd-backend nil logd-supplied-p)
           (host-backend nil host-supplied-p)
           (fallback-host-backend nil fallback-supplied-p)
           (init-socket-path "/run/cl-init/control.sock")
+          (user-init-socket-path nil)
           (logd-socket-path *default-logd-socket-path*)
           (hostd-socket-path (%sys-default-hostd-socket-path)))
   "Construct a composite LILAC-SYSTEM-BACKEND.
 
 Explicitly passing NIL for any sub-backend disables that component; omitting it
-builds the default client using the corresponding socket path."
+builds the default client using the corresponding socket path. USER-INIT-BACKEND
+is optional and only constructed when :USER-INIT-BACKEND or :USER-INIT-SOCKET-PATH
+is supplied."
   (let ((init (if init-supplied-p
                   init-backend
                   (when init-socket-path
                     (make-cl-init-backend :socket-path init-socket-path))))
+        (user-init (if user-init-supplied-p
+                       user-init-backend
+                       (when user-init-socket-path
+                         (make-cl-init-backend :socket-path user-init-socket-path))))
         (logd (if logd-supplied-p
                   logd-backend
                   (when logd-socket-path
@@ -61,6 +78,7 @@ builds the default client using the corresponding socket path."
                       (make-linux-host-backend))))
     (make-instance 'lilac-system-backend
                    :init-backend init
+                   :user-init-backend user-init
                    :logd-backend logd
                    :host-backend host
                    :fallback-host-backend fallback)))
@@ -104,6 +122,7 @@ builds the default client using the corresponding socket path."
 (defmethod backend-capabilities ((backend lilac-system-backend))
   (let ((caps nil))
     (dolist (sub (list (system-init-backend backend)
+                       (system-user-init-backend backend)
                        (system-logd-backend backend)
                        (system-host-backend backend)
                        (system-fallback-host-backend backend)))
@@ -115,16 +134,25 @@ builds the default client using the corresponding socket path."
 
 (defmethod ping-os-backend ((backend lilac-system-backend))
   (let* ((init-res (%sys-ping-component (system-init-backend backend)))
+         (user-init (system-user-init-backend backend))
+         (user-init-res (when user-init (%sys-ping-component user-init)))
          (logd-res (%sys-ping-component (system-logd-backend backend)))
          (host-res (%sys-ping-component (system-host-backend backend)))
          (any-up (and (or (getf init-res :ok)
+                          (and user-init-res (getf user-init-res :ok))
                           (getf logd-res :ok)
                           (getf host-res :ok))
                       t)))
-    (list :ok any-up
-          :init init-res
-          :logd logd-res
-          :host host-res)))
+    (if user-init
+        (list :ok any-up
+              :init init-res
+              :user-init user-init-res
+              :logd logd-res
+              :host host-res)
+        (list :ok any-up
+              :init init-res
+              :logd logd-res
+              :host host-res))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Init-delegated operations: services, faults, generations, power, events
@@ -312,6 +340,38 @@ builds the default client using the corresponding socket path."
   (prune-os-snapshots (%sys-require-host backend :os-prune) :keep keep))
 
 ;;; ---------------------------------------------------------------------------
+;;; Power & Audio operations (delegated to lilac-hostd)
+;;; ---------------------------------------------------------------------------
+
+(defmethod get-os-power-status ((backend lilac-system-backend))
+  (get-os-power-status (%sys-require-host backend :power-status)))
+
+(defmethod set-os-backlight ((backend lilac-system-backend) brightness-percent &key device)
+  (set-os-backlight (%sys-require-host backend :power-set-backlight)
+                    brightness-percent :device device))
+
+(defmethod set-os-power-profile ((backend lilac-system-backend) profile)
+  (set-os-power-profile (%sys-require-host backend :power-set-profile) profile))
+
+(defmethod suspend-os ((backend lilac-system-backend) &key (state :mem))
+  (suspend-os (%sys-require-host backend :power-suspend) :state state))
+
+(defmethod get-os-audio-status ((backend lilac-system-backend) &key runtime-dir)
+  (get-os-audio-status (%sys-require-host backend :audio-status) :runtime-dir runtime-dir))
+
+(defmethod set-os-audio-volume ((backend lilac-system-backend) node-id volume &key runtime-dir)
+  (set-os-audio-volume (%sys-require-host backend :audio-set-volume)
+                       node-id volume :runtime-dir runtime-dir))
+
+(defmethod set-os-audio-mute ((backend lilac-system-backend) node-id muted &key runtime-dir)
+  (set-os-audio-mute (%sys-require-host backend :audio-set-mute)
+                     node-id muted :runtime-dir runtime-dir))
+
+(defmethod set-os-default-audio-node ((backend lilac-system-backend) node-id &key runtime-dir)
+  (set-os-default-audio-node (%sys-require-host backend :audio-set-default)
+                             node-id :runtime-dir runtime-dir))
+
+;;; ---------------------------------------------------------------------------
 ;;; Object inspection routing
 ;;; ---------------------------------------------------------------------------
 
@@ -357,4 +417,12 @@ builds the default client using the corresponding socket path."
      (let ((logd (system-logd-backend backend)))
        (when logd
          (inspect-os-object logd :stats name))))
+    (:power
+     (let ((host (system-host-backend backend)))
+       (when host
+         (get-os-power-status host))))
+    (:audio
+     (let ((host (system-host-backend backend)))
+       (when host
+         (get-os-audio-status host))))
     (otherwise nil)))

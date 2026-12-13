@@ -42,7 +42,7 @@
 
 (defmethod backend-capabilities ((backend hostd-backend))
   '(:host-providers :network-links :network-routes :network-dns
-    :network-control :network-dhcp :os-snapshots))
+    :network-control :network-dhcp :os-snapshots :power :audio))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Transport, framing, and strict safe s-expression decoding
@@ -338,6 +338,105 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
                    :created-at (getf plist :created-at)
                    :metadata (getf plist :metadata))))
 
+(defun %validate-battery-plist (backend op plist)
+  (%hostd-validate-fields backend op plist
+                          :name 'string
+                          :status 'keyword
+                          :capacity '(or null integer)
+                          :voltage-uv '(or null integer)
+                          :power-uw '(or null integer)
+                          :energy-now-uwh '(or null integer)
+                          :energy-full-uwh '(or null integer)))
+
+(defun %validate-backlight-plist (backend op plist)
+  (%hostd-validate-fields backend op plist
+                          :name 'string
+                          :brightness '(integer 0 *)
+                          :max-brightness '(integer 1 *)
+                          :percent '(integer 0 100)))
+
+(defun %hydrate-power-status (backend op plist)
+  (%hostd-validate-fields backend op plist
+                          :ac-online-p '(member t nil :unknown)
+                          :batteries '(satisfies %proper-list-p)
+                          :sleep-states '(satisfies %hostd-keyword-list-p)
+                          :sleep-mode '(or null keyword)
+                          :backlights '(satisfies %proper-list-p)
+                          :cpu-governor '(or null string)
+                          :profile 'keyword)
+  (let ((batteries (mapcar (lambda (b) (%validate-battery-plist backend op b))
+                           (getf plist :batteries)))
+        (backlights (mapcar (lambda (bl) (%validate-backlight-plist backend op bl))
+                            (getf plist :backlights))))
+    (make-instance 'os-power-status
+                   :ac-online-p (getf plist :ac-online-p)
+                   :batteries batteries
+                   :sleep-states (getf plist :sleep-states)
+                   :sleep-mode (getf plist :sleep-mode)
+                   :backlights backlights
+                   :cpu-governor (getf plist :cpu-governor)
+                   :profile (getf plist :profile))))
+
+(defun %validate-alsa-card-plist (backend op plist)
+  (%hostd-validate-fields backend op plist
+                          :index '(integer 0 *)
+                          :id 'string
+                          :name 'string
+                          :description '(or null string)))
+
+(defun %hydrate-audio-node (backend op plist)
+  (%hostd-validate-fields backend op plist
+                          :id '(integer 1 *)
+                          :name 'string
+                          :kind '(member :sink :source)
+                          :volume '(or null real)
+                          :muted-p 'boolean
+                          :default-p 'boolean
+                          :state 'keyword
+                          :metadata '(satisfies %plist-p))
+  (make-instance 'os-audio-node
+                 :id (getf plist :id)
+                 :name (getf plist :name)
+                 :kind (getf plist :kind)
+                 :volume (getf plist :volume)
+                 :muted-p (getf plist :muted-p)
+                 :default-p (getf plist :default-p)
+                 :state (getf plist :state)
+                 :metadata (getf plist :metadata)))
+
+(defun %hydrate-audio-status (backend op plist)
+  (%hostd-validate-fields backend op plist
+                          :backend-kind '(member :pipewire :alsa-readonly :none)
+                          :sinks '(satisfies %proper-list-p)
+                          :sources '(satisfies %proper-list-p)
+                          :cards '(satisfies %proper-list-p)
+                          :default-sink '(or null (integer 1 *))
+                          :default-source '(or null (integer 1 *)))
+  (let ((sinks (mapcar (lambda (n) (%hydrate-audio-node backend op n))
+                       (getf plist :sinks)))
+        (sources (mapcar (lambda (n) (%hydrate-audio-node backend op n))
+                         (getf plist :sources)))
+        (cards (mapcar (lambda (c) (%validate-alsa-card-plist backend op c))
+                       (getf plist :cards))))
+    (make-instance 'os-audio-status
+                   :backend-kind (getf plist :backend-kind)
+                   :sinks sinks
+                   :sources sources
+                   :cards cards
+                   :default-sink (getf plist :default-sink)
+                   :default-source (getf plist :default-source))))
+
+(defun %hostd-resolve-client-runtime-dir (backend op runtime-dir)
+  (when runtime-dir
+    (unless (%valid-runtime-dir-p runtime-dir)
+      (error 'os-backend-error :backend backend :operation op
+                               :type :invalid-args
+                               :message (format nil "Invalid runtime-dir ~S" runtime-dir)))
+    (return-from %hostd-resolve-client-runtime-dir runtime-dir))
+  (let ((env (sb-ext:posix-getenv "XDG_RUNTIME_DIR")))
+    (when (and env (> (length env) 0) (%valid-runtime-dir-p env))
+      env)))
+
 ;;; ---------------------------------------------------------------------------
 ;;; OS Backend Protocol Methods
 ;;; ---------------------------------------------------------------------------
@@ -530,6 +629,100 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
                                 :message "Expected list of valid deleted snapshot IDs from lilac-hostd"))
     res))
 
+(defmethod get-os-power-status ((backend hostd-backend))
+  (%hydrate-power-status backend :power-status (%hostd-rpc backend :power-status nil)))
+
+(defmethod set-os-backlight ((backend hostd-backend) brightness-percent &key device)
+  (unless (%valid-backlight-percent-p brightness-percent)
+    (error 'os-backend-error :backend backend :operation :power-set-backlight
+                             :type :invalid-args
+                             :message (format nil "Invalid backlight brightness ~S (expected integer 0..100)"
+                                              brightness-percent)))
+  (when (and device (not (%valid-sysfs-name-p device)))
+    (error 'os-backend-error :backend backend :operation :power-set-backlight
+                             :type :invalid-args
+                             :message (format nil "Invalid backlight device name ~S" device)))
+  (let ((res (%hostd-rpc backend :power-set-backlight
+                         (list :percent brightness-percent :device device))))
+    (%hostd-validate-fields backend :power-set-backlight res
+                            :device 'string
+                            :brightness '(integer 0 *)
+                            :max-brightness '(integer 1 *)
+                            :percent '(integer 0 100))))
+
+(defmethod set-os-power-profile ((backend hostd-backend) profile)
+  (unless (%valid-power-profile-p profile)
+    (error 'os-backend-error :backend backend :operation :power-set-profile
+                             :type :invalid-args
+                             :message (format nil "Invalid power profile ~S" profile)))
+  (let ((res (%hostd-rpc backend :power-set-profile (list :profile profile))))
+    (%hostd-validate-fields backend :power-set-profile res
+                            :profile '(member :power-saver :balanced :performance)
+                            :mechanism '(member :platform-profile :cpufreq)
+                            :governor '(or null string))))
+
+(defmethod suspend-os ((backend hostd-backend) &key (state :mem))
+  (let ((target (or state :mem)))
+    (unless (%valid-suspend-state-p target)
+      (error 'os-backend-error :backend backend :operation :power-suspend
+                               :type :invalid-args
+                               :message (format nil "Invalid suspend state ~S (expected :MEM or :FREEZE)" target)))
+    (let ((res (%hostd-rpc backend :power-suspend (list :state target))))
+      (%hostd-validate-fields backend :power-suspend res
+                              :accepted '(eql t)
+                              :state '(member :mem :freeze)))))
+
+(defmethod get-os-audio-status ((backend hostd-backend) &key runtime-dir)
+  (let* ((eff (%hostd-resolve-client-runtime-dir backend :audio-status runtime-dir))
+         (args (when eff (list :runtime-dir eff))))
+    (%hydrate-audio-status backend :audio-status (%hostd-rpc backend :audio-status args))))
+
+(defmethod set-os-audio-volume ((backend hostd-backend) node-id volume &key runtime-dir)
+  (unless (%valid-audio-node-id-p node-id :allow-default-alias t)
+    (error 'os-backend-error :backend backend :operation :audio-set-volume
+                             :type :invalid-args
+                             :message (format nil "Invalid audio node-id ~S" node-id)))
+  (unless (%normalize-audio-volume volume)
+    (error 'os-backend-error :backend backend :operation :audio-set-volume
+                             :type :invalid-args
+                             :message (format nil "Invalid audio volume ~S" volume)))
+  (let* ((eff (%hostd-resolve-client-runtime-dir backend :audio-set-volume runtime-dir))
+         (res (%hostd-rpc backend :audio-set-volume
+                          (list :node-id node-id :volume volume :runtime-dir eff))))
+    (%hostd-validate-fields backend :audio-set-volume res
+                            :ok '(eql t)
+                            :node-id '(or (integer 1 *) string)
+                            :volume 'real)))
+
+(defmethod set-os-audio-mute ((backend hostd-backend) node-id muted &key runtime-dir)
+  (unless (%valid-audio-node-id-p node-id :allow-default-alias t)
+    (error 'os-backend-error :backend backend :operation :audio-set-mute
+                             :type :invalid-args
+                             :message (format nil "Invalid audio node-id ~S" node-id)))
+  (unless (%valid-audio-mute-p muted)
+    (error 'os-backend-error :backend backend :operation :audio-set-mute
+                             :type :invalid-args
+                             :message (format nil "Invalid audio mute value ~S" muted)))
+  (let* ((eff (%hostd-resolve-client-runtime-dir backend :audio-set-mute runtime-dir))
+         (res (%hostd-rpc backend :audio-set-mute
+                          (list :node-id node-id :muted muted :runtime-dir eff))))
+    (%hostd-validate-fields backend :audio-set-mute res
+                            :ok '(eql t)
+                            :node-id '(or (integer 1 *) string)
+                            :muted '(member t nil :toggle))))
+
+(defmethod set-os-default-audio-node ((backend hostd-backend) node-id &key runtime-dir)
+  (unless (%valid-audio-node-id-p node-id :allow-default-alias nil)
+    (error 'os-backend-error :backend backend :operation :audio-set-default
+                             :type :invalid-args
+                             :message (format nil "Invalid audio node-id ~S (expected positive integer)" node-id)))
+  (let* ((eff (%hostd-resolve-client-runtime-dir backend :audio-set-default runtime-dir))
+         (res (%hostd-rpc backend :audio-set-default
+                          (list :node-id node-id :runtime-dir eff))))
+    (%hostd-validate-fields backend :audio-set-default res
+                            :ok '(eql t)
+                            :node-id '(integer 1 *))))
+
 (defmethod inspect-os-object ((backend hostd-backend) kind name)
   (case kind
     (:network-link
@@ -545,4 +738,8 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
      (when (stringp name)
        (find name (list-os-snapshots backend)
              :key #'os-snapshot-id :test #'string=)))
+    (:power
+     (get-os-power-status backend))
+    (:audio
+     (get-os-audio-status backend))
     (otherwise nil)))
