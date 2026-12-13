@@ -69,8 +69,9 @@ echo "   Image:    $IMAGE_RAW"
 echo "   GPU:      $GPU_LABEL"
 echo "   Display:  $DISP_LABEL"
 echo "   ttyS0:    stdio (Ctrl-A X to force-quit QEMU)"
-echo "   ttyS1:    $CTL_SOCK"
+echo "   ttyS1:    $CTL_SOCK (cl-init --ctl $CTL_SOCK list | poweroff)"
 echo "   monitor:  $MON_SOCK"
+echo "   GTK tip:  Ctrl+Alt+G grabs/releases Super keys for Generix"
 echo "================================================================"
 
 exec qemu-system-x86_64 \
