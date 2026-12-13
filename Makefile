@@ -1,10 +1,23 @@
 SBCL         ?= sbcl
+SBCL_HEAP_MB ?= 64
 LILAC_INIT   ?= ../lilac-init
+LOGD_BIN     := build/lilac-logd
 
-.PHONY: test check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial image boot-qemu clean
+.PHONY: test build-logd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial image boot-qemu clean
 
 test:
 	$(SBCL) --noinform --non-interactive --load tests/run-tests.lisp
+
+build-logd:
+	mkdir -p build
+	$(SBCL) --dynamic-space-size $(SBCL_HEAP_MB) --noinform --non-interactive \
+		--eval '(require :asdf)' \
+		--eval '(require :sb-posix)' \
+		--eval '(require :sb-bsd-sockets)' \
+		--eval '(asdf:load-asd (merge-pathnames "cl-lblm.asd" (truename ".")))' \
+		--eval '(asdf:load-system "cl-lblm")' \
+		--eval '(sb-ext:save-lisp-and-die "$(LOGD_BIN).tmp" :toplevel (function cl-lblm:lilac-logd-cli-main) :executable t :compression (if (member :sb-core-compression *features*) t nil))'
+	mv -f "$(LOGD_BIN).tmp" "$(LOGD_BIN)"
 
 check-image-tools:
 	@missing=0; \
@@ -34,10 +47,11 @@ check-image-tools:
 	fi; \
 	exit $$missing
 
-stage-minimal:
+stage-minimal: build-logd
 	$(MAKE) -C $(LILAC_INIT) all
 	install -Dm755 $(LILAC_INIT)/build/cl-init image/minimal/mkosi.extra/usr/local/bin/cl-init
 	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/minimal/mkosi.extra/usr/local/libexec/lilac-spawn
+	install -Dm755 $(LOGD_BIN) image/minimal/mkosi.extra/usr/local/bin/lilac-logd
 
 image-minimal: check-image-tools stage-minimal
 	cd image/minimal && mkosi -f build
@@ -62,4 +76,5 @@ clean:
 		image/mkosi.output image/mkosi.cache image/mkosi.builddir \
 		image/minimal/mkosi.output image/minimal/mkosi.cache image/minimal/mkosi.builddir \
 		image/minimal/mkosi.extra/usr/local/bin/cl-init \
+		image/minimal/mkosi.extra/usr/local/bin/lilac-logd \
 		image/minimal/mkosi.extra/usr/local/libexec/lilac-spawn

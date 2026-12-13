@@ -171,6 +171,49 @@ if [[ "$ROLLBACK_OK" -ne 1 ]]; then
 fi
 echo "[smoke] PASS: Pillar 2 autonomous rollback recovered :GEN-DEMO from gen-bad -> gen-good"
 
+# 4c. Phase 3: Verify holistic structured logger (:LILAC-LOGD) ingested /dev/kmsg + generation rollback
+#     + app log submissions, and survives a clean restart without losing persisted logs
+LOGD_SVC="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :inspect-object :args (:kind :service :name :lilac-logd))' | tr '\n' ' ')"
+grep -q ':STATE :RUNNING' <<<"$LOGD_SVC"
+grep -q ':READY-P T' <<<"$LOGD_SVC"
+echo "[smoke] PASS: :LILAC-LOGD running and signaled ready via :notify-fd"
+
+"$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :start-service :args (:name :logd-probe))' >/dev/null
+LOGD_PROBE_OK=0
+for _ in $(seq 1 40); do
+  PROBE_LOGS="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :recent-logs :args (:limit 50 :subsystem :logd-probe))' | tr '\n' ' ')"
+  if grep -q 'KMSG=.*:SOURCE :KERNEL' <<<"$PROBE_LOGS" && \
+     grep -q 'GENLOG=.*:SOURCE :GENERATION' <<<"$PROBE_LOGS" && \
+     grep -q 'STATS=.*:SEGMENTS [1-9]' <<<"$PROBE_LOGS"; then
+    LOGD_PROBE_OK=1
+    break
+  fi
+  sleep 0.2
+done
+if [[ "$LOGD_PROBE_OK" -ne 1 ]]; then
+  echo "[smoke] FAIL: :LOGD-PROBE did not observe kernel/generation/persisted logs in lilac-logd" >&2
+  "$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :recent-logs :args (:limit 50 :subsystem :logd-probe))' >&2 || true
+  exit 1
+fi
+echo "[smoke] PASS: :LILAC-LOGD ingested /dev/kmsg + generation rollback + app logs into /var/log/lilac"
+
+# Restart :LILAC-LOGD cleanly and ensure PID 1 keeps supervising it
+"$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :restart-service :args (:name :lilac-logd))' >/dev/null
+LOGD_RESTART_OK=0
+for _ in $(seq 1 30); do
+  LOGD_AFTER="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :inspect-object :args (:kind :service :name :lilac-logd))' | tr '\n' ' ')"
+  if grep -q ':STATE :RUNNING' <<<"$LOGD_AFTER" && grep -q ':READY-P T' <<<"$LOGD_AFTER"; then
+    LOGD_RESTART_OK=1
+    break
+  fi
+  sleep 0.2
+done
+if [[ "$LOGD_RESTART_OK" -ne 1 ]]; then
+  echo "[smoke] FAIL: :LILAC-LOGD did not come back ready after restart" >&2
+  exit 1
+fi
+echo "[smoke] PASS: :LILAC-LOGD restarted cleanly while PID 1 stayed unaffected"
+
 # 5. Clean poweroff via serial control bridge -> verify QEMU exits cleanly without kernel panic
 PWR_OUT="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" poweroff)"
 echo "[smoke] poweroff -> $PWR_OUT"

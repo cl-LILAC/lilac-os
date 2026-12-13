@@ -156,6 +156,109 @@
     (check "closed subscriptions report disconnection"
            (signals os-connection-error (read-os-event stream)))))
 
+(defun test-live-logd (init-backend)
+  "Verify holistic lilac-logd ingesting live cl-init logs/events + app submissions + structured queries."
+  (let* ((dir (format nil "/tmp/cl-lblm-logd-~D" (sb-posix:getpid)))
+         (store-dir (format nil "~A/store" dir))
+         (logd-sock (format nil "~A/logd.sock" dir))
+         (srv (make-logd-server :socket-path logd-sock
+                                :store-dir store-dir
+                                :max-segment-bytes 4096
+                                :max-segments 4
+                                :init-socket-path (cl-init-socket-path init-backend)
+                                :enable-init t
+                                :enable-kmsg nil))
+         (thread nil)
+         (client (make-logd-backend :socket-path logd-sock :timeout-seconds 3.0)))
+    (unwind-protect
+         (progn
+           (start-logd-server srv)
+           (setf thread (sb-thread:make-thread (lambda () (run-logd srv :tick-seconds 0.01))
+                                               :name "cl-lblm-test-logd"))
+           (let ((ping (ping-os-backend client)))
+             (check "logd-backend :ping reports live lilac-logd server"
+                    (and (getf ping :pong)
+                         (integerp (getf ping :total-entries)))))
+           (check "lilac-logd connects to cl-init and ingests early-boot logs"
+                  (wait-until
+                   (lambda ()
+                     (let ((rows (query-os-logs client :source :cl-init :limit 50)))
+                       (> (length rows) 0)))
+                   3.0))
+           (let ((submitted (submit-os-log client :warn :generix
+                                           (format nil "frame-budget-warning~%multiline-detail")
+                                           :source :app
+                                           :data '(:frame 42 :ms 18))))
+             (check "submit-os-log stores structured app record with assigned :seq"
+                    (and (typep submitted 'os-log-record)
+                         (integerp (os-log-seq submitted))
+                         (eq (os-log-source submitted) :app)
+                         (eq (os-log-level submitted) :warn)
+                         (eq (os-log-subsystem submitted) :generix))))
+           (let ((filtered (query-os-logs client
+                                          :source :app
+                                          :min-level :warn
+                                          :subsystem :generix
+                                          :contains "budget"
+                                          :data-key :frame
+                                          :data-value 42)))
+             (check "query-os-logs filters by source, min-level, subsystem, substring, and structured :data"
+                    (and (= (length filtered) 1)
+                         (string= (os-log-message (first filtered))
+                                  "frame-budget-warning multiline-detail"))))
+           (let ((stats (inspect-os-object client :stats nil)))
+             (check "logd-backend :stats reports persisted segment count and disk bytes"
+                    (and (integerp (getf stats :segments))
+                         (>= (getf stats :segments) 1)
+                         (plusp (getf stats :disk-bytes))))))
+      (setf (logd-server-running-p srv) nil)
+      (when (and thread (sb-thread:thread-alive-p thread))
+        (ignore-errors (sb-thread:join-thread thread)))
+      (ignore-errors (stop-logd-server srv))
+      (ignore-errors (sb-ext:run-program "/bin/rm" (list "-rf" dir) :wait t)))))
+
+;;; ===========================================================================
+;;; Phase 3 Unit Tests: Persistent Rotating Log Store & /dev/kmsg Parser
+;;; ===========================================================================
+
+(let ((k1 (parse-kmsg-line (format nil "3,12,450100,-;ext4: mount error on vda2~%")))
+      (k2 (parse-kmsg-line (format nil "6,13,450200,-;virtio_blk: ready~%")))
+      (k3 (parse-kmsg-line (format nil "4,14,450300,-;thermal: high temp~%"))))
+  (check "parse-kmsg-line maps kernel syslog severities to :error/:info/:warn"
+         (and (eq (getf k1 :level) :error)
+              (string= (getf k1 :message) "ext4: mount error on vda2")
+              (eql (getf (getf k1 :data) :kmsg-seq) 12)
+              (eq (getf k2 :level) :info)
+              (eq (getf k3 :level) :warn))))
+
+(let* ((dir (format nil "/tmp/cl-lblm-logstore-~D" (sb-posix:getpid)))
+       (store (make-log-store :dir dir :max-segment-bytes 320 :max-segments 2 :memory-capacity 4)))
+  (unwind-protect
+       (progn
+         (dotimes (i 12)
+           (append-log-entry store
+                             :source (if (evenp i) :cl-init :kernel)
+                             :level (if (= i 10) :error :info)
+                             :subsystem (if (evenp i) :service :kernel)
+                             :message (format nil "structured-msg-~2,'0D" i)
+                             :data (list :idx i)))
+         (let ((stats (log-store-stats store)))
+           (check "log-store rotates segments and prunes to max-segments bound"
+                  (and (<= (getf stats :segments) 2)
+                       (= (getf stats :total-entries) 12))))
+         ;; Inject a corrupt trailing line into the latest segment and reload store from disk
+         (let* ((segs (directory (pathname (format nil "~A/*.sexp" dir))))
+                (last-seg (car (last (sort segs #'string< :key #'namestring)))))
+           (with-open-file (out last-seg :direction :output :if-exists :append)
+             (write-string "(:seq 999 :message \"truncated" out))
+           (let* ((reloaded (make-log-store :dir dir :max-segment-bytes 320 :max-segments 2))
+                  (errs (query-log-store reloaded :min-level :error :data-key :idx :data-value 10)))
+             (check "log-store reloads cleanly after corrupt trailing line and preserves structured queries"
+                    (and (> (log-store-total-entries reloaded) 0)
+                         (= (length errs) 1)
+                         (string= (getf (first errs) :message) "structured-msg-10"))))))
+    (ignore-errors (sb-ext:run-program "/bin/rm" (list "-rf" dir) :wait t))))
+
 (defun test-live-faults (backend)
   (start-os-service backend :crasher)
   (let ((fault (wait-until (lambda () (find :crasher (list-os-faults backend)
@@ -214,6 +317,7 @@
                                                                   :max-response-bytes 16))))
            (test-live-services backend)
            (test-live-faults backend)
+           (test-live-logd backend)
            (check "system-power :stop is acknowledged and exits cleanly"
                   (and (getf (request-os-power backend :stop) :accepted)
                        (wait-until (lambda () (not (sb-ext:process-alive-p process))))

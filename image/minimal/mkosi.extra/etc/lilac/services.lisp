@@ -1,6 +1,24 @@
 ;; Declarative boot manifest for LILAC minimal serial QEMU MVP
 ;; Read by lilac-init with *read-eval* strictly NIL.
 
+(:name :lilac-logd
+ :command ("/usr/local/bin/lilac-logd" "--serve" "--socket" "/run/lilac/logd.sock" "--store-dir" "/var/log/lilac")
+ :dependencies ()
+ :readiness :notify-fd
+ :readiness-timeout 10.0
+ :restart-policy :always
+ :max-restarts 5
+ :backoff-seconds 0.5
+ :autostart t
+ :description "Holistic structured logging daemon (ingests cl-init streams + /dev/kmsg to /var/log/lilac)")
+
+(:name :logd-probe
+ :command ("/bin/sh" "-c" "/usr/local/bin/lilac-logd --ctl /run/lilac/logd.sock '(:op :append :args (:source :app :level :info :subsystem :smoke :message \"logd-app-ping\" :data (:ok t)))' && echo \"KMSG=$(/usr/local/bin/lilac-logd --ctl /run/lilac/logd.sock '(:op :query :args (:source :kernel :limit 5))' | tr '\\n' ' ')\" && echo \"GENLOG=$(/usr/local/bin/lilac-logd --ctl /run/lilac/logd.sock '(:op :query :args (:source :generation :limit 5))' | tr '\\n' ' ')\" && echo \"STATS=$(/usr/local/bin/lilac-logd --ctl /run/lilac/logd.sock stats | tr '\\n' ' ')\"")
+ :dependencies (:lilac-logd)
+ :restart-policy :never
+ :autostart nil
+ :description "One-shot verification probe querying lilac-logd for /dev/kmsg, generation, and app logs")
+
 (:name :heartbeat
  :command ("/bin/sh" "-c" "i=0; while true; do i=$((i+1)); echo \"lilac-heartbeat tick=$i uptime=$(cut -d' ' -f1 /proc/uptime)\"; sleep 10; done")
  :dependencies ()

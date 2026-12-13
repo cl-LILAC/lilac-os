@@ -19,6 +19,8 @@
    #:list-os-mounts
    #:list-os-network-links
    #:list-os-logs
+   #:query-os-logs
+   #:submit-os-log
    #:list-os-faults
    #:inspect-os-object
    #:start-os-service
@@ -75,6 +77,8 @@
    #:os-network-link-mac
    #:os-network-link-mtu
    #:os-log-record
+   #:os-log-seq
+   #:os-log-source
    #:os-log-timestamp
    #:os-log-level
    #:os-log-subsystem
@@ -94,6 +98,28 @@
    #:stage-os-generation
    #:read-staged-generations
    #:prune-os-generations
+   ;; Holistic structured log store & lilac-logd daemon / client (Phase 3)
+   #:*default-logd-socket-path*
+   #:*default-log-store-dir*
+   #:log-store
+   #:make-log-store
+   #:log-store-dir
+   #:log-store-total-entries
+   #:log-store-stats
+   #:append-log-entry
+   #:query-log-store
+   #:parse-kmsg-line
+   #:logd-backend
+   #:logd-socket-path
+   #:make-logd-backend
+   #:logd-server
+   #:logd-server-running-p
+   #:make-logd-server
+   #:start-logd-server
+   #:stop-logd-server
+   #:logd-step
+   #:run-logd
+   #:lilac-logd-cli-main
    ;; Foreign guest apps (Pillar 4)
    #:foreign-guest-app
    #:guest-name

@@ -63,6 +63,20 @@
     (declare (ignore limit subsystem))
     nil))
 
+(defgeneric query-os-logs (backend &key limit source min-level subsystem
+                                     since until contains data-key data-value after-seq)
+  (:documentation "Query structured OS-LOG-RECORD objects with composable filters.")
+  (:method ((backend os-backend) &key (limit 50) source min-level subsystem
+                                   since until contains data-key data-value after-seq)
+    (declare (ignore source min-level since until contains data-key data-value after-seq))
+    (list-os-logs backend :limit limit :subsystem subsystem)))
+
+(defgeneric submit-os-log (backend level subsystem message &key source data)
+  (:documentation "Append a structured log record to BACKEND and return the stored OS-LOG-RECORD.")
+  (:method ((backend os-backend) level subsystem message &key source data)
+    (declare (ignore level subsystem message source data))
+    (%unsupported backend :append-log)))
+
 (defgeneric list-os-faults (backend)
   (:documentation "Return pending OS-FAULT objects, if supported.")
   (:method ((backend os-backend)) nil))
@@ -188,7 +202,9 @@ Partial messages survive timeouts. Disconnection signals OS-CONNECTION-ERROR."))
    (mtu       :initarg :mtu       :reader os-network-link-mtu       :initform nil)))
 
 (defclass os-log-record ()
-  ((timestamp :initarg :timestamp :reader os-log-timestamp)
+  ((seq       :initarg :seq       :reader os-log-seq       :initform nil)
+   (source    :initarg :source    :reader os-log-source    :initform nil)
+   (timestamp :initarg :timestamp :reader os-log-timestamp)
    (level     :initarg :level     :reader os-log-level)
    (subsystem :initarg :subsystem :reader os-log-subsystem)
    (message   :initarg :message   :reader os-log-message)

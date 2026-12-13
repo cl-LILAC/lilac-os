@@ -1,6 +1,6 @@
 (asdf:defsystem "cl-lblm"
   :description "Linux-Based Lisp Machine userspace object model, wrappers, and OS adapters"
-  :version "0.1.0"
+  :version "0.3.0"
   :depends-on ("sb-bsd-sockets" "sb-posix")
   :serial t
   :components
@@ -9,10 +9,13 @@
     :components
     ((:file "package")
      (:file "os-protocol")
-     (:file "generations")
      (:file "guests")
+     (:file "generations")
+     (:file "log-store")
      (:module "backends"
       :serial t
       :components
       ((:file "linux-host")
-       (:file "cl-init-client")))))))
+       (:file "cl-init-client")
+       (:file "logd-client")))
+     (:file "logd")))))
