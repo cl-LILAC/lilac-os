@@ -12,6 +12,25 @@
  :autostart t
  :description "Holistic structured logging daemon (ingests cl-init streams + /dev/kmsg to /var/log/lilac)")
 
+(:name :lilac-hostd
+ :command ("/usr/local/bin/lilac-hostd" "--serve" "--socket" "/run/lilac/hostd.sock")
+ :dependencies ()
+ :wants (:lilac-logd)
+ :readiness :notify-fd
+ :readiness-timeout 25.0
+ :restart-policy :always
+ :max-restarts 5
+ :backoff-seconds 0.5
+ :autostart t
+ :description "Consolidated host daemon (pluggable Linux networking + future power/snapshot providers)")
+
+(:name :ctl-probe
+ :command ("/bin/sh" "-c" "echo \"CTL_STATUS=$(/usr/local/bin/lilac-ctl --sexp status | tr '\\n' ' ')\" && echo \"CTL_NET=$(/usr/local/bin/lilac-ctl --sexp net status | tr '\\n' ' ')\" && echo \"CTL_PROV=$(/usr/local/bin/lilac-ctl --sexp providers | tr '\\n' ' ')\"")
+ :dependencies (:lilac-hostd :lilac-logd)
+ :restart-policy :never
+ :autostart nil
+ :description "One-shot verification probe exercising lilac-ctl across cl-init, lilac-logd, and lilac-hostd")
+
 (:name :logd-probe
  :command ("/bin/sh" "-c" "/usr/local/bin/lilac-logd --ctl /run/lilac/logd.sock '(:op :append :args (:source :app :level :info :subsystem :smoke :message \"logd-app-ping\" :data (:ok t)))' && echo \"KMSG=$(/usr/local/bin/lilac-logd --ctl /run/lilac/logd.sock '(:op :query :args (:source :kernel :limit 5))' | tr '\\n' ' ')\" && echo \"GENLOG=$(/usr/local/bin/lilac-logd --ctl /run/lilac/logd.sock '(:op :query :args (:source :generation :limit 5))' | tr '\\n' ' ')\" && echo \"STATS=$(/usr/local/bin/lilac-logd --ctl /run/lilac/logd.sock stats | tr '\\n' ' ')\"")
  :dependencies (:lilac-logd)

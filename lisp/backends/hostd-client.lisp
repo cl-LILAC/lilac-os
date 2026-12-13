@@ -1,0 +1,385 @@
+(in-package #:cl-lblm)
+
+;;; ---------------------------------------------------------------------------
+;;; Decoupled lilac-hostd Client Backend (os-protocol adapter)
+;;;
+;;; Speaks lilac-hostd's newline-delimited s-expression protocol over Unix
+;;; domain sockets (/run/lilac/hostd.sock) with *READ-EVAL* strictly NIL,
+;;; reader-macro rejection (including cyclic #1=), bounded frames, and
+;;; explicit deadlines.
+;;; ---------------------------------------------------------------------------
+
+(defvar *default-hostd-socket-path* "/run/lilac/hostd.sock")
+(defparameter *default-hostd-max-response-bytes* 1048576)
+(defparameter *max-hostd-request-bytes* 65536)
+
+(defclass hostd-backend (os-backend)
+  ((socket-path        :initarg :socket-path        :reader hostd-socket-path
+                       :initform *default-hostd-socket-path*)
+   (timeout-seconds    :initarg :timeout-seconds    :reader hostd-timeout-seconds
+                       :initform 15.0)
+   (max-response-bytes :initarg :max-response-bytes :reader hostd-max-response-bytes
+                       :initform *default-hostd-max-response-bytes*)
+   (next-id            :accessor %hostd-next-id :initform 1))
+  (:default-initargs :name :lilac-hostd)
+  (:documentation "OS backend adapter communicating with lilac-hostd over a Unix socket."))
+
+(defmethod initialize-instance :after ((backend hostd-backend) &key)
+  (with-slots (socket-path timeout-seconds max-response-bytes) backend
+    (check-type socket-path (or string pathname))
+    (setf socket-path (namestring socket-path))
+    (check-type timeout-seconds (real (0)))
+    (check-type max-response-bytes (integer 256 *))))
+
+(defun make-hostd-backend (&key (socket-path *default-hostd-socket-path*)
+                             (timeout-seconds 15.0)
+                             (max-response-bytes *default-hostd-max-response-bytes*))
+  "Connect on demand to lilac-hostd at SOCKET-PATH (default /run/lilac/hostd.sock)."
+  (make-instance 'hostd-backend
+                 :socket-path socket-path
+                 :timeout-seconds timeout-seconds
+                 :max-response-bytes max-response-bytes))
+
+(defmethod backend-capabilities ((backend hostd-backend))
+  '(:host-providers :network-links :network-routes :network-dns
+    :network-control :network-dhcp))
+
+;;; ---------------------------------------------------------------------------
+;;; Transport, framing, and strict safe s-expression decoding
+;;; ---------------------------------------------------------------------------
+
+(defun %hostd-deadline (seconds)
+  (+ (get-internal-real-time)
+     (ceiling (* seconds internal-time-units-per-second))))
+
+(defun %hostd-wait-ready (socket direction deadline)
+  (let ((remaining (- deadline (get-internal-real-time))))
+    (and (plusp remaining)
+         (sb-sys:wait-until-fd-usable
+          (sb-bsd-sockets:socket-file-descriptor socket)
+          direction
+          (/ remaining internal-time-units-per-second)
+          nil))))
+
+(defun %hostd-check-wire-syntax (backend op text)
+  "Reject reader macros (#, #1=, #., #S, #(), ', `, comma, ;), package-qualified
+symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
+  (let ((depth 0)
+        (quote nil)
+        (escaped nil)
+        (token-length 0))
+    (loop for ch across text do
+      (cond
+        (escaped (setf escaped nil))
+        ((and quote (char= ch #\\)) (setf escaped t))
+        (quote (when (char= ch quote) (setf quote nil)))
+        ((char= ch #\") (setf quote #\" token-length 0))
+        ((char= ch #\()
+         (setf token-length 0)
+         (when (> (incf depth) 64)
+           (error 'os-protocol-error :backend backend :operation op
+                                     :message "Excessive nesting in lilac-hostd reply")))
+        ((char= ch #\))
+         (setf token-length 0)
+         (when (< (decf depth) 0)
+           (error 'os-protocol-error :backend backend :operation op
+                                     :message "Unbalanced closing parenthesis in lilac-hostd reply")))
+        ((member ch '(#\Space #\Tab #\Return #\Page))
+         (setf token-length 0))
+        ((or (find ch "#';,`|\\")
+             (and (char= ch #\:) (plusp token-length))
+             (> (incf token-length) 1024))
+         (error 'os-protocol-error :backend backend :operation op
+                                   :message "Unsafe or invalid data token in lilac-hostd reply"))))
+    (when (or quote escaped (not (zerop depth)))
+      (error 'os-protocol-error :backend backend :operation op
+                                :message "Unterminated string or list in lilac-hostd reply"))))
+
+(defun %hostd-send-all (backend op sock octets deadline)
+  (let ((total (length octets))
+        (sent 0))
+    (loop while (< sent total) do
+      (unless (%hostd-wait-ready sock :output deadline)
+        (error 'os-connection-error :backend backend :operation op
+                                    :type :timeout
+                                    :message "Timed out sending request to lilac-hostd"))
+      (let* ((slice (if (zerop sent) octets (subseq octets sent)))
+             (n (handler-case
+                    (sb-bsd-sockets:socket-send sock slice (length slice) :nosignal t)
+                  ((or sb-bsd-sockets:socket-error sb-posix:syscall-error) (c)
+                    (error 'os-connection-error :backend backend :operation op
+                                                :message (princ-to-string c))))))
+        (cond
+          ((null n) nil)
+          ((> n 0) (incf sent n))
+          (t (error 'os-connection-error :backend backend :operation op
+                                         :message "Socket closed during write to lilac-hostd")))))))
+
+(defun %hostd-read-line (backend op sock deadline max-bytes)
+  (let ((buf (make-array 256 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+        (chunk (make-array 4096 :element-type '(unsigned-byte 8))))
+    (loop
+      (let ((nl (position 10 buf)))
+        (when nl
+          (return (subseq buf 0 nl))))
+      (unless (%hostd-wait-ready sock :input deadline)
+        (error 'os-connection-error :backend backend :operation op
+                                    :type :timeout
+                                    :message "Timed out awaiting reply from lilac-hostd"))
+      (multiple-value-bind (_data len)
+          (handler-case
+              (sb-bsd-sockets:socket-receive sock chunk (length chunk))
+            ((or sb-bsd-sockets:socket-error sb-posix:syscall-error) (c)
+              (error 'os-connection-error :backend backend :operation op
+                                          :message (princ-to-string c))))
+        (declare (ignore _data))
+        (cond
+          ((null len) nil)
+          ((zerop len)
+           (error 'os-connection-error :backend backend :operation op
+                                       :message "lilac-hostd closed socket before newline"))
+          (t
+           (when (> (+ (fill-pointer buf) len) max-bytes)
+             (error 'os-protocol-error :backend backend :operation op
+                                       :message "lilac-hostd reply exceeded max-response-bytes"))
+           (dotimes (i len)
+             (vector-push-extend (aref chunk i) buf))))))))
+
+(defun %hostd-present-p (plist key)
+  (loop for (field) on plist by #'cddr thereis (eq field key)))
+
+(defun %hostd-keyword-list-p (value)
+  (and (%proper-list-p value) (every #'keywordp value)))
+
+(defun %hostd-validate-fields (backend op data &rest fields)
+  (unless (%plist-p data)
+    (error 'os-protocol-error :backend backend :operation op
+                              :message "Expected property list with unique keyword keys"))
+  (loop for (key type) on fields by #'cddr
+        unless (typep (getf data key) type)
+          do (error 'os-protocol-error :backend backend :operation op
+                                       :message (format nil "Invalid or missing field ~S" key)))
+  data)
+
+(defun %hostd-parse-reply (backend op expected-id octets)
+  (let ((form (handler-case
+                  (with-standard-io-syntax
+                    (let* ((*read-eval* nil)
+                           (*package* (find-package :cl-lblm))
+                           (str (sb-ext:octets-to-string octets :external-format :utf-8)))
+                      (%hostd-check-wire-syntax backend op str)
+                      (multiple-value-bind (val pos) (read-from-string str)
+                        (let ((tail (string-trim '(#\Space #\Tab #\Return #\Page)
+                                                 (subseq str pos))))
+                          (when (> (length tail) 0)
+                            (error 'os-protocol-error :backend backend :operation op
+                                                      :message "Trailing data after lilac-hostd reply")))
+                        val)))
+                (os-protocol-error (c) (error c))
+                (error (c)
+                  (error 'os-protocol-error :backend backend :operation op
+                                            :message (format nil "Malformed lilac-hostd reply: ~A" c))))))
+    (%hostd-validate-fields backend op form :id (list 'eql expected-id) :ok 'boolean)
+    (let ((ok (getf form :ok)))
+      (unless (and (%hostd-present-p form :ok)
+                   (%hostd-present-p form (if ok :result :error))
+                   (not (%hostd-present-p form (if ok :error :result))))
+        (error 'os-protocol-error :backend backend :operation op
+                                  :message "Invalid lilac-hostd reply envelope"))
+      (if ok
+          (getf form :result)
+          (let ((err (%hostd-validate-fields backend op (getf form :error)
+                                             :type 'keyword :message 'string)))
+            (error 'os-remote-error
+                   :backend backend
+                   :operation op
+                   :type (getf err :type)
+                   :message (getf err :message)
+                   :restarts nil))))))
+
+(defun %hostd-rpc (backend op &optional args)
+  (let* ((id (%hostd-next-id backend))
+         (deadline (%hostd-deadline (hostd-timeout-seconds backend)))
+         (req (list :id id :op op :args args))
+         (text (with-standard-io-syntax
+                 (let ((*print-pretty* nil)
+                       (*print-circle* nil)
+                       (*print-gensym* nil)
+                       (*print-readably* nil)
+                       (*package* (find-package :cl-lblm)))
+                   (format nil "~S" req))))
+         (octets (sb-ext:string-to-octets (concatenate 'string text (string #\Newline))
+                                          :external-format :utf-8))
+         (sock (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
+    (incf (%hostd-next-id backend))
+    (when (or (find #\Newline text) (find #\Return text)
+              (> (length octets) *max-hostd-request-bytes*))
+      (error 'os-protocol-error :backend backend :operation op
+                                :message "Request must fit in one 65536-byte line"))
+    (unwind-protect
+         (progn
+           (handler-case
+               (progn
+                 (setf (sb-bsd-sockets:non-blocking-mode sock) t)
+                 (sb-bsd-sockets:socket-connect sock (hostd-socket-path backend)))
+             ((or sb-bsd-sockets:socket-error sb-posix:syscall-error) (c)
+               (error 'os-connection-error :backend backend :operation op
+                                           :message (princ-to-string c))))
+           (%hostd-send-all backend op sock octets deadline)
+           (let ((line (%hostd-read-line backend op sock deadline
+                                         (hostd-max-response-bytes backend))))
+             (%hostd-parse-reply backend op id line)))
+      (ignore-errors (sb-bsd-sockets:socket-close sock)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Domain Hydration
+;;; ---------------------------------------------------------------------------
+
+(defun %hydrate-host-provider-info (backend op plist)
+  (%hostd-validate-fields backend op plist
+                          :name 'keyword
+                          :domain 'keyword
+                          :capabilities '(satisfies %hostd-keyword-list-p)
+                          :healthy-p 'boolean)
+  (make-instance 'os-host-provider-info
+                 :name (getf plist :name)
+                 :domain (getf plist :domain)
+                 :capabilities (getf plist :capabilities)
+                 :healthy-p (getf plist :healthy-p)
+                 :details (getf plist :details)))
+
+(defun %hydrate-network-link (backend op plist)
+  (%hostd-validate-fields backend op plist
+                          :name 'string
+                          :operstate 'keyword
+                          :mac '(or null string)
+                          :mtu '(or null (integer 0 *))
+                          :ipv4-addresses '(satisfies %string-list-p)
+                          :ipv6-addresses '(satisfies %string-list-p)
+                          :flags '(satisfies %hostd-keyword-list-p))
+  (make-instance 'os-network-link
+                 :name (getf plist :name)
+                 :operstate (getf plist :operstate)
+                 :mac (getf plist :mac)
+                 :mtu (getf plist :mtu)
+                 :ipv4-addresses (getf plist :ipv4-addresses)
+                 :ipv6-addresses (getf plist :ipv6-addresses)
+                 :flags (getf plist :flags)))
+
+(defun %hydrate-network-route (backend op plist)
+  (%hostd-validate-fields backend op plist
+                          :destination 'string
+                          :gateway '(or null string)
+                          :device '(or null string)
+                          :protocol '(or null string)
+                          :metric '(or null (integer 0 *))
+                          :scope '(or null string))
+  (make-instance 'os-network-route
+                 :destination (getf plist :destination)
+                 :gateway (getf plist :gateway)
+                 :device (getf plist :device)
+                 :protocol (getf plist :protocol)
+                 :metric (getf plist :metric)
+                 :scope (getf plist :scope)))
+
+(defun %hydrate-dns-config (backend op plist)
+  (%hostd-validate-fields backend op plist
+                          :nameservers '(satisfies %string-list-p)
+                          :search-domains '(satisfies %string-list-p)
+                          :source '(or null string keyword))
+  (make-instance 'os-dns-config
+                 :nameservers (getf plist :nameservers)
+                 :search-domains (getf plist :search-domains)
+                 :source (getf plist :source)))
+
+;;; ---------------------------------------------------------------------------
+;;; OS Backend Protocol Methods
+;;; ---------------------------------------------------------------------------
+
+(defmethod ping-os-backend ((backend hostd-backend))
+  (let ((res (%hostd-rpc backend :ping nil)))
+    (%hostd-validate-fields backend :ping res
+                            :pong '(eql t)
+                            :protocol-version 'integer
+                            :pid '(integer 1 *)
+                            :uptime-seconds '(integer 0 *)
+                            :providers '(satisfies %hostd-keyword-list-p))
+    res))
+
+(defmethod list-os-host-providers ((backend hostd-backend))
+  (let ((rows (%hostd-rpc backend :list-providers nil)))
+    (unless (%proper-list-p rows)
+      (error 'os-protocol-error :backend backend :operation :list-providers
+                                :message "Expected list of providers from lilac-hostd"))
+    (mapcar (lambda (row) (%hydrate-host-provider-info backend :list-providers row)) rows)))
+
+(defmethod list-os-network-links ((backend hostd-backend))
+  (let ((rows (%hostd-rpc backend :net-links nil)))
+    (unless (%proper-list-p rows)
+      (error 'os-protocol-error :backend backend :operation :net-links
+                                :message "Expected list of network links from lilac-hostd"))
+    (mapcar (lambda (row) (%hydrate-network-link backend :net-links row)) rows)))
+
+(defmethod list-os-network-routes ((backend hostd-backend))
+  (let ((rows (%hostd-rpc backend :net-routes nil)))
+    (unless (%proper-list-p rows)
+      (error 'os-protocol-error :backend backend :operation :net-routes
+                                :message "Expected list of network routes from lilac-hostd"))
+    (mapcar (lambda (row) (%hydrate-network-route backend :net-routes row)) rows)))
+
+(defmethod os-network-dns ((backend hostd-backend))
+  (%hydrate-dns-config backend :net-dns (%hostd-rpc backend :net-dns nil)))
+
+(defmethod configure-os-network-link ((backend hostd-backend) name &key state)
+  (unless (stringp name)
+    (error 'os-backend-error :backend backend :operation :configure-network-link
+                             :type :invalid-args
+                             :message "Interface NAME must be a string"))
+  (let ((op (case state
+              (:up :net-up)
+              (:down :net-down)
+              (otherwise
+               (error 'os-backend-error :backend backend :operation :configure-network-link
+                                        :type :invalid-args
+                                        :message "Link STATE must be :UP or :DOWN")))))
+    (%hydrate-network-link backend op (%hostd-rpc backend op (list :name name)))))
+
+(defmethod request-os-network-dhcp ((backend hostd-backend) name)
+  (unless (stringp name)
+    (error 'os-backend-error :backend backend :operation :net-dhcp
+                             :type :invalid-args
+                             :message "Interface NAME must be a string"))
+  (let ((res (%hostd-rpc backend :net-dhcp (list :name name))))
+    (%hostd-validate-fields backend :net-dhcp res
+                            :interface 'string
+                            :ok 'boolean
+                            :ipv4-addresses '(satisfies %string-list-p)
+                            :nameservers '(satisfies %string-list-p))
+    res))
+
+(defmethod set-os-dns ((backend hostd-backend) nameservers &key search-domains)
+  (unless (%string-list-p nameservers)
+    (error 'os-backend-error :backend backend :operation :net-set-dns
+                             :type :invalid-args
+                             :message "NAMESERVERS must be a list of IP address strings"))
+  (unless (%string-list-p search-domains)
+    (error 'os-backend-error :backend backend :operation :net-set-dns
+                             :type :invalid-args
+                             :message "SEARCH-DOMAINS must be a list of strings"))
+  (%hydrate-dns-config backend :net-set-dns
+                       (%hostd-rpc backend :net-set-dns
+                                   (list :nameservers nameservers
+                                         :search-domains search-domains))))
+
+(defmethod inspect-os-object ((backend hostd-backend) kind name)
+  (case kind
+    (:network-link
+     (when (stringp name)
+       (find name (list-os-network-links backend)
+             :key #'os-network-link-name :test #'string=)))
+    ((:host-provider :provider)
+     (find name (list-os-host-providers backend)
+           :key #'os-host-provider-name :test #'eq))
+    (:dns
+     (os-network-dns backend))
+    (otherwise nil)))

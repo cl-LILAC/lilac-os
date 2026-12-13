@@ -1,0 +1,316 @@
+(in-package #:cl-lblm)
+
+;;; ---------------------------------------------------------------------------
+;;; Composite System Backend (lilac-system-backend)
+;;;
+;;; Unifies cl-init (PID 1 service/fault/generation/power/events), lilac-logd
+;;; (structured persistent logs), lilac-hostd (network & pluggable host
+;;; providers), and linux-host-backend (unprivileged /proc & /sys fallback)
+;;; behind a single os-protocol backend.
+;;; ---------------------------------------------------------------------------
+
+(defclass lilac-system-backend (os-backend)
+  ((init-backend          :initarg :init-backend
+                          :reader system-init-backend
+                          :initform nil)
+   (logd-backend          :initarg :logd-backend
+                          :reader system-logd-backend
+                          :initform nil)
+   (host-backend          :initarg :host-backend
+                          :reader system-host-backend
+                          :initform nil)
+   (fallback-host-backend :initarg :fallback-host-backend
+                          :reader system-fallback-host-backend
+                          :initform nil))
+  (:default-initargs :name :lilac-system)
+  (:documentation "Composite OS backend routing os-protocol operations across
+cl-init, lilac-logd, lilac-hostd, and a local linux-host fallback."))
+
+(defun %sys-default-hostd-socket-path ()
+  (if (boundp '*default-hostd-socket-path*)
+      (symbol-value '*default-hostd-socket-path*)
+      "/run/lilac/hostd.sock"))
+
+(defun make-lilac-system-backend
+    (&key (init-backend nil init-supplied-p)
+          (logd-backend nil logd-supplied-p)
+          (host-backend nil host-supplied-p)
+          (fallback-host-backend nil fallback-supplied-p)
+          (init-socket-path "/run/cl-init/control.sock")
+          (logd-socket-path *default-logd-socket-path*)
+          (hostd-socket-path (%sys-default-hostd-socket-path)))
+  "Construct a composite LILAC-SYSTEM-BACKEND.
+
+Explicitly passing NIL for any sub-backend disables that component; omitting it
+builds the default client using the corresponding socket path."
+  (let ((init (if init-supplied-p
+                  init-backend
+                  (when init-socket-path
+                    (make-cl-init-backend :socket-path init-socket-path))))
+        (logd (if logd-supplied-p
+                  logd-backend
+                  (when logd-socket-path
+                    (make-logd-backend :socket-path logd-socket-path))))
+        (host (if host-supplied-p
+                  host-backend
+                  (when (and hostd-socket-path (fboundp 'make-hostd-backend))
+                    (funcall (symbol-function 'make-hostd-backend)
+                             :socket-path hostd-socket-path))))
+        (fallback (if fallback-supplied-p
+                      fallback-host-backend
+                      (make-linux-host-backend))))
+    (make-instance 'lilac-system-backend
+                   :init-backend init
+                   :logd-backend logd
+                   :host-backend host
+                   :fallback-host-backend fallback)))
+
+;;; ---------------------------------------------------------------------------
+;;; Internal delegation helpers
+;;; ---------------------------------------------------------------------------
+
+(defun %sys-require-init (backend op)
+  (or (system-init-backend backend)
+      (%unsupported backend op)))
+
+(defun %sys-require-logd (backend op)
+  (or (system-logd-backend backend)
+      (%unsupported backend op)))
+
+(defun %sys-require-host (backend op)
+  (or (system-host-backend backend)
+      (%unsupported backend op)))
+
+(defun %sys-ping-component (sub)
+  (if (null sub)
+      (list :ok nil :error "Backend not configured" :error-type :unconfigured)
+      (handler-case
+          (let ((res (ping-os-backend sub)))
+            (if (and (%plist-p res)
+                     (eq (getf res :ok :%absent) :%absent))
+                (list* :ok t res)
+                (if (%plist-p res)
+                    res
+                    (list :ok t :result res))))
+        (os-backend-error (c)
+          (list :ok nil
+                :error (or (os-error-message c) (princ-to-string c))
+                :error-type (os-error-type c))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Capabilities & composite health ping
+;;; ---------------------------------------------------------------------------
+
+(defmethod backend-capabilities ((backend lilac-system-backend))
+  (let ((caps nil))
+    (dolist (sub (list (system-init-backend backend)
+                       (system-logd-backend backend)
+                       (system-host-backend backend)
+                       (system-fallback-host-backend backend)))
+      (when sub
+        (dolist (cap (backend-capabilities sub))
+          (unless (member cap caps :test #'eq)
+            (push cap caps)))))
+    (nreverse caps)))
+
+(defmethod ping-os-backend ((backend lilac-system-backend))
+  (let* ((init-res (%sys-ping-component (system-init-backend backend)))
+         (logd-res (%sys-ping-component (system-logd-backend backend)))
+         (host-res (%sys-ping-component (system-host-backend backend)))
+         (any-up (and (or (getf init-res :ok)
+                          (getf logd-res :ok)
+                          (getf host-res :ok))
+                      t)))
+    (list :ok any-up
+          :init init-res
+          :logd logd-res
+          :host host-res)))
+
+;;; ---------------------------------------------------------------------------
+;;; Init-delegated operations: services, faults, generations, power, events
+;;; ---------------------------------------------------------------------------
+
+(defmethod list-os-services ((backend lilac-system-backend))
+  (list-os-services (%sys-require-init backend :list-services)))
+
+(defmethod start-os-service ((backend lilac-system-backend) name)
+  (start-os-service (%sys-require-init backend :start-service) name))
+
+(defmethod stop-os-service ((backend lilac-system-backend) name)
+  (stop-os-service (%sys-require-init backend :stop-service) name))
+
+(defmethod restart-os-service ((backend lilac-system-backend) name)
+  (restart-os-service (%sys-require-init backend :restart-service) name))
+
+(defmethod list-os-faults ((backend lilac-system-backend))
+  (list-os-faults (%sys-require-init backend :list-faults)))
+
+(defmethod invoke-os-restart ((backend lilac-system-backend) fault-id restart)
+  (invoke-os-restart (%sys-require-init backend :invoke-restart) fault-id restart))
+
+(defmethod request-os-power ((backend lilac-system-backend) action)
+  (request-os-power (%sys-require-init backend :system-power) action))
+
+(defmethod list-os-generations ((backend lilac-system-backend) &key slot)
+  (list-os-generations (%sys-require-init backend :list-generations) :slot slot))
+
+(defmethod activate-os-generation ((backend lilac-system-backend) slot id
+                                   &key (trial t) grace-seconds max-trial-failures)
+  (activate-os-generation (%sys-require-init backend :activate-generation)
+                          slot id
+                          :trial trial
+                          :grace-seconds grace-seconds
+                          :max-trial-failures max-trial-failures))
+
+(defmethod rollback-os-generation ((backend lilac-system-backend) slot &key id)
+  (rollback-os-generation (%sys-require-init backend :rollback-generation) slot :id id))
+
+(defmethod confirm-os-generation-healthy ((backend lilac-system-backend) slot)
+  (confirm-os-generation-healthy (%sys-require-init backend :confirm-generation-healthy) slot))
+
+(defmethod open-os-event-stream ((backend lilac-system-backend)
+                                 &key (topics '(:service :log :uevent)))
+  (open-os-event-stream (%sys-require-init backend :subscribe-events) :topics topics))
+
+;;; ---------------------------------------------------------------------------
+;;; Log operations (logd primary, cl-init fallback on list-os-logs)
+;;; ---------------------------------------------------------------------------
+
+(defmethod list-os-logs ((backend lilac-system-backend) &key (limit 50) subsystem)
+  (let ((logd (system-logd-backend backend))
+        (init (system-init-backend backend)))
+    (cond
+      (logd
+       (handler-case
+           (list-os-logs logd :limit limit :subsystem subsystem)
+         (os-connection-error (c)
+           (if init
+               (list-os-logs init :limit limit :subsystem subsystem)
+               (error c)))))
+      (init
+       (list-os-logs init :limit limit :subsystem subsystem))
+      (t nil))))
+
+(defmethod query-os-logs ((backend lilac-system-backend)
+                          &key (limit 50) source min-level subsystem
+                               since until contains data-key data-value after-seq)
+  (query-os-logs (%sys-require-logd backend :query-logs)
+                 :limit limit
+                 :source source
+                 :min-level min-level
+                 :subsystem subsystem
+                 :since since
+                 :until until
+                 :contains contains
+                 :data-key data-key
+                 :data-value data-value
+                 :after-seq after-seq))
+
+(defmethod submit-os-log ((backend lilac-system-backend) level subsystem message
+                          &key (source :app) data)
+  (submit-os-log (%sys-require-logd backend :append-log)
+                 level subsystem message :source source :data data))
+
+;;; ---------------------------------------------------------------------------
+;;; Mounts, networking, and host providers (hostd primary, linux-host fallback)
+;;; ---------------------------------------------------------------------------
+
+(defmethod list-os-mounts ((backend lilac-system-backend))
+  (let ((host (system-host-backend backend))
+        (fallback (system-fallback-host-backend backend)))
+    (cond
+      ((and host (member :mounts (backend-capabilities host) :test #'eq))
+       (handler-case
+           (list-os-mounts host)
+         (os-connection-error (c)
+           (if fallback
+               (list-os-mounts fallback)
+               (error c)))))
+      (fallback
+       (list-os-mounts fallback))
+      (t nil))))
+
+(defmethod list-os-network-links ((backend lilac-system-backend))
+  (let ((host (system-host-backend backend))
+        (fallback (system-fallback-host-backend backend)))
+    (cond
+      (host
+       (handler-case
+           (list-os-network-links host)
+         (os-connection-error (c)
+           (if fallback
+               (list-os-network-links fallback)
+               (error c)))))
+      (fallback
+       (list-os-network-links fallback))
+      (t nil))))
+
+(defmethod list-os-network-routes ((backend lilac-system-backend))
+  (let ((host (system-host-backend backend)))
+    (when host
+      (list-os-network-routes host))))
+
+(defmethod os-network-dns ((backend lilac-system-backend))
+  (let ((host (system-host-backend backend)))
+    (when host
+      (os-network-dns host))))
+
+(defmethod configure-os-network-link ((backend lilac-system-backend) name &key state)
+  (configure-os-network-link (%sys-require-host backend :configure-network-link)
+                             name :state state))
+
+(defmethod request-os-network-dhcp ((backend lilac-system-backend) name)
+  (request-os-network-dhcp (%sys-require-host backend :network-dhcp) name))
+
+(defmethod set-os-dns ((backend lilac-system-backend) nameservers &key search-domains)
+  (set-os-dns (%sys-require-host backend :set-dns)
+              nameservers :search-domains search-domains))
+
+(defmethod list-os-host-providers ((backend lilac-system-backend))
+  (let ((host (system-host-backend backend)))
+    (when host
+      (list-os-host-providers host))))
+
+;;; ---------------------------------------------------------------------------
+;;; Object inspection routing
+;;; ---------------------------------------------------------------------------
+
+(defmethod inspect-os-object ((backend lilac-system-backend) kind name)
+  (case kind
+    ((:service :generation :fault)
+     (inspect-os-object (%sys-require-init backend :inspect-object) kind name))
+    (:mount
+     (let ((host (system-host-backend backend))
+           (fallback (system-fallback-host-backend backend)))
+       (cond
+         ((and host (member :mounts (backend-capabilities host) :test #'eq))
+          (handler-case
+              (inspect-os-object host :mount name)
+            (os-connection-error (c)
+              (if fallback
+                  (inspect-os-object fallback :mount name)
+                  (error c)))))
+         (fallback
+          (inspect-os-object fallback :mount name))
+         (t nil))))
+    (:network-link
+     (let ((host (system-host-backend backend))
+           (fallback (system-fallback-host-backend backend)))
+       (cond
+         (host
+          (handler-case
+              (or (inspect-os-object host :network-link name)
+                  (find name (list-os-network-links host)
+                        :key #'os-network-link-name :test #'string=))
+            (os-connection-error (c)
+              (if fallback
+                  (inspect-os-object fallback :network-link name)
+                  (error c)))))
+         (fallback
+          (inspect-os-object fallback :network-link name))
+         (t nil))))
+    (:stats
+     (let ((logd (system-logd-backend backend)))
+       (when logd
+         (inspect-os-object logd :stats name))))
+    (otherwise nil)))

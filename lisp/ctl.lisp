@@ -1,0 +1,1110 @@
+(in-package #:cl-lblm)
+
+;;; ---------------------------------------------------------------------------
+;;; lilac-ctl — Operator CLI built strictly on top of os-protocol
+;;; ---------------------------------------------------------------------------
+
+(defun %ctl-default-hostd-socket-path ()
+  (if (boundp '*default-hostd-socket-path*)
+      (symbol-value '*default-hostd-socket-path*)
+      "/run/lilac/hostd.sock"))
+
+;;; ---------------------------------------------------------------------------
+;;; Pure parsing helpers
+;;; ---------------------------------------------------------------------------
+
+(defun %ctl-to-keyword (str)
+  "Convert STR to an uppercase keyword, stripping an optional leading ':'."
+  (when (stringp str)
+    (let* ((trimmed (string-trim '(#\Space #\Tab #\Return #\Newline) str))
+           (clean (if (and (> (length trimmed) 0) (char= (char trimmed 0) #\:))
+                      (subseq trimmed 1)
+                      trimmed)))
+      (when (> (length clean) 0)
+        (intern (string-upcase clean) :keyword)))))
+
+(defun %ctl-parse-int (str &key (min 0))
+  (when (and (stringp str) (> (length str) 0))
+    (handler-case
+        (let ((val (parse-integer str :junk-allowed nil)))
+          (when (>= val min) val))
+      (error () nil))))
+
+(defun %ctl-parse-positive-real (str)
+  "Safely parse a positive decimal number (e.g. \"15\" or \"2.5\") without READ."
+  (when (and (stringp str) (> (length str) 0))
+    (let ((dot (position #\. str)))
+      (cond
+        ((null dot)
+         (let ((n (%ctl-parse-int str :min 1)))
+           (when n n)))
+        ((position #\. str :start (1+ dot))
+         nil)
+        (t
+         (let* ((whole-s (subseq str 0 dot))
+                (frac-s (subseq str (1+ dot)))
+                (whole (if (= (length whole-s) 0) 0 (%ctl-parse-int whole-s :min 0)))
+                (frac  (if (= (length frac-s) 0) 0 (%ctl-parse-int frac-s :min 0))))
+           (when (and whole frac
+                      (or (> (length whole-s) 0) (> (length frac-s) 0)))
+             (let ((val (+ (float whole 1.0d0)
+                           (/ (float frac 1.0d0)
+                              (expt 10.0d0 (length frac-s))))))
+               (when (> val 0.0d0) val)))))))))
+
+(defun %ctl-join-strings (parts &optional (sep " "))
+  (with-output-to-string (out)
+    (loop for (part . more) on parts
+          do (write-string part out)
+             (when more (write-string sep out)))))
+
+(defun %ctl-parse-error (base message &rest args)
+  (append base (list :command :error :error (apply #'format nil message args))))
+
+(defun %ctl-extract-trailing-sexp (args base)
+  "Allow --sexp to appear after simple subcommands too."
+  (let ((sexp (getf base :sexp))
+        (rest nil))
+    (dolist (a args)
+      (if (string= a "--sexp")
+          (setf sexp t)
+          (push a rest)))
+    (values (nreverse rest)
+            (if (eq sexp (getf base :sexp))
+                base
+                (let ((copy (copy-list base)))
+                  (setf (getf copy :sexp) sexp)
+                  copy)))))
+
+(defun %ctl-parse-service (rest base)
+  (multiple-value-bind (args base) (%ctl-extract-trailing-sexp rest base)
+    (unless (= (length args) 2)
+      (return-from %ctl-parse-service
+        (%ctl-parse-error base "Usage: service <start|stop|restart|inspect> <name>")))
+    (let ((action (%ctl-to-keyword (first args)))
+          (name (%ctl-to-keyword (second args))))
+      (unless (member action '(:start :stop :restart :inspect) :test #'eq)
+        (return-from %ctl-parse-service
+          (%ctl-parse-error base "Unknown service action ~S (expected start, stop, restart, or inspect)"
+                            (first args))))
+      (unless name
+        (return-from %ctl-parse-service
+          (%ctl-parse-error base "Service name must not be empty")))
+      (append base (list :command :service :subcommand action :name name)))))
+
+(defun %ctl-parse-fault (rest base)
+  (multiple-value-bind (args base) (%ctl-extract-trailing-sexp rest base)
+    (unless (and (= (length args) 3)
+                 (string-equal (first args) "resolve"))
+      (return-from %ctl-parse-fault
+        (%ctl-parse-error base "Usage: fault resolve <id> <restart>")))
+    (let ((fault-id (%ctl-parse-int (second args) :min 1))
+          (restart (%ctl-to-keyword (third args))))
+      (unless fault-id
+        (return-from %ctl-parse-fault
+          (%ctl-parse-error base "Invalid fault id ~S (expected positive integer)" (second args))))
+      (unless restart
+        (return-from %ctl-parse-fault
+          (%ctl-parse-error base "Restart name must not be empty")))
+      (append base (list :command :fault
+                         :subcommand :resolve
+                         :fault-id fault-id
+                         :restart restart)))))
+
+(defun %ctl-parse-logs (rest base)
+  (let ((limit 50)
+        (source nil)
+        (level nil)
+        (subsystem nil)
+        (contains nil)
+        (sexp (getf base :sexp))
+        (tail rest))
+    (loop while tail do
+      (let ((flag (pop tail)))
+        (cond
+          ((string= flag "--sexp")
+           (setf sexp t))
+          ((string= flag "--limit")
+           (unless tail
+             (return-from %ctl-parse-logs (%ctl-parse-error base "Missing value for --limit")))
+           (let* ((raw (pop tail))
+                  (val (%ctl-parse-int raw :min 0)))
+             (unless val
+               (return-from %ctl-parse-logs
+                 (%ctl-parse-error base "Invalid --limit ~S (expected non-negative integer)" raw)))
+             (setf limit val)))
+          ((string= flag "--source")
+           (unless tail
+             (return-from %ctl-parse-logs (%ctl-parse-error base "Missing value for --source")))
+           (let* ((raw (pop tail))
+                  (kw (%ctl-to-keyword raw)))
+             (unless kw
+               (return-from %ctl-parse-logs (%ctl-parse-error base "Invalid --source ~S" raw)))
+             (setf source kw)))
+          ((string= flag "--level")
+           (unless tail
+             (return-from %ctl-parse-logs (%ctl-parse-error base "Missing value for --level")))
+           (let* ((raw (pop tail))
+                  (kw (%ctl-to-keyword raw)))
+             (unless kw
+               (return-from %ctl-parse-logs (%ctl-parse-error base "Invalid --level ~S" raw)))
+             (setf level kw)))
+          ((string= flag "--subsystem")
+           (unless tail
+             (return-from %ctl-parse-logs (%ctl-parse-error base "Missing value for --subsystem")))
+           (let* ((raw (pop tail))
+                  (kw (%ctl-to-keyword raw)))
+             (unless kw
+               (return-from %ctl-parse-logs (%ctl-parse-error base "Invalid --subsystem ~S" raw)))
+             (setf subsystem kw)))
+          ((string= flag "--contains")
+           (unless tail
+             (return-from %ctl-parse-logs (%ctl-parse-error base "Missing value for --contains")))
+           (setf contains (pop tail)))
+          (t
+           (return-from %ctl-parse-logs
+             (%ctl-parse-error base "Unknown logs option or argument: ~A" flag))))))
+    (let ((opts (copy-list base)))
+      (setf (getf opts :sexp) sexp)
+      (append opts (list :command :logs
+                         :limit limit
+                         :source source
+                         :level level
+                         :subsystem subsystem
+                         :contains contains)))))
+
+(defun %ctl-parse-log-submit (rest base)
+  (when (< (length rest) 3)
+    (return-from %ctl-parse-log-submit
+      (%ctl-parse-error base "Usage: log-submit <level> <subsystem> <message...>")))
+  (let ((level (%ctl-to-keyword (first rest)))
+        (subsystem (%ctl-to-keyword (second rest)))
+        (message (%ctl-join-strings (cddr rest) " ")))
+    (unless level
+      (return-from %ctl-parse-log-submit
+        (%ctl-parse-error base "Invalid log level ~S" (first rest))))
+    (unless subsystem
+      (return-from %ctl-parse-log-submit
+        (%ctl-parse-error base "Invalid log subsystem ~S" (second rest))))
+    (append base (list :command :log-submit
+                       :level level
+                       :subsystem subsystem
+                       :message message))))
+
+(defun %ctl-parse-gen (rest base)
+  (unless rest
+    (return-from %ctl-parse-gen
+      (%ctl-parse-error base "Usage: gen <list|activate|rollback|confirm> ...")))
+  (let ((sub (%ctl-to-keyword (first rest)))
+        (tail (rest rest)))
+    (case sub
+      (:list
+       (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
+         (when (> (length args) 1)
+           (return-from %ctl-parse-gen
+             (%ctl-parse-error base "Usage: gen list [slot]")))
+         (let ((slot (when args (%ctl-to-keyword (first args)))))
+           (when (and args (null slot))
+             (return-from %ctl-parse-gen
+               (%ctl-parse-error base "Invalid generation slot ~S" (first args))))
+           (append base (list :command :gen :subcommand :list :slot slot)))))
+      (:activate
+       (let ((trial t)
+             (grace nil)
+             (max-failures nil)
+             (sexp (getf base :sexp))
+             (pos nil)
+             (cur tail))
+         (loop while cur do
+           (let ((tok (pop cur)))
+             (cond
+               ((string= tok "--sexp")
+                (setf sexp t))
+               ((string= tok "--no-trial")
+                (setf trial nil))
+               ((string= tok "--grace")
+                (unless cur
+                  (return-from %ctl-parse-gen (%ctl-parse-error base "Missing value for --grace")))
+                (let* ((raw (pop cur))
+                       (val (%ctl-parse-positive-real raw)))
+                  (unless val
+                    (return-from %ctl-parse-gen
+                      (%ctl-parse-error base "Invalid --grace ~S (expected positive number)" raw)))
+                  (setf grace val)))
+               ((string= tok "--max-failures")
+                (unless cur
+                  (return-from %ctl-parse-gen
+                    (%ctl-parse-error base "Missing value for --max-failures")))
+                (let* ((raw (pop cur))
+                       (val (%ctl-parse-int raw :min 1)))
+                  (unless val
+                    (return-from %ctl-parse-gen
+                      (%ctl-parse-error base "Invalid --max-failures ~S (expected positive integer)" raw)))
+                  (setf max-failures val)))
+               ((and (> (length tok) 0) (char= (char tok 0) #\-))
+                (return-from %ctl-parse-gen
+                  (%ctl-parse-error base "Unknown gen activate option: ~A" tok)))
+               (t (push tok pos)))))
+         (setf pos (nreverse pos))
+         (unless (= (length pos) 2)
+           (return-from %ctl-parse-gen
+             (%ctl-parse-error base "Usage: gen activate <slot> <id> [--no-trial] [--grace SECS] [--max-failures N]")))
+         (let ((slot (%ctl-to-keyword (first pos)))
+               (id (second pos))
+               (opts (copy-list base)))
+           (unless slot
+             (return-from %ctl-parse-gen
+               (%ctl-parse-error base "Invalid generation slot ~S" (first pos))))
+           (setf (getf opts :sexp) sexp)
+           (append opts (list :command :gen
+                              :subcommand :activate
+                              :slot slot
+                              :id id
+                              :trial trial
+                              :grace-seconds grace
+                              :max-trial-failures max-failures)))))
+      (:rollback
+       (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
+         (unless (<= 1 (length args) 2)
+           (return-from %ctl-parse-gen
+             (%ctl-parse-error base "Usage: gen rollback <slot> [id]")))
+         (let ((slot (%ctl-to-keyword (first args)))
+               (id (second args)))
+           (unless slot
+             (return-from %ctl-parse-gen
+               (%ctl-parse-error base "Invalid generation slot ~S" (first args))))
+           (append base (list :command :gen :subcommand :rollback :slot slot :id id)))))
+      (:confirm
+       (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
+         (unless (= (length args) 1)
+           (return-from %ctl-parse-gen
+             (%ctl-parse-error base "Usage: gen confirm <slot>")))
+         (let ((slot (%ctl-to-keyword (first args))))
+           (unless slot
+             (return-from %ctl-parse-gen
+               (%ctl-parse-error base "Invalid generation slot ~S" (first args))))
+           (append base (list :command :gen :subcommand :confirm :slot slot)))))
+      (otherwise
+       (%ctl-parse-error base "Unknown gen subcommand ~S (expected list, activate, rollback, or confirm)"
+                         (first rest))))))
+
+(defun %ctl-parse-net (rest base)
+  (multiple-value-bind (args base) (%ctl-extract-trailing-sexp rest base)
+    (if (null args)
+        (append base (list :command :net :subcommand :status))
+        (let ((sub (%ctl-to-keyword (first args)))
+              (tail (rest args)))
+          (case sub
+            ((:status :links :routes :dns)
+             (when tail
+               (return-from %ctl-parse-net
+                 (%ctl-parse-error base "Unexpected arguments for net ~(~A~): ~{~A~^ ~}" sub tail)))
+             (append base (list :command :net :subcommand sub)))
+            ((:up :down :dhcp)
+             (unless (= (length tail) 1)
+               (return-from %ctl-parse-net
+                 (%ctl-parse-error base "Usage: net ~(~A~) <iface>" sub)))
+             (append base (list :command :net :subcommand sub :iface (first tail))))
+            (:set-dns
+             (let ((nameservers nil)
+                   (search-domains nil)
+                   (cur tail))
+               (loop while cur do
+                 (let ((tok (pop cur)))
+                   (cond
+                     ((string= tok "--search")
+                      (unless cur
+                        (return-from %ctl-parse-net
+                          (%ctl-parse-error base "Missing value for --search")))
+                      (push (pop cur) search-domains))
+                     ((and (> (length tok) 0) (char= (char tok 0) #\-))
+                      (return-from %ctl-parse-net
+                        (%ctl-parse-error base "Unknown net set-dns option: ~A" tok)))
+                     (t (push tok nameservers)))))
+               (setf nameservers (nreverse nameservers)
+                     search-domains (nreverse search-domains))
+               (unless nameservers
+                 (return-from %ctl-parse-net
+                   (%ctl-parse-error base "Usage: net set-dns <ip>... [--search DOMAIN]")))
+               (append base (list :command :net
+                                  :subcommand :set-dns
+                                  :nameservers nameservers
+                                  :search-domains search-domains))))
+            (otherwise
+             (%ctl-parse-error base "Unknown net subcommand ~S" (first args))))))))
+
+(defun %ctl-parse-power (rest base)
+  (multiple-value-bind (args base) (%ctl-extract-trailing-sexp rest base)
+    (unless (= (length args) 1)
+      (return-from %ctl-parse-power
+        (%ctl-parse-error base "Usage: power <poweroff|reboot|halt|stop>")))
+    (let ((action (%ctl-to-keyword (first args))))
+      (unless (member action '(:poweroff :reboot :halt :stop) :test #'eq)
+        (return-from %ctl-parse-power
+          (%ctl-parse-error base "Unknown power action ~S (expected poweroff, reboot, halt, or stop)"
+                            (first args))))
+      (append base (list :command :power :subcommand action :action action)))))
+
+(defun %ctl-parse-no-arg-command (cmd rest base)
+  (multiple-value-bind (args base) (%ctl-extract-trailing-sexp rest base)
+    (when args
+      (return-from %ctl-parse-no-arg-command
+        (%ctl-parse-error base "Unexpected arguments for ~(~A~): ~{~A~^ ~}" cmd args)))
+    (append base (list :command cmd))))
+
+(defun parse-ctl-args (argv)
+  "Pure argument parser for lilac-ctl (ARGV excludes the program name).
+Returns a plist describing global socket/format options and the parsed command."
+  (let ((init-sock "/run/cl-init/control.sock")
+        (logd-sock *default-logd-socket-path*)
+        (hostd-sock (%ctl-default-hostd-socket-path))
+        (sexp nil)
+        (help nil)
+        (tail argv))
+    (flet ((base-plist ()
+             (list :init-sock init-sock
+                   :logd-sock logd-sock
+                   :hostd-sock hostd-sock
+                   :sexp sexp
+                   :help help)))
+      ;; Parse global options appearing before the command
+      (loop while tail do
+        (let ((tok (first tail)))
+          (cond
+            ((or (string= tok "-h") (string= tok "--help"))
+             (setf help t)
+             (pop tail))
+            ((string= tok "--sexp")
+             (setf sexp t)
+             (pop tail))
+            ((string= tok "--init-sock")
+             (pop tail)
+             (unless tail
+               (return-from parse-ctl-args
+                 (%ctl-parse-error (base-plist) "Missing path after --init-sock")))
+             (setf init-sock (pop tail)))
+            ((string= tok "--logd-sock")
+             (pop tail)
+             (unless tail
+               (return-from parse-ctl-args
+                 (%ctl-parse-error (base-plist) "Missing path after --logd-sock")))
+             (setf logd-sock (pop tail)))
+            ((string= tok "--hostd-sock")
+             (pop tail)
+             (unless tail
+               (return-from parse-ctl-args
+                 (%ctl-parse-error (base-plist) "Missing path after --hostd-sock")))
+             (setf hostd-sock (pop tail)))
+            ((and (> (length tok) 0) (char= (char tok 0) #\-))
+             (return-from parse-ctl-args
+               (%ctl-parse-error (base-plist) "Unknown global option: ~A" tok)))
+            (t (return)))))
+      (when (or help (null tail))
+        (setf help t)
+        (return-from parse-ctl-args
+          (append (base-plist) (list :command :help))))
+      (let* ((cmd-str (pop tail))
+             (cmd (%ctl-to-keyword cmd-str))
+             (base (base-plist)))
+        (case cmd
+          (:help
+           (setf (getf base :help) t)
+           (append base (list :command :help)))
+          (:status     (%ctl-parse-no-arg-command :status tail base))
+          (:services   (%ctl-parse-no-arg-command :services tail base))
+          (:service    (%ctl-parse-service tail base))
+          (:faults     (%ctl-parse-no-arg-command :faults tail base))
+          (:fault      (%ctl-parse-fault tail base))
+          (:logs       (%ctl-parse-logs tail base))
+          (:log-submit (%ctl-parse-log-submit tail base))
+          (:gen        (%ctl-parse-gen tail base))
+          (:mounts     (%ctl-parse-no-arg-command :mounts tail base))
+          (:net        (%ctl-parse-net tail base))
+          (:providers  (%ctl-parse-no-arg-command :providers tail base))
+          (:power      (%ctl-parse-power tail base))
+          (otherwise
+           (%ctl-parse-error base "Unknown command: ~A" cmd-str)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Domain object -> pure-data plist conversion
+;;; ---------------------------------------------------------------------------
+
+(defun %ctl-to-sexp (obj)
+  "Recursively convert os-protocol CLOS domain objects to pure-data plists."
+  (typecase obj
+    (os-service
+     (list :name (os-service-name obj)
+           :state (os-service-state obj)
+           :pid (os-service-pid obj)
+           :dependencies (os-service-dependencies obj)
+           :description (os-service-description obj)
+           :command (os-service-command obj)
+           :autostart (os-service-autostart obj)
+           :cgroup (os-service-cgroup obj)
+           :cgroup-stats (os-service-cgroup-stats obj)
+           :restart-policy (os-service-restart-policy obj)
+           :restart-count (os-service-restart-count obj)
+           :max-restarts (os-service-max-restarts obj)
+           :exit-status (os-service-exit-status obj)
+           :last-fault (os-service-last-fault obj)
+           :generation-slot (os-service-generation-slot obj)
+           :active-generation (os-service-active-generation obj)))
+    (os-fault
+     (list :id (os-fault-id obj)
+           :service (os-fault-service obj)
+           :reason (os-fault-reason obj)
+           :message (os-fault-message obj)
+           :exit-code (os-fault-exit-code obj)
+           :timestamp (os-fault-timestamp obj)
+           :restarts (os-fault-restarts obj)))
+    (os-generation
+     (list :slot (os-generation-slot obj)
+           :id (os-generation-id obj)
+           :command (os-generation-command obj)
+           :description (os-generation-description obj)
+           :status (os-generation-status obj)
+           :active-p (os-generation-active-p obj)
+           :known-good-p (os-generation-known-good-p obj)
+           :trial-p (os-generation-trial-p obj)
+           :unhealthy-p (os-generation-unhealthy-p obj)
+           :created-at (os-generation-created-at obj)
+           :metadata (os-generation-metadata obj)))
+    (os-log-record
+     (list :seq (os-log-seq obj)
+           :source (os-log-source obj)
+           :timestamp (os-log-timestamp obj)
+           :level (os-log-level obj)
+           :subsystem (os-log-subsystem obj)
+           :message (os-log-message obj)
+           :data (os-log-data obj)))
+    (os-mount
+     (list :source (os-mount-source obj)
+           :target (os-mount-target obj)
+           :fstype (os-mount-fstype obj)
+           :options (os-mount-options obj)))
+    (os-network-link
+     (list :name (os-network-link-name obj)
+           :operstate (os-network-link-operstate obj)
+           :mac (os-network-link-mac obj)
+           :mtu (os-network-link-mtu obj)
+           :ipv4-addresses (os-network-link-ipv4-addresses obj)
+           :ipv6-addresses (os-network-link-ipv6-addresses obj)
+           :flags (os-network-link-flags obj)))
+    (os-network-route
+     (list :destination (os-network-route-destination obj)
+           :gateway (os-network-route-gateway obj)
+           :device (os-network-route-device obj)
+           :protocol (os-network-route-protocol obj)
+           :metric (os-network-route-metric obj)
+           :scope (os-network-route-scope obj)))
+    (os-dns-config
+     (list :nameservers (os-dns-nameservers obj)
+           :search-domains (os-dns-search-domains obj)
+           :source (os-dns-source obj)))
+    (os-host-provider-info
+     (list :name (os-host-provider-name obj)
+           :domain (os-host-provider-domain obj)
+           :capabilities (os-host-provider-capabilities obj)
+           :healthy-p (os-host-provider-healthy-p obj)
+           :details (os-host-provider-details obj)))
+    (cons
+     (cons (%ctl-to-sexp (car obj))
+           (%ctl-to-sexp (cdr obj))))
+    (t obj)))
+
+(defun %ctl-write-sexp (data stream)
+  (with-standard-io-syntax
+    (let ((*print-pretty* nil)
+          (*print-circle* nil)
+          (*print-readably* nil)
+          (*package* (find-package :cl-lblm)))
+      (format stream "~S~%" data))))
+
+;;; ---------------------------------------------------------------------------
+;;; Human-readable formatting helpers
+;;; ---------------------------------------------------------------------------
+
+(defun %ctl-str (value &optional (default "-"))
+  (cond
+    ((null value) default)
+    ((stringp value) (if (> (length value) 0) value default))
+    ((keywordp value) (string-downcase (symbol-name value)))
+    ((symbolp value) (string-downcase (symbol-name value)))
+    (t (princ-to-string value))))
+
+(defun %ctl-format-timestamp (ts)
+  (cond
+    ((null ts) "-")
+    ((and (integerp ts) (>= ts 3000000000))
+     (multiple-value-bind (sec min hour day month year) (decode-universal-time ts 0)
+       (format nil "~4,'0D-~2,'0D-~2,'0D ~2,'0D:~2,'0D:~2,'0D"
+               year month day hour min sec)))
+    (t (princ-to-string ts))))
+
+(defun %ctl-print-table (stream headers rows)
+  (let* ((ncols (length headers))
+         (widths (make-array ncols :initial-element 0)))
+    (loop for h in headers
+          for i from 0
+          do (setf (aref widths i) (max (aref widths i) (length h))))
+    (dolist (row rows)
+      (loop for cell in row
+            for i from 0 below ncols
+            for s = (if (stringp cell) cell (princ-to-string cell))
+            do (setf (aref widths i) (max (aref widths i) (length s)))))
+    (flet ((print-row (cells)
+             (loop for cell in cells
+                   for i from 0 below ncols
+                   for s = (if (stringp cell) cell (princ-to-string cell))
+                   do (write-string s stream)
+                      (when (< (1+ i) ncols)
+                        (let ((pad (+ 2 (- (aref widths i) (length s)))))
+                          (dotimes (_ pad) (write-char #\Space stream)))))
+             (terpri stream)))
+      (print-row headers)
+      (dolist (row rows)
+        (print-row row)))))
+
+(defun %ctl-print-usage (stream)
+  (format stream "Usage: lilac-ctl [global-options] <command> [args...]~%~%")
+  (format stream "Global options:~%")
+  (format stream "  --init-sock PATH    cl-init control socket (default /run/cl-init/control.sock)~%")
+  (format stream "  --logd-sock PATH    lilac-logd socket (default ~A)~%" *default-logd-socket-path*)
+  (format stream "  --hostd-sock PATH   lilac-hostd socket (default ~A)~%" (%ctl-default-hostd-socket-path))
+  (format stream "  --sexp              Emit single-line pure-data s-expressions~%")
+  (format stream "  -h, --help          Show this help message~%~%")
+  (format stream "Commands:~%")
+  (format stream "  status~%")
+  (format stream "  services~%")
+  (format stream "  service <start|stop|restart|inspect> <name>~%")
+  (format stream "  faults~%")
+  (format stream "  fault resolve <id> <restart>~%")
+  (format stream "  logs [--limit N] [--source S] [--level L] [--subsystem S] [--contains STR]~%")
+  (format stream "  log-submit <level> <subsystem> <message...>~%")
+  (format stream "  gen list [slot]~%")
+  (format stream "  gen activate <slot> <id> [--no-trial] [--grace SECS] [--max-failures N]~%")
+  (format stream "  gen rollback <slot> [id]~%")
+  (format stream "  gen confirm <slot>~%")
+  (format stream "  mounts~%")
+  (format stream "  net [status|links|routes|dns|up <iface>|down <iface>|dhcp <iface>|set-dns <ip>...]~%")
+  (format stream "  providers~%")
+  (format stream "  power <poweroff|reboot|halt|stop>~%"))
+
+(defun %ctl-print-services-table (services stream)
+  (if (null services)
+      (format stream "No services.~%")
+      (%ctl-print-table
+       stream
+       '("NAME" "STATE" "PID" "RESTARTS" "GENERATION" "DESCRIPTION")
+       (mapcar (lambda (svc)
+                 (list (%ctl-str (os-service-name svc))
+                       (%ctl-str (os-service-state svc))
+                       (%ctl-str (os-service-pid svc))
+                       (if (os-service-max-restarts svc)
+                           (format nil "~D/~D"
+                                   (or (os-service-restart-count svc) 0)
+                                   (os-service-max-restarts svc))
+                           (format nil "~D" (or (os-service-restart-count svc) 0)))
+                       (if (os-service-generation-slot svc)
+                           (format nil "~A:~A"
+                                   (%ctl-str (os-service-generation-slot svc))
+                                   (%ctl-str (os-service-active-generation svc)))
+                           "-")
+                       (%ctl-str (os-service-description svc) "")))
+               services))))
+
+(defun %ctl-print-service-detail (svc stream)
+  (format stream "Service: ~A~%" (%ctl-str (os-service-name svc)))
+  (format stream "  State:          ~A~%" (%ctl-str (os-service-state svc)))
+  (format stream "  PID:            ~A~%" (%ctl-str (os-service-pid svc)))
+  (format stream "  Autostart:      ~A~%" (if (os-service-autostart svc) "yes" "no"))
+  (format stream "  Restart policy: ~A (restarts: ~D~@[/~D~])~%"
+          (%ctl-str (os-service-restart-policy svc))
+          (or (os-service-restart-count svc) 0)
+          (os-service-max-restarts svc))
+  (when (os-service-dependencies svc)
+    (format stream "  Dependencies:   ~{~A~^, ~}~%"
+            (mapcar #'%ctl-str (os-service-dependencies svc))))
+  (when (os-service-command svc)
+    (format stream "  Command:        ~{~A~^ ~}~%" (os-service-command svc)))
+  (when (os-service-cgroup svc)
+    (format stream "  Cgroup:         ~A~%" (os-service-cgroup svc)))
+  (when (os-service-cgroup-stats svc)
+    (format stream "  Cgroup stats:   ~S~%" (os-service-cgroup-stats svc)))
+  (when (os-service-generation-slot svc)
+    (format stream "  Generation:     ~A / ~A~%"
+            (%ctl-str (os-service-generation-slot svc))
+            (%ctl-str (os-service-active-generation svc))))
+  (when (os-service-exit-status svc)
+    (format stream "  Exit status:    ~S~%" (os-service-exit-status svc)))
+  (when (os-service-last-fault svc)
+    (format stream "  Last fault:     ~S~%" (os-service-last-fault svc)))
+  (when (and (os-service-description svc) (> (length (os-service-description svc)) 0))
+    (format stream "  Description:    ~A~%" (os-service-description svc))))
+
+(defun %ctl-print-faults-table (faults stream)
+  (if (null faults)
+      (format stream "No pending faults.~%")
+      (%ctl-print-table
+       stream
+       '("ID" "SERVICE" "REASON" "EXIT" "RESTARTS" "MESSAGE")
+       (mapcar (lambda (f)
+                 (list (princ-to-string (os-fault-id f))
+                       (%ctl-str (os-fault-service f))
+                       (%ctl-str (os-fault-reason f))
+                       (%ctl-str (os-fault-exit-code f))
+                       (if (os-fault-restarts f)
+                           (%ctl-join-strings (mapcar #'%ctl-str (os-fault-restarts f)) ",")
+                           "-")
+                       (%ctl-str (os-fault-message f) "")))
+               faults))))
+
+(defun %ctl-print-logs (logs stream)
+  (if (null logs)
+      (format stream "No log records.~%")
+      (dolist (rec logs)
+        (let ((seq (os-log-seq rec))
+              (src (os-log-source rec))
+              (sub (os-log-subsystem rec)))
+          (format stream "~@[#~D ~]~A ~5A [~@[~A/~]~A] ~A~%"
+                  seq
+                  (%ctl-format-timestamp (os-log-timestamp rec))
+                  (string-upcase (%ctl-str (os-log-level rec) "info"))
+                  (and src (%ctl-str src))
+                  (%ctl-str sub "sys")
+                  (or (os-log-message rec) ""))))))
+
+(defun %ctl-print-generations-table (gens stream)
+  (if (null gens)
+      (format stream "No generations found.~%")
+      (%ctl-print-table
+       stream
+       '("SLOT" "ID" "ACTIVE" "STATUS" "DESCRIPTION")
+       (mapcar (lambda (g)
+                 (list (%ctl-str (os-generation-slot g))
+                       (%ctl-str (os-generation-id g))
+                       (if (os-generation-active-p g) "*" "")
+                       (%ctl-str (os-generation-status g))
+                       (%ctl-str (os-generation-description g) "")))
+               gens))))
+
+(defun %ctl-print-mounts-table (mounts stream)
+  (if (null mounts)
+      (format stream "No mounts.~%")
+      (%ctl-print-table
+       stream
+       '("TARGET" "FSTYPE" "SOURCE" "OPTIONS")
+       (mapcar (lambda (m)
+                 (list (%ctl-str (os-mount-target m))
+                       (%ctl-str (os-mount-fstype m))
+                       (%ctl-str (os-mount-source m))
+                       (%ctl-str (os-mount-options m) "")))
+               mounts))))
+
+(defun %ctl-print-links-table (links stream)
+  (if (null links)
+      (format stream "No network links.~%")
+      (%ctl-print-table
+       stream
+       '("NAME" "STATE" "MTU" "MAC" "IPV4" "IPV6")
+       (mapcar (lambda (l)
+                 (list (%ctl-str (os-network-link-name l))
+                       (%ctl-str (os-network-link-operstate l))
+                       (%ctl-str (os-network-link-mtu l))
+                       (%ctl-str (os-network-link-mac l))
+                       (if (os-network-link-ipv4-addresses l)
+                           (%ctl-join-strings (os-network-link-ipv4-addresses l) ",")
+                           "-")
+                       (if (os-network-link-ipv6-addresses l)
+                           (%ctl-join-strings (os-network-link-ipv6-addresses l) ",")
+                           "-")))
+               links))))
+
+(defun %ctl-print-routes-table (routes stream)
+  (if (null routes)
+      (format stream "No network routes.~%")
+      (%ctl-print-table
+       stream
+       '("DESTINATION" "GATEWAY" "DEVICE" "PROTOCOL" "METRIC" "SCOPE")
+       (mapcar (lambda (r)
+                 (list (%ctl-str (os-network-route-destination r))
+                       (%ctl-str (os-network-route-gateway r))
+                       (%ctl-str (os-network-route-device r))
+                       (%ctl-str (os-network-route-protocol r))
+                       (%ctl-str (os-network-route-metric r))
+                       (%ctl-str (os-network-route-scope r))))
+               routes))))
+
+(defun %ctl-print-dns (dns stream)
+  (if (null dns)
+      (format stream "No DNS configuration available.~%")
+      (progn
+        (format stream "DNS Nameservers: ~A~%"
+                (if (os-dns-nameservers dns)
+                    (%ctl-join-strings (os-dns-nameservers dns) ", ")
+                    "(none)"))
+        (when (os-dns-search-domains dns)
+          (format stream "Search Domains:  ~A~%"
+                  (%ctl-join-strings (os-dns-search-domains dns) ", ")))
+        (when (os-dns-source dns)
+          (format stream "Source:          ~A~%" (%ctl-str (os-dns-source dns)))))))
+
+(defun %ctl-print-providers-table (providers stream)
+  (if (null providers)
+      (format stream "No host providers registered.~%")
+      (%ctl-print-table
+       stream
+       '("NAME" "DOMAIN" "HEALTHY" "CAPABILITIES")
+       (mapcar (lambda (p)
+                 (list (%ctl-str (os-host-provider-name p))
+                       (%ctl-str (os-host-provider-domain p))
+                       (if (os-host-provider-healthy-p p) "yes" "no")
+                       (if (os-host-provider-capabilities p)
+                           (%ctl-join-strings (mapcar #'%ctl-str (os-host-provider-capabilities p)) ",")
+                           "-")))
+               providers))))
+
+(defun %ctl-format-component-health (label comp stream)
+  (cond
+    ((null comp)
+     (format stream "  ~4A : DOWN (unavailable)~%" label))
+    ((getf comp :ok)
+     (format stream "  ~4A : UP~@[ (pid ~D~@[, uptime ~Ds~]~@[, entries ~D~])~]~%"
+             label
+             (getf comp :pid)
+             (getf comp :uptime-seconds)
+             (getf comp :total-entries)))
+    (t
+     (format stream "  ~4A : DOWN (~A)~%"
+             label (or (getf comp :error) "error")))))
+
+(defun %ctl-summarize-services (services)
+  (let ((total 0) (running 0) (stopped 0) (failed 0) (other 0))
+    (dolist (svc services)
+      (incf total)
+      (case (os-service-state svc)
+        (:running (incf running))
+        (:stopped (incf stopped))
+        ((:failed :faulted) (incf failed))
+        (otherwise (incf other))))
+    (list :total total :running running :stopped stopped :failed failed :other other)))
+
+(defun %ctl-safe-call (thunk)
+  (handler-case (funcall thunk)
+    (os-backend-error () nil)))
+
+;;; ---------------------------------------------------------------------------
+;;; Command execution
+;;; ---------------------------------------------------------------------------
+
+(defun execute-ctl-command (backend parsed-opts &key (stream *standard-output*))
+  "Execute PARSED-OPTS against BACKEND using os-protocol, writing formatted
+output to STREAM. Returns (values structured-result exit-code)."
+  (let ((cmd (getf parsed-opts :command))
+        (sub (getf parsed-opts :subcommand))
+        (sexp (getf parsed-opts :sexp)))
+    (flet ((emit (data human-fn &optional (code 0))
+             (let ((pure (%ctl-to-sexp data)))
+               (if sexp
+                   (%ctl-write-sexp pure stream)
+                   (funcall human-fn))
+               (values pure code))))
+      (case cmd
+        (:help
+         (if sexp
+             (%ctl-write-sexp (list :ok t :help t) stream)
+             (%ctl-print-usage stream))
+         (values (list :ok t :help t) 0))
+
+        (:error
+         (let ((res (list :ok nil :error (getf parsed-opts :error))))
+           (if sexp
+               (%ctl-write-sexp res stream)
+               (format stream "Error: ~A~%" (getf parsed-opts :error)))
+           (values res 2)))
+
+        (:status
+         (let* ((health (handler-case (ping-os-backend backend)
+                          (os-backend-error (c)
+                            (list :ok nil :error (or (os-error-message c) (princ-to-string c))))))
+                (services (%ctl-safe-call (lambda () (list-os-services backend))))
+                (svc-counts (%ctl-summarize-services services))
+                (faults (%ctl-safe-call (lambda () (list-os-faults backend))))
+                (gens (%ctl-safe-call (lambda () (list-os-generations backend))))
+                (active-gens (remove-if-not #'os-generation-active-p gens))
+                (links (%ctl-safe-call (lambda () (list-os-network-links backend))))
+                (dns (%ctl-safe-call (lambda () (os-network-dns backend))))
+                (summary (list :health health
+                               :services svc-counts
+                               :fault-count (length faults)
+                               :faults faults
+                               :active-generations active-gens
+                               :network-links links
+                               :dns dns)))
+           (emit summary
+                 (lambda ()
+                   (format stream "Lilac OS Status~%")
+                   (format stream "===============~%")
+                   (format stream "Health:~%")
+                   (if (or (getf health :init) (getf health :logd) (getf health :host))
+                       (progn
+                         (%ctl-format-component-health "init" (getf health :init) stream)
+                         (%ctl-format-component-health "logd" (getf health :logd) stream)
+                         (%ctl-format-component-health "host" (getf health :host) stream))
+                       (%ctl-format-component-health (%ctl-str (backend-name backend))
+                                                     health stream))
+                   (format stream "~%Services: ~D total (~D running, ~D stopped, ~D failed~@[, ~D other~])~%"
+                           (getf svc-counts :total)
+                           (getf svc-counts :running)
+                           (getf svc-counts :stopped)
+                           (getf svc-counts :failed)
+                           (when (plusp (getf svc-counts :other))
+                             (getf svc-counts :other)))
+                   (format stream "Pending Faults: ~D~%" (length faults))
+                   (when faults
+                     (%ctl-print-faults-table faults stream))
+                   (format stream "~%Active Generations:~%")
+                   (%ctl-print-generations-table active-gens stream)
+                   (format stream "~%Network:~%")
+                   (%ctl-print-links-table links stream)
+                   (%ctl-print-dns dns stream)))))
+
+        (:services
+         (let ((services (list-os-services backend)))
+           (emit services (lambda () (%ctl-print-services-table services stream)))))
+
+        (:service
+         (let* ((name (getf parsed-opts :name))
+                (svc (ecase sub
+                       (:start   (start-os-service backend name))
+                       (:stop    (stop-os-service backend name))
+                       (:restart (restart-os-service backend name))
+                       (:inspect (inspect-os-object backend :service name)))))
+           (if svc
+               (emit svc (lambda () (%ctl-print-service-detail svc stream)))
+               (emit nil
+                     (lambda () (format stream "Service ~A not found.~%" (%ctl-str name)))
+                     1))))
+
+        (:faults
+         (let ((faults (list-os-faults backend)))
+           (emit faults (lambda () (%ctl-print-faults-table faults stream)))))
+
+        (:fault
+         (let* ((fault-id (getf parsed-opts :fault-id))
+                (restart (getf parsed-opts :restart))
+                (res (invoke-os-restart backend fault-id restart)))
+           (emit res
+                 (lambda ()
+                   (format stream "Resolved fault ~D on ~A with ~A (state: ~A)~%"
+                           fault-id
+                           (%ctl-str (getf res :service))
+                           (%ctl-str (or (getf res :action) restart))
+                           (%ctl-str (getf res :state)))))))
+
+        (:logs
+         (let* ((limit (getf parsed-opts :limit))
+                (source (getf parsed-opts :source))
+                (level (getf parsed-opts :level))
+                (subsystem (getf parsed-opts :subsystem))
+                (contains (getf parsed-opts :contains))
+                (logs (if (or source level contains)
+                          (query-os-logs backend
+                                         :limit limit
+                                         :source source
+                                         :min-level level
+                                         :subsystem subsystem
+                                         :contains contains)
+                          (list-os-logs backend :limit limit :subsystem subsystem))))
+           (emit logs (lambda () (%ctl-print-logs logs stream)))))
+
+        (:log-submit
+         (let ((rec (submit-os-log backend
+                                   (getf parsed-opts :level)
+                                   (getf parsed-opts :subsystem)
+                                   (getf parsed-opts :message))))
+           (emit rec
+                 (lambda ()
+                   (format stream "Logged~@[ #~D~] [~A/~A] ~A~%"
+                           (os-log-seq rec)
+                           (%ctl-str (os-log-level rec))
+                           (%ctl-str (os-log-subsystem rec))
+                           (os-log-message rec))))))
+
+        (:gen
+         (ecase sub
+           (:list
+            (let ((gens (list-os-generations backend :slot (getf parsed-opts :slot))))
+              (emit gens (lambda () (%ctl-print-generations-table gens stream)))))
+           (:activate
+            (let ((gen (activate-os-generation
+                        backend
+                        (getf parsed-opts :slot)
+                        (getf parsed-opts :id)
+                        :trial (getf parsed-opts :trial)
+                        :grace-seconds (getf parsed-opts :grace-seconds)
+                        :max-trial-failures (getf parsed-opts :max-trial-failures))))
+              (emit gen
+                    (lambda ()
+                      (format stream "Activated generation ~A/~A (status: ~A, active: ~A)~%"
+                              (%ctl-str (os-generation-slot gen))
+                              (os-generation-id gen)
+                              (%ctl-str (os-generation-status gen))
+                              (if (os-generation-active-p gen) "yes" "no"))))))
+           (:rollback
+            (let ((res (rollback-os-generation backend
+                                               (getf parsed-opts :slot)
+                                               :id (getf parsed-opts :id))))
+              (emit res
+                    (lambda ()
+                      (format stream "Rolled back ~A: ~A -> ~A~%"
+                              (%ctl-str (getf res :slot))
+                              (%ctl-str (getf res :from))
+                              (%ctl-str (getf res :to)))))))
+           (:confirm
+            (let ((gen (confirm-os-generation-healthy backend (getf parsed-opts :slot))))
+              (emit gen
+                    (lambda ()
+                      (format stream "Confirmed ~A/~A healthy (status: ~A)~%"
+                              (%ctl-str (os-generation-slot gen))
+                              (os-generation-id gen)
+                              (%ctl-str (os-generation-status gen)))))))))
+
+        (:mounts
+         (let ((mounts (list-os-mounts backend)))
+           (emit mounts (lambda () (%ctl-print-mounts-table mounts stream)))))
+
+        (:net
+         (ecase sub
+           (:status
+            (let* ((links (%ctl-safe-call (lambda () (list-os-network-links backend))))
+                   (routes (%ctl-safe-call (lambda () (list-os-network-routes backend))))
+                   (dns (%ctl-safe-call (lambda () (os-network-dns backend))))
+                   (res (list :links links :routes routes :dns dns)))
+              (emit res
+                    (lambda ()
+                      (format stream "Links:~%")
+                      (%ctl-print-links-table links stream)
+                      (format stream "~%Routes:~%")
+                      (%ctl-print-routes-table routes stream)
+                      (format stream "~%")
+                      (%ctl-print-dns dns stream)))))
+           (:links
+            (let ((links (list-os-network-links backend)))
+              (emit links (lambda () (%ctl-print-links-table links stream)))))
+           (:routes
+            (let ((routes (list-os-network-routes backend)))
+              (emit routes (lambda () (%ctl-print-routes-table routes stream)))))
+           (:dns
+            (let ((dns (os-network-dns backend)))
+              (emit dns (lambda () (%ctl-print-dns dns stream)))))
+           (:up
+            (let* ((iface (getf parsed-opts :iface))
+                   (res (configure-os-network-link backend iface :state :up)))
+              (emit res
+                    (lambda ()
+                      (if (typep res 'os-network-link)
+                          (format stream "Link ~A state: ~A~%"
+                                  (os-network-link-name res)
+                                  (%ctl-str (os-network-link-operstate res)))
+                          (format stream "Link ~A brought up: ~S~%" iface res))))))
+           (:down
+            (let* ((iface (getf parsed-opts :iface))
+                   (res (configure-os-network-link backend iface :state :down)))
+              (emit res
+                    (lambda ()
+                      (if (typep res 'os-network-link)
+                          (format stream "Link ~A state: ~A~%"
+                                  (os-network-link-name res)
+                                  (%ctl-str (os-network-link-operstate res)))
+                          (format stream "Link ~A brought down: ~S~%" iface res))))))
+           (:dhcp
+            (let* ((iface (getf parsed-opts :iface))
+                   (res (request-os-network-dhcp backend iface)))
+              (emit res
+                    (lambda ()
+                      (format stream "DHCP on ~A: ~S~%" iface (%ctl-to-sexp res))))))
+           (:set-dns
+            (let ((res (set-os-dns backend
+                                   (getf parsed-opts :nameservers)
+                                   :search-domains (getf parsed-opts :search-domains))))
+              (emit res
+                    (lambda ()
+                      (if (typep res 'os-dns-config)
+                          (%ctl-print-dns res stream)
+                          (format stream "DNS updated: ~S~%" (%ctl-to-sexp res)))))))))
+
+        (:providers
+         (let ((providers (list-os-host-providers backend)))
+           (emit providers (lambda () (%ctl-print-providers-table providers stream)))))
+
+        (:power
+         (let* ((action (getf parsed-opts :action))
+                (res (request-os-power backend action)))
+           (emit res
+                 (lambda ()
+                   (format stream "Power action ~A accepted.~%"
+                           (%ctl-str (or (getf res :action) action)))))))
+
+        (otherwise
+         (let ((res (list :ok nil :error (format nil "Unsupported command ~S" cmd))))
+           (if sexp
+               (%ctl-write-sexp res stream)
+               (format stream "Error: ~A~%" (getf res :error)))
+           (values res 2)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Standalone CLI entrypoint (build/lilac-ctl)
+;;; ---------------------------------------------------------------------------
+
+(defun lilac-ctl-cli-main ()
+  "Executable toplevel for build/lilac-ctl."
+  (sb-ext:disable-debugger)
+  (let* ((parsed (parse-ctl-args (rest sb-ext:*posix-argv*)))
+         (cmd (getf parsed :command))
+         (sexp (getf parsed :sexp)))
+    (cond
+      ((eq cmd :help)
+       (if sexp
+           (%ctl-write-sexp (list :ok t :help t) *standard-output*)
+           (%ctl-print-usage *standard-output*))
+       (finish-output *standard-output*)
+       (sb-ext:exit :code 0))
+      ((eq cmd :error)
+       (if sexp
+           (%ctl-write-sexp (list :ok nil :error (getf parsed :error)) *error-output*)
+           (format *error-output* "lilac-ctl: ~A~%Run 'lilac-ctl --help' for usage.~%"
+                   (getf parsed :error)))
+       (finish-output *error-output*)
+       (sb-ext:exit :code 2))
+      (t
+       (handler-case
+           (let ((backend (make-lilac-system-backend
+                           :init-socket-path (getf parsed :init-sock)
+                           :logd-socket-path (getf parsed :logd-sock)
+                           :hostd-socket-path (getf parsed :hostd-sock))))
+             (multiple-value-bind (_result code)
+                 (execute-ctl-command backend parsed :stream *standard-output*)
+               (declare (ignore _result))
+               (finish-output *standard-output*)
+               (sb-ext:exit :code (or code 0))))
+         (os-backend-error (c)
+           (if sexp
+               (%ctl-write-sexp
+                (list :ok nil
+                      :error (list :backend (and (os-error-backend c)
+                                                 (backend-name (os-error-backend c)))
+                                   :operation (os-error-operation c)
+                                   :type (os-error-type c)
+                                   :message (os-error-message c)
+                                   :restarts (os-error-restarts c)))
+                *error-output*)
+               (format *error-output* "lilac-ctl: ~A~%" c))
+           (finish-output *error-output*)
+           (sb-ext:exit :code 1))
+         (error (c)
+           (if sexp
+               (%ctl-write-sexp (list :ok nil :error (princ-to-string c)) *error-output*)
+               (format *error-output* "lilac-ctl: ~A~%" c))
+           (finish-output *error-output*)
+           (sb-ext:exit :code 1)))))))

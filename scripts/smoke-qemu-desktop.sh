@@ -76,6 +76,7 @@ qemu-system-x86_64 \
   -device qemu-xhci \
   -device usb-kbd \
   -device usb-tablet \
+  -nic user,model=virtio-net-pci \
   -no-reboot \
   -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
   -drive "if=virtio,format=raw,file=$DISK_COPY" \
@@ -141,6 +142,22 @@ if ! grep -q ':STATE :RUNNING' <<<"$LOGD_SVC"; then
   exit 1
 fi
 echo "[desktop-smoke] PASS: :LILAC-LOGD running alongside graphical desktop"
+
+HOSTD_OK=0
+for _ in $(seq 1 60); do
+  HOSTD_SVC="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :inspect-object :args (:kind :service :name :lilac-hostd))' 2>/dev/null | tr '\n' ' ' || true)"
+  if grep -q ':STATE :RUNNING' <<<"$HOSTD_SVC" && grep -q ':READY-P T' <<<"$HOSTD_SVC"; then
+    HOSTD_OK=1
+    break
+  fi
+  sleep 0.25
+done
+if [[ "$HOSTD_OK" -ne 1 ]]; then
+  echo "[desktop-smoke] FAIL: :LILAC-HOSTD did not reach :RUNNING + :READY-P T!" >&2
+  "$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :recent-logs :args (:limit 30 :subsystem :lilac-hostd))' >&2 || true
+  exit 1
+fi
+echo "[desktop-smoke] PASS: :LILAC-HOSTD running alongside graphical desktop (auto-DHCP active)"
 
 # 3. Capture live QEMU framebuffer screenshot via monitor screendump
 sleep 3

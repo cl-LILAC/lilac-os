@@ -1,0 +1,599 @@
+(in-package #:cl-lblm)
+
+;;; ---------------------------------------------------------------------------
+;;; lilac-hostd — Consolidated Privileged Host Daemon
+;;;
+;;; Runs as an ordinary supervised service ABOVE PID 1 (lilac-init):
+;;;   - Hosts pluggable domain providers (starting with linux-network-provider)
+;;;     behind a single narrow, auditable privileged Unix socket plane.
+;;;   - Serves /run/lilac/hostd.sock (chmod 0666) with newline-delimited
+;;;     pure-data s-expressions, *READ-EVAL* strictly NIL, 64 KiB max line,
+;;;     and 64 max concurrent clients.
+;;;   - Signals readiness to lilac-init via LILAC_NOTIFY_FD after socket bind
+;;;     and provider startup.
+;;; ---------------------------------------------------------------------------
+
+(defvar *default-hostd-socket-path* "/run/lilac/hostd.sock")
+(defparameter +hostd-protocol-version+ 0)
+(defparameter *max-hostd-line-bytes* 65536)
+(defparameter *max-hostd-clients* 64)
+
+(defclass %hostd-client ()
+  ((socket   :initarg :socket   :reader   %hostd-client-socket)
+   (buffer   :initarg :buffer   :accessor %hostd-client-buffer
+             :initform (make-array 256 :element-type '(unsigned-byte 8)
+                                   :adjustable t :fill-pointer 0))
+   (closed-p :initarg :closed-p :accessor %hostd-client-closed-p :initform nil)))
+
+(defclass hostd-server ()
+  ((socket-path        :initarg :socket-path        :reader   hostd-server-socket-path
+                       :initform *default-hostd-socket-path*)
+   (providers          :accessor %hostd-providers          :initform nil)
+   (listen-socket      :accessor %hostd-listen-socket      :initform nil)
+   (clients            :accessor %hostd-clients            :initform nil)
+   (running-p          :accessor hostd-server-running-p    :initform nil)
+   (shutdown-requested :accessor %hostd-shutdown-requested :initform nil)
+   (started-at         :accessor %hostd-started-at         :initform nil)
+   (recv-scratch       :reader   %hostd-recv-scratch
+                       :initform (make-array 4096 :element-type '(unsigned-byte 8))))
+  (:documentation "Single-threaded non-blocking consolidated host daemon."))
+
+;;; ---------------------------------------------------------------------------
+;;; Provider Registry
+;;; ---------------------------------------------------------------------------
+
+(defun register-host-provider (srv provider)
+  "Register PROVIDER in SRV, replacing any existing provider with the same name."
+  (check-type srv hostd-server)
+  (check-type provider host-provider)
+  (let* ((name (provider-name provider))
+         (existing (remove name (%hostd-providers srv) :key #'provider-name :test #'eq)))
+    (setf (%hostd-providers srv) (append existing (list provider)))
+    provider))
+
+(defun find-host-provider (srv key)
+  "Find a registered provider in SRV by exact PROVIDER-NAME or PROVIDER-DOMAIN."
+  (check-type srv hostd-server)
+  (or (find key (%hostd-providers srv) :key #'provider-name :test #'eq)
+      (find key (%hostd-providers srv) :key #'provider-domain :test #'eq)))
+
+(defun list-registered-host-providers (srv)
+  "Return a fresh list of all registered HOST-PROVIDER instances in SRV."
+  (check-type srv hostd-server)
+  (copy-list (%hostd-providers srv)))
+
+(defun make-hostd-server (&key (socket-path *default-hostd-socket-path*)
+                            (providers nil providers-supplied-p)
+                            (sys-net-dir "/sys/class/net")
+                            (resolv-conf-path "/etc/resolv.conf")
+                            (auto-dhcp t)
+                            (dhcp-timeout 15))
+  "Construct a HOSTD-SERVER. Unless :PROVIDERS is explicitly supplied, registers
+a default LINUX-NETWORK-PROVIDER."
+  (check-type socket-path string)
+  (let ((srv (make-instance 'hostd-server :socket-path socket-path)))
+    (if providers-supplied-p
+        (dolist (p providers)
+          (register-host-provider srv p))
+        (register-host-provider
+         srv
+         (make-linux-network-provider :sys-net-dir sys-net-dir
+                                      :resolv-conf-path resolv-conf-path
+                                      :auto-dhcp auto-dhcp
+                                      :dhcp-timeout dhcp-timeout)))
+    srv))
+
+;;; ---------------------------------------------------------------------------
+;;; Readiness Notification (LILAC_NOTIFY_FD)
+;;; ---------------------------------------------------------------------------
+
+(defun %hostd-signal-notify-fd-if-present ()
+  "If launched by lilac-spawn --notify-fifo, write ready\\n to LILAC_NOTIFY_FD."
+  (let ((fd-str (sb-ext:posix-getenv "LILAC_NOTIFY_FD")))
+    (when (and fd-str (> (length fd-str) 0))
+      (let ((fd (ignore-errors (parse-integer fd-str))))
+        (when (and (integerp fd) (>= fd 3))
+          (ignore-errors
+            (let ((oct (sb-ext:string-to-octets (format nil "ready~%") :external-format :utf-8)))
+              (sb-sys:with-pinned-objects (oct)
+                (sb-posix:write fd (sb-sys:vector-sap oct) (length oct))))
+            (sb-posix:close fd)))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Wire Serialization, Sanitization & Safe Request Parsing
+;;; ---------------------------------------------------------------------------
+
+(defun %hostd-single-line-string (str)
+  (substitute-if #\Space
+                 (lambda (ch) (or (char= ch #\Newline) (char= ch #\Return)))
+                 str))
+
+(defun %hostd-sanitize-wire (value &optional (depth 0))
+  "Normalize VALUE into pure single-line s-expression data printable without
+package qualifiers, reader macros, or embedded newlines."
+  (cond
+    ((>= depth 12) nil)
+    ((or (null value) (eq value t) (keywordp value) (integerp value))
+     value)
+    ((realp value)
+     (float value 1.0d0))
+    ((stringp value)
+     (%hostd-single-line-string value))
+    ((symbolp value)
+     (intern (symbol-name value) :keyword))
+    ((consp value)
+     (if (%proper-list-p value)
+         (mapcar (lambda (item) (%hostd-sanitize-wire item (1+ depth))) value)
+         (cons (%hostd-sanitize-wire (car value) (1+ depth))
+               (%hostd-sanitize-wire (cdr value) (1+ depth)))))
+    (t
+     (%hostd-single-line-string (princ-to-string value)))))
+
+(defun %hostd-serialize (form)
+  (let* ((safe (%hostd-sanitize-wire form))
+         (text (with-standard-io-syntax
+                 (let ((*print-pretty* nil)
+                       (*print-circle* nil)
+                       (*print-gensym* nil)
+                       (*print-readably* nil)
+                       (*package* (find-package :cl-lblm)))
+                   (format nil "~S~%" safe)))))
+    (sb-ext:string-to-octets text :external-format :utf-8)))
+
+(defun %hostd-send-conn (conn form)
+  (unless (%hostd-client-closed-p conn)
+    (handler-case
+        (let* ((oct (%hostd-serialize form))
+               (total (length oct))
+               (sent 0)
+               (sock (%hostd-client-socket conn)))
+          (loop while (< sent total) do
+            (let* ((slice (if (zerop sent) oct (subseq oct sent)))
+                   (n (sb-bsd-sockets:socket-send sock slice (length slice) :nosignal t)))
+              (unless (and n (> n 0))
+                (error "Short write"))
+              (incf sent n))))
+      (error ()
+        (setf (%hostd-client-closed-p conn) t)
+        (ignore-errors (sb-bsd-sockets:socket-close (%hostd-client-socket conn)))))))
+
+(defun %hostd-check-request-syntax (text)
+  "Reject reader macros (#, #1=, #., #S, #(), ', `, comma, ;), package-qualified
+symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
+  (let ((depth 0)
+        (quote nil)
+        (escaped nil)
+        (token-length 0))
+    (loop for ch across text do
+      (cond
+        (escaped (setf escaped nil))
+        ((and quote (char= ch #\\)) (setf escaped t))
+        (quote (when (char= ch quote) (setf quote nil)))
+        ((char= ch #\") (setf quote #\" token-length 0))
+        ((char= ch #\()
+         (setf token-length 0)
+         (when (> (incf depth) 64)
+           (error "Excessive nesting in request")))
+        ((char= ch #\))
+         (setf token-length 0)
+         (when (< (decf depth) 0)
+           (error "Unbalanced closing parenthesis in request")))
+        ((member ch '(#\Space #\Tab #\Return #\Page))
+         (setf token-length 0))
+        ((or (find ch "#';,`|\\")
+             (and (char= ch #\:) (plusp token-length))
+             (> (incf token-length) 1024))
+         (error "Unsafe or invalid data token in request"))))
+    (when (or quote escaped (not (zerop depth)))
+      (error "Unterminated string or list in request"))))
+
+(defun %hostd-safe-read-request (line)
+  (%hostd-check-request-syntax line)
+  (with-standard-io-syntax
+    (let ((*read-eval* nil)
+          (*package* (find-package :cl-lblm)))
+      (multiple-value-bind (form pos) (read-from-string line)
+        (let ((tail (string-trim '(#\Space #\Tab #\Return #\Page) (subseq line pos))))
+          (when (> (length tail) 0)
+            (error "Trailing data after request")))
+        form))))
+
+;;; ---------------------------------------------------------------------------
+;;; Domain Object -> Wire Plist Encoders
+;;; ---------------------------------------------------------------------------
+
+(defun %host-provider->plist (provider)
+  (let ((health (handler-case (provider-health provider)
+                  (error (c)
+                    (list :healthy-p nil
+                          :details (list :error (%hostd-single-line-string (princ-to-string c))))))))
+    (list :name (provider-name provider)
+          :domain (provider-domain provider)
+          :capabilities (provider-capabilities provider)
+          :healthy-p (and (%plist-p health) (getf health :healthy-p) t)
+          :details (and (%plist-p health) (getf health :details)))))
+
+(defun %network-link->plist (link)
+  (list :name (os-network-link-name link)
+        :operstate (os-network-link-operstate link)
+        :mac (os-network-link-mac link)
+        :mtu (os-network-link-mtu link)
+        :ipv4-addresses (os-network-link-ipv4-addresses link)
+        :ipv6-addresses (os-network-link-ipv6-addresses link)
+        :flags (os-network-link-flags link)))
+
+(defun %network-route->plist (route)
+  (list :destination (os-network-route-destination route)
+        :gateway (os-network-route-gateway route)
+        :device (os-network-route-device route)
+        :protocol (os-network-route-protocol route)
+        :metric (os-network-route-metric route)
+        :scope (os-network-route-scope route)))
+
+(defun %dns-config->plist (dns)
+  (list :nameservers (os-dns-nameservers dns)
+        :search-domains (os-dns-search-domains dns)
+        :source (os-dns-source dns)))
+
+;;; ---------------------------------------------------------------------------
+;;; RPC Dispatch
+;;; ---------------------------------------------------------------------------
+
+(defun %hostd-error-reply (id type message)
+  (list :id id :ok nil
+        :error (list :type type
+                     :message (%hostd-single-line-string message))))
+
+(defun %require-network-provider (srv)
+  (let ((p (find-host-provider srv :network)))
+    (unless (typep p 'network-provider)
+      (return-from %require-network-provider nil))
+    p))
+
+(defun %dispatch-hostd-request (srv req)
+  (let ((id (getf req :id))
+        (op (getf req :op))
+        (args (getf req :args)))
+    (handler-case
+        (case op
+          (:ping
+           (list :id id :ok t
+                 :result (list :pong t
+                               :protocol-version +hostd-protocol-version+
+                               :pid (sb-posix:getpid)
+                               :uptime-seconds (if (%hostd-started-at srv)
+                                                   (max 0 (- (get-universal-time)
+                                                             (%hostd-started-at srv)))
+                                                   0)
+                               :providers (mapcar #'provider-name
+                                                  (list-registered-host-providers srv)))))
+          (:list-providers
+           (list :id id :ok t
+                 :result (mapcar #'%host-provider->plist
+                                 (list-registered-host-providers srv))))
+          (:net-links
+           (let ((p (%require-network-provider srv)))
+             (if p
+                 (list :id id :ok t
+                       :result (mapcar #'%network-link->plist (provider-list-links p)))
+                 (%hostd-error-reply id :provider-not-found "No :network provider registered"))))
+          (:net-routes
+           (let ((p (%require-network-provider srv)))
+             (if p
+                 (list :id id :ok t
+                       :result (mapcar #'%network-route->plist (provider-list-routes p)))
+                 (%hostd-error-reply id :provider-not-found "No :network provider registered"))))
+          (:net-dns
+           (let ((p (%require-network-provider srv)))
+             (if p
+                 (list :id id :ok t
+                       :result (%dns-config->plist (provider-get-dns p)))
+                 (%hostd-error-reply id :provider-not-found "No :network provider registered"))))
+          ((:net-up :net-down)
+           (let ((p (%require-network-provider srv)))
+             (cond
+               ((null p)
+                (%hostd-error-reply id :provider-not-found "No :network provider registered"))
+               ((not (and (%plist-p args) (valid-interface-name-p (getf args :name))))
+                (%hostd-error-reply id :invalid-args
+                                    (format nil "~S requires plist with valid interface :name" op)))
+               (t
+                (let ((link (if (eq op :net-up)
+                                (provider-link-up p (getf args :name))
+                                (provider-link-down p (getf args :name)))))
+                  (list :id id :ok t
+                        :result (if (typep link 'os-network-link)
+                                    (%network-link->plist link)
+                                    link)))))))
+          (:net-dhcp
+           (let ((p (%require-network-provider srv)))
+             (cond
+               ((null p)
+                (%hostd-error-reply id :provider-not-found "No :network provider registered"))
+               ((not (and (%plist-p args) (valid-interface-name-p (getf args :name))))
+                (%hostd-error-reply id :invalid-args
+                                    ":net-dhcp requires plist with valid interface :name"))
+               (t
+                (list :id id :ok t
+                      :result (provider-run-dhcp p (getf args :name)))))))
+          (:net-set-dns
+           (let ((p (%require-network-provider srv)))
+             (cond
+               ((null p)
+                (%hostd-error-reply id :provider-not-found "No :network provider registered"))
+               ((not (%plist-p args))
+                (%hostd-error-reply id :invalid-args
+                                    ":net-set-dns requires plist with :nameservers"))
+               (t
+                (let ((nameservers (getf args :nameservers))
+                      (search-domains (getf args :search-domains)))
+                  (if (and (consp nameservers) (%string-list-p nameservers)
+                           (every #'%valid-ip-string-p nameservers)
+                           (%string-list-p search-domains)
+                           (every #'%valid-search-domain-p search-domains))
+                      (let ((dns (provider-set-dns p nameservers :search-domains search-domains)))
+                        (list :id id :ok t
+                              :result (if (typep dns 'os-dns-config)
+                                          (%dns-config->plist dns)
+                                          dns)))
+                      (%hostd-error-reply id :invalid-args
+                                          ":net-set-dns requires valid IP :nameservers and optional :search-domains")))))))
+          (:net-status
+           (let ((p (%require-network-provider srv)))
+             (if p
+                 (list :id id :ok t
+                       :result (list :links (mapcar #'%network-link->plist (provider-list-links p))
+                                     :routes (mapcar #'%network-route->plist (provider-list-routes p))
+                                     :dns (%dns-config->plist (provider-get-dns p))))
+                 (%hostd-error-reply id :provider-not-found "No :network provider registered"))))
+          (:shutdown
+           (setf (%hostd-shutdown-requested srv) t)
+           (list :id id :ok t :result (list :accepted t :action :shutdown)))
+          (otherwise
+           (%hostd-error-reply id :unknown-op (format nil "Unsupported hostd op ~S" op))))
+      (error (c)
+        (%hostd-error-reply id :operation-failed (princ-to-string c))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Non-blocking Client Event Loop
+;;; ---------------------------------------------------------------------------
+
+(defun %process-hostd-client-buf (srv conn)
+  (let ((buf (%hostd-client-buffer conn)))
+    (loop
+      (let ((nl (position 10 buf)))
+        (unless nl (return))
+        (let* ((line-oct (subseq buf 0 nl))
+               (rest-len (- (fill-pointer buf) (1+ nl))))
+          (when (> rest-len 0)
+            (replace buf buf :start1 0 :start2 (1+ nl) :end2 (fill-pointer buf)))
+          (setf (fill-pointer buf) rest-len)
+          (let ((line (handler-case
+                          (string-trim '(#\Space #\Tab #\Return)
+                                       (sb-ext:octets-to-string line-oct :external-format :utf-8))
+                        (error () nil))))
+            (cond
+              ((null line)
+               (%hostd-send-conn conn (%hostd-error-reply nil :parse-error "Invalid UTF-8 in request")))
+              ((> (length line) 0)
+               (let ((resp
+                       (handler-case
+                           (let ((req (%hostd-safe-read-request line)))
+                             (if (%plist-p req)
+                                 (%dispatch-hostd-request srv req)
+                                 (%hostd-error-reply nil :malformed-request
+                                                     "Request must be a plist with unique keyword keys")))
+                         (error (c)
+                           (%hostd-error-reply nil :parse-error (princ-to-string c))))))
+                 (%hostd-send-conn conn resp))))))))))
+
+(defun %poll-hostd-clients (srv)
+  ;; Accept pending connections non-blockingly
+  (let ((lsock (%hostd-listen-socket srv)))
+    (when lsock
+      (loop
+        (let ((csock (handler-case (sb-bsd-sockets:socket-accept lsock) (error () nil))))
+          (unless csock (return))
+          (setf (sb-bsd-sockets:non-blocking-mode csock) t)
+          (if (>= (length (%hostd-clients srv)) *max-hostd-clients*)
+              (progn
+                (ignore-errors
+                  (sb-bsd-sockets:socket-send
+                   csock
+                   (%hostd-serialize (%hostd-error-reply nil :too-many-clients
+                                                         "hostd client limit reached"))
+                   nil :nosignal t))
+                (ignore-errors (sb-bsd-sockets:socket-close csock)))
+              (push (make-instance '%hostd-client :socket csock) (%hostd-clients srv)))))))
+  ;; Drain readable bytes from active clients
+  (let ((scratch (%hostd-recv-scratch srv)))
+    (dolist (conn (%hostd-clients srv))
+      (loop while (not (%hostd-client-closed-p conn)) do
+        (handler-case
+            (multiple-value-bind (_d len)
+                (sb-bsd-sockets:socket-receive (%hostd-client-socket conn) scratch (length scratch))
+              (declare (ignore _d))
+              (cond
+                ((null len) (return))
+                ((zerop len)
+                 (setf (%hostd-client-closed-p conn) t)
+                 (ignore-errors (sb-bsd-sockets:socket-close (%hostd-client-socket conn)))
+                 (return))
+                (t
+                 (let ((buf (%hostd-client-buffer conn)))
+                   (when (> (+ (fill-pointer buf) len) *max-hostd-line-bytes*)
+                     (%hostd-send-conn conn (%hostd-error-reply nil :line-too-long
+                                                                "hostd request exceeded 64 KiB limit"))
+                     (setf (%hostd-client-closed-p conn) t)
+                     (ignore-errors (sb-bsd-sockets:socket-close (%hostd-client-socket conn)))
+                     (return))
+                   (dotimes (i len)
+                     (vector-push-extend (aref scratch i) buf))
+                   (%process-hostd-client-buf srv conn)))))
+          (error ()
+            (setf (%hostd-client-closed-p conn) t)
+            (ignore-errors (sb-bsd-sockets:socket-close (%hostd-client-socket conn)))
+            (return))))))
+  (setf (%hostd-clients srv)
+        (remove-if #'%hostd-client-closed-p (%hostd-clients srv))))
+
+;;; ---------------------------------------------------------------------------
+;;; Server Lifecycle
+;;; ---------------------------------------------------------------------------
+
+(defun start-hostd-server (srv)
+  "Bind SRV's Unix socket (chmod 0666), start registered providers, and signal
+LILAC_NOTIFY_FD readiness."
+  (let ((path (hostd-server-socket-path srv)))
+    (when (probe-file path)
+      (ignore-errors (delete-file path)))
+    (ensure-directories-exist path)
+    (let ((sock (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
+      (setf (sb-bsd-sockets:non-blocking-mode sock) t)
+      (sb-bsd-sockets:socket-bind sock path)
+      (sb-bsd-sockets:socket-listen sock 16)
+      (setf (%hostd-listen-socket srv) sock))
+    (ignore-errors (sb-posix:chmod path #o666))
+    (setf (%hostd-started-at srv) (get-universal-time))
+    (dolist (p (list-registered-host-providers srv))
+      (handler-case (provider-start p)
+        (error () nil)))
+    (%hostd-signal-notify-fd-if-present)
+    srv))
+
+(defun stop-hostd-server (srv)
+  "Stop registered providers, close client and listen sockets, and unlink socket path."
+  (when srv
+    (setf (hostd-server-running-p srv) nil)
+    (dolist (p (list-registered-host-providers srv))
+      (ignore-errors (provider-stop p)))
+    (dolist (c (%hostd-clients srv))
+      (setf (%hostd-client-closed-p c) t)
+      (ignore-errors (sb-bsd-sockets:socket-close (%hostd-client-socket c))))
+    (setf (%hostd-clients srv) nil)
+    (when (%hostd-listen-socket srv)
+      (ignore-errors (sb-bsd-sockets:socket-close (%hostd-listen-socket srv)))
+      (setf (%hostd-listen-socket srv) nil))
+    (let ((path (hostd-server-socket-path srv)))
+      (when (and path (probe-file path))
+        (ignore-errors (delete-file path))))))
+
+(defun hostd-step (srv)
+  "Perform one non-blocking accept/read/dispatch pass on SRV."
+  (%poll-hostd-clients srv))
+
+(defun run-hostd (srv &key (tick-seconds 0.05))
+  "Run SRV's main event loop until shutdown is requested or signal arrives."
+  (setf (hostd-server-running-p srv) t
+        (%hostd-shutdown-requested srv) nil)
+  (unwind-protect
+       (loop while (and (hostd-server-running-p srv)
+                        (null (%hostd-shutdown-requested srv)))
+             do (hostd-step srv)
+                (let ((lsock (%hostd-listen-socket srv)))
+                  (if (and lsock (null (%hostd-clients srv)))
+                      (ignore-errors
+                        (sb-sys:wait-until-fd-usable
+                         (sb-bsd-sockets:socket-file-descriptor lsock)
+                         :input tick-seconds nil))
+                      (sleep (min tick-seconds 0.005)))))
+    (stop-hostd-server srv)))
+
+;;; ---------------------------------------------------------------------------
+;;; Standalone CLI Entrypoint (build/lilac-hostd)
+;;; ---------------------------------------------------------------------------
+
+(defun %hostd-install-signals (srv)
+  (flet ((stop-fn (sig info ctx)
+           (declare (ignore sig info ctx))
+           (setf (%hostd-shutdown-requested srv) t)))
+    (sb-sys:enable-interrupt sb-posix:sigterm #'stop-fn)
+    (sb-sys:enable-interrupt sb-posix:sigint #'stop-fn)))
+
+(defun %hostd-parse-cli (argv)
+  (let ((mode :serve)
+        (socket *default-hostd-socket-path*)
+        (sys-net-dir "/sys/class/net")
+        (resolv-conf "/etc/resolv.conf")
+        (auto-dhcp t)
+        (dhcp-timeout 15)
+        (ctl-expr nil)
+        (i 0)
+        (n (length argv)))
+    (loop while (< i n) do
+      (let ((a (nth i argv)))
+        (cond
+          ((string= a "--serve")        (setf mode :serve))
+          ((string= a "--socket")       (when (< (1+ i) n) (incf i) (setf socket (nth i argv))))
+          ((string= a "--sys-net-dir")  (when (< (1+ i) n) (incf i) (setf sys-net-dir (nth i argv))))
+          ((string= a "--resolv-conf")  (when (< (1+ i) n) (incf i) (setf resolv-conf (nth i argv))))
+          ((string= a "--dhcp-timeout")
+           (when (< (1+ i) n)
+             (incf i)
+             (let ((parsed (ignore-errors (parse-integer (nth i argv)))))
+               (when (and parsed (<= 1 parsed 300))
+                 (setf dhcp-timeout parsed)))))
+          ((string= a "--no-auto-dhcp") (setf auto-dhcp nil))
+          ((string= a "--ctl")
+           (setf mode :ctl)
+           (when (< (1+ i) n) (incf i) (setf socket (nth i argv)))
+           (when (< (1+ i) n) (incf i) (setf ctl-expr (nth i argv))))
+          ((or (string= a "-h") (string= a "--help"))
+           (setf mode :help))))
+      (incf i))
+    (list :mode mode :socket socket :sys-net-dir sys-net-dir
+          :resolv-conf resolv-conf :auto-dhcp auto-dhcp
+          :dhcp-timeout dhcp-timeout :ctl-expr ctl-expr)))
+
+(defun lilac-hostd-cli-main ()
+  (sb-ext:disable-debugger)
+  (let* ((opts (%hostd-parse-cli (rest sb-ext:*posix-argv*)))
+         (mode (getf opts :mode)))
+    (case mode
+      (:help
+       (format t "Usage: lilac-hostd [--serve | --ctl SOCKET EXPR | --help]~%")
+       (format t "  --serve [--socket PATH] [--no-auto-dhcp] [--resolv-conf PATH] [--sys-net-dir PATH] [--dhcp-timeout SECS]~%")
+       (format t "  --ctl SOCKET (ping|providers|links|routes|dns|status|shutdown|'<sexp>')~%")
+       (sb-ext:exit :code 0))
+      (:ctl
+       (handler-case
+           (let* ((backend (make-hostd-backend :socket-path (getf opts :socket)))
+                  (expr (or (getf opts :ctl-expr) "ping"))
+                  (res (cond
+                         ((string-equal expr "ping")           (%hostd-rpc backend :ping nil))
+                         ((or (string-equal expr "providers")
+                              (string-equal expr "list-providers"))
+                          (%hostd-rpc backend :list-providers nil))
+                         ((or (string-equal expr "links")
+                              (string-equal expr "net-links"))
+                          (%hostd-rpc backend :net-links nil))
+                         ((or (string-equal expr "routes")
+                              (string-equal expr "net-routes"))
+                          (%hostd-rpc backend :net-routes nil))
+                         ((or (string-equal expr "dns")
+                              (string-equal expr "net-dns"))
+                          (%hostd-rpc backend :net-dns nil))
+                         ((or (string-equal expr "status")
+                              (string-equal expr "net-status"))
+                          (%hostd-rpc backend :net-status nil))
+                         ((string-equal expr "shutdown")       (%hostd-rpc backend :shutdown nil))
+                         (t
+                          (let ((form (%hostd-safe-read-request expr)))
+                            (unless (%plist-p form)
+                              (error "Control expression must be a plist (:op ... :args ...)"))
+                            (%hostd-rpc backend (getf form :op) (getf form :args)))))))
+             (format t "~S~%" res)
+             (sb-ext:exit :code 0))
+         (error (c)
+           (format *error-output* "lilac-hostd --ctl error: ~A~%" c)
+           (sb-ext:exit :code 2))))
+      (otherwise
+       (let ((srv (make-hostd-server :socket-path (getf opts :socket)
+                                     :sys-net-dir (getf opts :sys-net-dir)
+                                     :resolv-conf-path (getf opts :resolv-conf)
+                                     :auto-dhcp (getf opts :auto-dhcp)
+                                     :dhcp-timeout (getf opts :dhcp-timeout))))
+         (%hostd-install-signals srv)
+         (start-hostd-server srv)
+         (run-hostd srv)
+         (sb-ext:exit :code 0))))))

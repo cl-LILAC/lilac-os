@@ -85,6 +85,7 @@ exec qemu-system-x86_64 \
   -device qemu-xhci \
   -device usb-kbd \
   -device usb-tablet \
+  -nic user,model=virtio-net-pci \
   -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
   -drive "if=virtio,format=raw,file=$IMAGE_RAW" \
   -serial mon:stdio \

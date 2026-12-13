@@ -894,6 +894,207 @@
   (test-generation-reading root)
   (test-generation-pruning root))
 
+;; 8. Consolidated lilac-hostd, pluggable network provider, composite system backend & lilac-ctl.
+
+(defclass mock-network-provider (network-provider)
+  ((links   :initform (list (make-instance 'os-network-link
+                                           :name "lo" :operstate :unknown
+                                           :mac "00:00:00:00:00:00" :mtu 65536
+                                           :ipv4-addresses '("127.0.0.1/8"))
+                            (make-instance 'os-network-link
+                                           :name "eth0" :operstate :down
+                                           :mac "52:54:00:12:34:56" :mtu 1500))
+            :accessor mock-links)
+   (routes  :initform nil :accessor mock-routes)
+   (dns     :initform (make-instance 'os-dns-config :nameservers '("10.0.2.3") :source :mock)
+            :accessor mock-dns))
+  (:default-initargs :name :mock-net :domain :network))
+
+(defmethod provider-capabilities ((p mock-network-provider))
+  '(:network-links :network-routes :network-dns :network-control :network-dhcp))
+
+(defmethod provider-list-links ((p mock-network-provider))
+  (mock-links p))
+
+(defmethod provider-list-routes ((p mock-network-provider))
+  (mock-routes p))
+
+(defmethod provider-get-dns ((p mock-network-provider))
+  (mock-dns p))
+
+(defmethod provider-link-up ((p mock-network-provider) name)
+  (let ((eth (find name (mock-links p) :key #'os-network-link-name :test #'string=)))
+    (unless eth (error "Unknown link ~A" name))
+    (setf (mock-links p)
+          (mapcar (lambda (l)
+                    (if (string= (os-network-link-name l) name)
+                        (make-instance 'os-network-link
+                                       :name name :operstate :up
+                                       :mac (os-network-link-mac l) :mtu (os-network-link-mtu l)
+                                       :ipv4-addresses (os-network-link-ipv4-addresses l))
+                        l))
+                  (mock-links p)))
+    (find name (mock-links p) :key #'os-network-link-name :test #'string=)))
+
+(defmethod provider-link-down ((p mock-network-provider) name)
+  (setf (mock-links p)
+        (mapcar (lambda (l)
+                  (if (string= (os-network-link-name l) name)
+                      (make-instance 'os-network-link
+                                     :name name :operstate :down
+                                     :mac (os-network-link-mac l) :mtu (os-network-link-mtu l))
+                      l))
+                (mock-links p)))
+  (find name (mock-links p) :key #'os-network-link-name :test #'string=))
+
+(defmethod provider-run-dhcp ((p mock-network-provider) name)
+  (provider-link-up p name)
+  (setf (mock-links p)
+        (mapcar (lambda (l)
+                  (if (string= (os-network-link-name l) name)
+                      (make-instance 'os-network-link
+                                     :name name :operstate :up
+                                     :mac (os-network-link-mac l) :mtu (os-network-link-mtu l)
+                                     :ipv4-addresses '("10.0.2.15/24"))
+                      l))
+                (mock-links p))
+        (mock-routes p)
+        (list (make-instance 'os-network-route
+                             :destination "default" :gateway "10.0.2.2"
+                             :device name :protocol "dhcp" :metric 100)))
+  (list :ok t :interface name :ipv4 '("10.0.2.15/24") :gateway "10.0.2.2"))
+
+(defmethod provider-set-dns ((p mock-network-provider) nameservers &key search-domains)
+  (setf (mock-dns p)
+        (make-instance 'os-dns-config :nameservers nameservers
+                                      :search-domains search-domains
+                                      :source :mock)))
+
+(defun test-hostd-system-and-ctl (directory)
+  ;; Pure network parser & validator checks
+  (check "valid-interface-name-p accepts real interface names and rejects traversal/shell chars"
+         (and (valid-interface-name-p "eth0")
+              (valid-interface-name-p "enp0s3")
+              (valid-interface-name-p "eth0.100")
+              (not (valid-interface-name-p ""))
+              (not (valid-interface-name-p ".."))
+              (not (valid-interface-name-p "../eth0"))
+              (not (valid-interface-name-p "-bad"))
+              (not (valid-interface-name-p "eth0;id"))))
+  (let ((addrs (parse-ip-addr-output
+                (format nil "1: lo    inet 127.0.0.1/8 scope host lo~%~
+                             2: enp0s3    inet 10.0.2.15/24 brd 10.0.2.255 scope global dynamic enp0s3~%~
+                             2: enp0s3    inet6 fe80::1/64 scope link~%"))))
+    (check "parse-ip-addr-output extracts IPv4 and IPv6 CIDRs per interface"
+           (and (equal '("127.0.0.1/8") (getf (gethash "lo" addrs) :ipv4))
+                (equal '("10.0.2.15/24") (getf (gethash "enp0s3" addrs) :ipv4))
+                (equal '("fe80::1/64") (getf (gethash "enp0s3" addrs) :ipv6)))))
+  (let ((routes (parse-ip-route-output
+                 (format nil "default via 10.0.2.2 dev enp0s3 proto dhcp src 10.0.2.15 metric 100~%~
+                              10.0.2.0/24 dev enp0s3 proto kernel scope link src 10.0.2.15~%"))))
+    (check "parse-ip-route-output parses default gateway and link-scope subnet routes"
+           (and (= 2 (length routes))
+                (string= "default" (os-network-route-destination (first routes)))
+                (string= "10.0.2.2" (os-network-route-gateway (first routes)))
+                (string= "enp0s3" (os-network-route-device (first routes)))
+                (eql 100 (os-network-route-metric (first routes)))
+                (string= "10.0.2.0/24" (os-network-route-destination (second routes))))))
+  (let* ((resolv-path (format nil "~A/resolv.conf" directory))
+         (lp (make-linux-network-provider :resolv-conf-path resolv-path :auto-dhcp nil)))
+    (provider-set-dns lp '("1.1.1.1" "9.9.9.9") :search-domains '("watson.lan"))
+    (let ((dns (provider-get-dns lp)))
+      (check "linux-network-provider atomically writes and re-reads resolv.conf"
+             (and (equal '("1.1.1.1" "9.9.9.9") (os-dns-nameservers dns))
+                  (equal '("watson.lan") (os-dns-search-domains dns))))))
+
+  ;; Live hostd-server <-> hostd-backend + lilac-system-backend + lilac-ctl
+  (let* ((hostd-sock (format nil "~A/hostd.sock" directory))
+         (missing-sock (format nil "~A/missing.sock" directory))
+         (mock (make-instance 'mock-network-provider))
+         (srv (make-hostd-server :socket-path hostd-sock :providers (list mock)))
+         (srv-thread nil))
+    (unwind-protect
+         (progn
+           (start-hostd-server srv)
+           (setf srv-thread (sb-thread:make-thread (lambda () (run-hostd srv))
+                                                   :name "test-hostd"))
+           (let ((hc (make-hostd-backend :socket-path hostd-sock :timeout-seconds 5.0)))
+             (check "hostd-backend :ping reports live lilac-hostd"
+                    (let ((p (ping-os-backend hc)))
+                      (and (getf p :pong) (equal '(:mock-net) (getf p :providers)))))
+             (check "hostd-backend :list-providers reports registered mock network provider"
+                    (let ((provs (list-os-host-providers hc)))
+                      (and (= 1 (length provs))
+                           (eq :network (os-host-provider-domain (first provs)))
+                           (os-host-provider-healthy-p (first provs)))))
+             (check "hostd-backend :net-dhcp configures link and route via pluggable provider"
+                    (let ((res (request-os-network-dhcp hc "eth0"))
+                          (links (list-os-network-links hc))
+                          (routes (list-os-network-routes hc)))
+                      (and (getf res :ok)
+                           (equal '("10.0.2.15/24")
+                                  (os-network-link-ipv4-addresses
+                                   (find "eth0" links :key #'os-network-link-name :test #'string=)))
+                           (= 1 (length routes))
+                           (string= "10.0.2.2" (os-network-route-gateway (first routes))))))
+             (check "hostd-backend :net-set-dns updates resolver config cleanly"
+                    (let ((dns (set-os-dns hc '("8.8.8.8") :search-domains '("lilac.local"))))
+                      (and (equal '("8.8.8.8") (os-dns-nameservers dns))
+                           (equal '("lilac.local") (os-dns-search-domains dns)))))
+             ;; Composite lilac-system-backend: offline init/logd + live hostd + linux-host fallback
+             (let* ((sys (make-lilac-system-backend :init-socket-path missing-sock
+                                                    :logd-socket-path missing-sock
+                                                    :host-backend hc))
+                    (p (ping-os-backend sys)))
+               (check "lilac-system-backend composite ping degrades gracefully when init/logd offline"
+                      (and (getf p :ok)
+                           (null (getf (getf p :init) :ok))
+                           (null (getf (getf p :logd) :ok))
+                           (getf (getf p :host) :ok)))
+               (check "lilac-system-backend routes mounts to fallback and network/providers to hostd"
+                      (and (listp (list-os-mounts sys))
+                           (= 1 (length (list-os-host-providers sys)))
+                           (= 1 (length (list-os-network-routes sys)))))
+               ;; Test offline hostd fallback to linux-host-backend for links
+               (let ((sys-fb (make-lilac-system-backend :init-backend nil
+                                                        :logd-backend nil
+                                                        :host-backend (make-hostd-backend :socket-path missing-sock))))
+                 (check "lilac-system-backend falls back to linux-host for links when hostd offline"
+                        (not (null (find "lo" (list-os-network-links sys-fb)
+                                         :key #'os-network-link-name :test #'string=)))))
+               ;; lilac-ctl CLI parser & execution (human + --sexp)
+               (let ((parsed (parse-ctl-args '("--sexp" "net" "links"))))
+                 (check "parse-ctl-args parses global --sexp and net subcommand"
+                        (and (getf parsed :sexp) (eq :net (getf parsed :command)))))
+               (let* ((out (make-string-output-stream)))
+                 (multiple-value-bind (res rc)
+                     (execute-ctl-command sys (parse-ctl-args '("--sexp" "net" "dns")) :stream out)
+                   (declare (ignore res))
+                   (let* ((*read-eval* nil)
+                          (form (read-from-string (get-output-stream-string out))))
+                     (check "lilac-ctl --sexp net dns emits valid readable s-expression plist"
+                            (and (zerop rc)
+                                 (equal '("8.8.8.8") (getf form :nameservers)))))))
+               (let* ((out (make-string-output-stream)))
+                 (multiple-value-bind (res rc)
+                     (execute-ctl-command sys (parse-ctl-args '("providers")) :stream out)
+                   (declare (ignore res))
+                   (check "lilac-ctl providers renders clean human table"
+                          (and (zerop rc)
+                               (search "NETWORK" (string-upcase (get-output-stream-string out)))))))
+               (let* ((out (make-string-output-stream)))
+                 (multiple-value-bind (res rc)
+                     (execute-ctl-command sys (parse-ctl-args '("bogus-cmd")) :stream out)
+                   (declare (ignore res))
+                   (check "lilac-ctl returns exit code 2 on unknown command"
+                          (= 2 rc)))))))
+      (when (hostd-server-running-p srv)
+        (setf (hostd-server-running-p srv) nil))
+      (when (and srv-thread (sb-thread:thread-alive-p srv-thread))
+        (ignore-errors (sb-thread:join-thread srv-thread)))
+      (ignore-errors (stop-hostd-server srv))
+      (when (probe-file hostd-sock) (ignore-errors (delete-file hostd-sock))))))
+
 ;; Unwind through all cleanup forms even under SBCL --non-interactive.
 (handler-case
     (let* ((directory (sb-posix:mkdtemp "cl-lblm-test-XXXXXX"))
@@ -909,10 +1110,13 @@
              (test-live-backend directory path)
              (test-wire-guards peer)
              (test-generation-wire wire)
-             (test-generation-files generations))
+             (test-generation-files generations)
+             (test-hostd-system-and-ctl directory))
         (when (probe-file path) (delete-file path))
         (when (probe-file peer) (delete-file peer))
         (when (probe-file wire) (delete-file wire))
+        (let ((rf (format nil "~A/resolv.conf" directory)))
+          (when (probe-file rf) (delete-file rf)))
         (when (probe-file generations)
           (sb-ext:delete-directory (format nil "~A/" generations) :recursive t))
         (sb-posix:rmdir directory)))

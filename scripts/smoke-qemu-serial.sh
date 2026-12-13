@@ -64,6 +64,7 @@ qemu-system-x86_64 \
   -smp 2 \
   -nographic \
   -no-reboot \
+  -nic user,model=virtio-net-pci \
   -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
   -drive "if=virtio,format=raw,file=$DISK_COPY" \
   -serial "file:$SERIAL_LOG" \
@@ -213,6 +214,45 @@ if [[ "$LOGD_RESTART_OK" -ne 1 ]]; then
   exit 1
 fi
 echo "[smoke] PASS: :LILAC-LOGD restarted cleanly while PID 1 stayed unaffected"
+
+# 4c. Verify consolidated :LILAC-HOSTD + live DHCP + lilac-ctl composite CLI
+HOSTD_OK=0
+for _ in $(seq 1 100); do
+  HOSTD_SVC="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :inspect-object :args (:kind :service :name :lilac-hostd))' | tr '\n' ' ')"
+  if grep -q ':STATE :RUNNING' <<<"$HOSTD_SVC" && grep -q ':READY-P T' <<<"$HOSTD_SVC"; then
+    HOSTD_OK=1
+    break
+  fi
+  sleep 0.2
+done
+if [[ "$HOSTD_OK" -ne 1 ]]; then
+  echo "[smoke] FAIL: :LILAC-HOSTD did not reach :RUNNING + :READY-P T!" >&2
+  "$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :recent-logs :args (:limit 40 :subsystem :lilac-hostd))' >&2 || true
+  exit 1
+fi
+echo "[smoke] PASS: :LILAC-HOSTD running and signaled ready via :notify-fd"
+
+"$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :start-service :args (:name :ctl-probe))' >/dev/null
+CTL_OK=0
+for _ in $(seq 1 50); do
+  CTL_LOGS="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :recent-logs :args (:limit 40 :subsystem :ctl-probe))' | tr '\n' ' ')"
+  if grep -q 'CTL_STATUS=' <<<"$CTL_LOGS" \
+     && grep -q '10\.0\.2\.15' <<<"$CTL_LOGS" \
+     && grep -q '10\.0\.2\.2' <<<"$CTL_LOGS" \
+     && grep -q '10\.0\.2\.3' <<<"$CTL_LOGS" \
+     && grep -q 'CTL_PROV=' <<<"$CTL_LOGS"; then
+    CTL_OK=1
+    break
+  fi
+  sleep 0.2
+done
+if [[ "$CTL_OK" -ne 1 ]]; then
+  echo "[smoke] FAIL: :CTL-PROBE did not observe live DHCP (10.0.2.15 / gw 10.0.2.2 / dns 10.0.2.3) via lilac-ctl!" >&2
+  "$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :recent-logs :args (:limit 40 :subsystem :ctl-probe))' >&2 || true
+  "$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :recent-logs :args (:limit 40 :subsystem :lilac-hostd))' >&2 || true
+  exit 1
+fi
+echo "[smoke] PASS: lilac-ctl + lilac-hostd verified live QEMU DHCP (10.0.2.15/24, gw 10.0.2.2, dns 10.0.2.3)"
 
 # 5. Clean poweroff via serial control bridge -> verify QEMU exits cleanly without kernel panic
 PWR_OUT="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" poweroff)"

@@ -35,6 +35,18 @@
  :autostart t
  :description "Coldplugs DRM/input devices before seatd and generix start")
 
+(:name :lilac-hostd
+ :command ("/usr/local/bin/lilac-hostd" "--serve" "--socket" "/run/lilac/hostd.sock")
+ :dependencies (:udev-trigger)
+ :wants (:lilac-logd)
+ :readiness :notify-fd
+ :readiness-timeout 25.0
+ :restart-policy :always
+ :max-restarts 5
+ :backoff-seconds 0.5
+ :autostart t
+ :description "Consolidated host daemon (pluggable Linux networking + future power/snapshot providers)")
+
 (:name :seatd
  :command ("/usr/bin/seatd" "-g" "seat")
  :dependencies (:udev-trigger)

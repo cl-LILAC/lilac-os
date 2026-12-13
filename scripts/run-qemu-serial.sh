@@ -66,6 +66,7 @@ exec qemu-system-x86_64 \
   -m "${RAM_MB}M" \
   -smp "$CPUS" \
   -nographic \
+  -nic user,model=virtio-net-pci \
   -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
   -drive "if=virtio,format=raw,file=$IMAGE_RAW" \
   -serial mon:stdio \

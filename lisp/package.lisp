@@ -18,6 +18,12 @@
    #:list-os-services
    #:list-os-mounts
    #:list-os-network-links
+   #:list-os-network-routes
+   #:os-network-dns
+   #:configure-os-network-link
+   #:request-os-network-dhcp
+   #:set-os-dns
+   #:list-os-host-providers
    #:list-os-logs
    #:query-os-logs
    #:submit-os-log
@@ -76,6 +82,26 @@
    #:os-network-link-operstate
    #:os-network-link-mac
    #:os-network-link-mtu
+   #:os-network-link-ipv4-addresses
+   #:os-network-link-ipv6-addresses
+   #:os-network-link-flags
+   #:os-network-route
+   #:os-network-route-destination
+   #:os-network-route-gateway
+   #:os-network-route-device
+   #:os-network-route-protocol
+   #:os-network-route-metric
+   #:os-network-route-scope
+   #:os-dns-config
+   #:os-dns-nameservers
+   #:os-dns-search-domains
+   #:os-dns-source
+   #:os-host-provider-info
+   #:os-host-provider-name
+   #:os-host-provider-domain
+   #:os-host-provider-capabilities
+   #:os-host-provider-healthy-p
+   #:os-host-provider-details
    #:os-log-record
    #:os-log-seq
    #:os-log-source
@@ -132,6 +158,53 @@
    #:find-foreign-guest
    #:list-foreign-guests
    #:clear-foreign-guests
+   ;; Consolidated lilac-hostd daemon, pluggable providers & client
+   #:*default-hostd-socket-path*
+   #:host-provider
+   #:provider-name
+   #:provider-domain
+   #:provider-capabilities
+   #:provider-start
+   #:provider-stop
+   #:provider-health
+   #:network-provider
+   #:provider-list-links
+   #:provider-list-routes
+   #:provider-get-dns
+   #:provider-link-up
+   #:provider-link-down
+   #:provider-run-dhcp
+   #:provider-set-dns
+   #:linux-network-provider
+   #:make-linux-network-provider
+   #:parse-ip-addr-output
+   #:parse-ip-route-output
+   #:parse-resolv-conf
+   #:valid-interface-name-p
+   #:hostd-server
+   #:hostd-server-running-p
+   #:make-hostd-server
+   #:register-host-provider
+   #:find-host-provider
+   #:list-registered-host-providers
+   #:start-hostd-server
+   #:stop-hostd-server
+   #:hostd-step
+   #:run-hostd
+   #:lilac-hostd-cli-main
+   #:hostd-backend
+   #:hostd-socket-path
+   #:make-hostd-backend
+   ;; Composite system backend & lilac-ctl CLI
+   #:lilac-system-backend
+   #:system-init-backend
+   #:system-logd-backend
+   #:system-host-backend
+   #:system-fallback-host-backend
+   #:make-lilac-system-backend
+   #:parse-ctl-args
+   #:execute-ctl-command
+   #:lilac-ctl-cli-main
    ;; Backends
    #:linux-host-backend
    #:make-linux-host-backend
