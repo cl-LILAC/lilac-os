@@ -23,4 +23,6 @@
        (:file "system")))
      (:file "logd")
      (:file "hostd")
-     (:file "ctl")))))
+     (:file "ctl")
+     (:file "install-spec")
+     (:file "install")))))

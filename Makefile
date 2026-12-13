@@ -5,9 +5,10 @@ GENERIX_DIR  ?= ../generix
 LOGD_BIN     := build/lilac-logd
 HOSTD_BIN    := build/lilac-hostd
 CTL_BIN      := build/lilac-ctl
+INSTALL_BIN  := build/lilac-install
 INITRD_IMG   := build/lilac-initrd.cpio.zst
 
-.PHONY: test build-logd build-hostd build-ctl build-bins build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop image boot-qemu clean
+.PHONY: test build-logd build-hostd build-ctl build-install build-bins build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial smoke-qemu-install stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop image boot-qemu clean
 
 test:
 	$(SBCL) --noinform --non-interactive --load tests/run-tests.lisp
@@ -45,7 +46,18 @@ build-ctl:
 		--eval '(sb-ext:save-lisp-and-die "$(CTL_BIN).tmp" :toplevel (function cl-lblm:lilac-ctl-cli-main) :executable t :compression (if (member :sb-core-compression *features*) t nil))'
 	mv -f "$(CTL_BIN).tmp" "$(CTL_BIN)"
 
-build-bins: build-logd build-hostd build-ctl
+build-install:
+	mkdir -p build
+	$(SBCL) --dynamic-space-size $(SBCL_HEAP_MB) --noinform --non-interactive \
+		--eval '(require :asdf)' \
+		--eval '(require :sb-posix)' \
+		--eval '(require :sb-bsd-sockets)' \
+		--eval '(asdf:load-asd (merge-pathnames "cl-lblm.asd" (truename ".")))' \
+		--eval '(asdf:load-system "cl-lblm")' \
+		--eval '(sb-ext:save-lisp-and-die "$(INSTALL_BIN).tmp" :toplevel (function cl-lblm:lilac-install-cli-main) :executable t :compression (if (member :sb-core-compression *features*) t nil))'
+	mv -f "$(INSTALL_BIN).tmp" "$(INSTALL_BIN)"
+
+build-bins: build-logd build-hostd build-ctl build-install
 
 check-image-tools:
 	@missing=0; \
@@ -85,6 +97,7 @@ stage-minimal: build-bins build-initrd
 	install -Dm755 $(LOGD_BIN) image/minimal/mkosi.extra/usr/local/bin/lilac-logd
 	install -Dm755 $(HOSTD_BIN) image/minimal/mkosi.extra/usr/local/bin/lilac-hostd
 	install -Dm755 $(CTL_BIN) image/minimal/mkosi.extra/usr/local/bin/lilac-ctl
+	install -Dm755 $(INSTALL_BIN) image/minimal/mkosi.extra/usr/local/bin/lilac-install
 
 image-minimal: check-image-tools stage-minimal
 	cd image/minimal && mkosi -f build
@@ -98,12 +111,16 @@ qemu-serial:
 smoke-qemu-serial:
 	./scripts/smoke-qemu-serial.sh
 
+smoke-qemu-install:
+	./scripts/smoke-qemu-install.sh
+
 stage-desktop: build-bins build-initrd
 	install -Dm755 $(LILAC_INIT)/build/cl-init image/desktop/mkosi.extra/usr/local/bin/cl-init
 	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/desktop/mkosi.extra/usr/local/libexec/lilac-spawn
 	install -Dm755 $(LOGD_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-logd
 	install -Dm755 $(HOSTD_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-hostd
 	install -Dm755 $(CTL_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-ctl
+	install -Dm755 $(INSTALL_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-install
 	rm -rf image/desktop/mkosi.extra/opt/generix
 	mkdir -p image/desktop/mkosi.extra/opt/generix/build image/desktop/mkosi.extra/opt/generix/scripts
 	cp -a $(GENERIX_DIR)/generix.asd $(GENERIX_DIR)/lisp $(GENERIX_DIR)/apps image/desktop/mkosi.extra/opt/generix/
@@ -138,11 +155,13 @@ clean:
 		image/minimal/mkosi.extra/usr/local/bin/lilac-logd \
 		image/minimal/mkosi.extra/usr/local/bin/lilac-hostd \
 		image/minimal/mkosi.extra/usr/local/bin/lilac-ctl \
+		image/minimal/mkosi.extra/usr/local/bin/lilac-install \
 		image/minimal/mkosi.extra/usr/local/libexec/lilac-spawn \
 		image/desktop/mkosi.output image/desktop/mkosi.cache image/desktop/mkosi.builddir \
 		image/desktop/mkosi.extra/usr/local/bin/cl-init \
 		image/desktop/mkosi.extra/usr/local/bin/lilac-logd \
 		image/desktop/mkosi.extra/usr/local/bin/lilac-hostd \
 		image/desktop/mkosi.extra/usr/local/bin/lilac-ctl \
+		image/desktop/mkosi.extra/usr/local/bin/lilac-install \
 		image/desktop/mkosi.extra/usr/local/libexec/lilac-spawn \
 		image/desktop/mkosi.extra/opt/generix

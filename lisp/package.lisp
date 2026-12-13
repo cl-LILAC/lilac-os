@@ -205,6 +205,17 @@
    #:parse-ctl-args
    #:execute-ctl-command
    #:lilac-ctl-cli-main
+   ;; Declarative install-spec & persistent btrfs installer (lilac-install)
+   #:install-spec-error
+   #:install-error
+   #:default-install-spec
+   #:read-install-spec
+   #:read-install-spec-string
+   #:validate-install-spec
+   #:plan-install
+   #:render-install-plan
+   #:apply-install-plan
+   #:lilac-install-cli-main
    ;; Backends
    #:linux-host-backend
    #:make-linux-host-backend

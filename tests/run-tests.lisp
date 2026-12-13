@@ -1095,6 +1095,53 @@
       (ignore-errors (stop-hostd-server srv))
       (when (probe-file hostd-sock) (ignore-errors (delete-file hostd-sock))))))
 
+;; 9. Declarative install-spec.sexp validator, planner, and dry-run checks.
+(defun test-install-spec-and-planner ()
+  (let* ((spec (default-install-spec :disk "/dev/vdb" :hostname "lilac-box" :profile :desktop))
+         (text (with-standard-io-syntax
+                 (let ((*print-pretty* t) (*package* (find-package :cl-lblm)))
+                   (format nil "; Comment allowed~%~S~%" spec))))
+         (parsed (read-install-spec-string text)))
+    (check "read-install-spec-string roundtrips default v1 spec with comments"
+           (and (eql 1 (getf parsed :version))
+                (string= "/dev/vdb" (getf (getf parsed :target) :disk))
+                (eq :btrfs (getf (getf parsed :storage) :filesystem))))
+    (check "read-install-spec-string rejects #.(...) read-eval injection and #1= cycles"
+           (and (signals install-spec-error (read-install-spec-string "(:version #.(+ 1 0))"))
+                (signals install-spec-error (read-install-spec-string "#1=(:version 1 . #1#)"))))
+    (check "validate-install-spec rejects plaintext :password in :users"
+           (let ((bad (copy-tree spec)))
+             (setf (getf bad :users)
+                   '((:name "alice" :uid 1000 :groups ("wheel") :shell "/bin/sh"
+                      :password "secret" :auth (:method :dev-autologin))))
+             (signals install-spec-error (validate-install-spec bad))))
+    (check "validate-install-spec requires 4-way btrfs subvolume split"
+           (let ((bad (copy-tree spec)))
+             (setf (getf (getf bad :storage) :subvolumes)
+                   '((:name "@root" :mount "/" :snapshot-with :os)))
+             (signals install-spec-error (validate-install-spec bad))))
+    (check "plan-install refuses to target a disk with mounted partitions"
+           (signals install-error
+                    (plan-install spec :mounted-sources '("/dev/vdb2" "/dev/vda1"))))
+    (let ((plan (plan-install (default-install-spec :disk "/dev/nvme0n1" :hostname "reform-box")
+                              :esp-partuuid "11111111-2222-4333-8444-555555555555"
+                              :root-partuuid "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+                              :kernel-version "7.3.8-arch1-1"
+                              :mounted-sources '("/dev/nvme0n10p1" "/dev/vda2"))))
+      (check "plan-install computes nvme partitions, sfdisk GPT, fstab, and systemd-boot entry"
+             (and (string= "/dev/nvme0n1p1" (getf plan :esp-dev))
+                  (string= "/dev/nvme0n1p2" (getf plan :root-dev))
+                  (search "4F68BCE3-E8CD-4DB1-96E7-FBCAF984B709" (getf plan :sfdisk-script))
+                  (search "subvol=@lilac-generations" (getf plan :fstab-text))
+                  (search "root=PARTUUID=aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" (getf plan :boot-entry-text))
+                  (search "rootfstype=btrfs" (getf plan :boot-entry-text))))
+      (let* ((out (make-string-output-stream))
+             (res (apply-install-plan plan :dry-run t :stream out)))
+        (check "apply-install-plan :dry-run renders plan without touching disks"
+               (and (getf res :ok)
+                    (getf res :dry-run)
+                    (search "/dev/nvme0n1" (get-output-stream-string out))))))))
+
 ;; Unwind through all cleanup forms even under SBCL --non-interactive.
 (handler-case
     (let* ((directory (sb-posix:mkdtemp "cl-lblm-test-XXXXXX"))
@@ -1111,7 +1158,8 @@
              (test-wire-guards peer)
              (test-generation-wire wire)
              (test-generation-files generations)
-             (test-hostd-system-and-ctl directory))
+             (test-hostd-system-and-ctl directory)
+             (test-install-spec-and-planner))
         (when (probe-file path) (delete-file path))
         (when (probe-file peer) (delete-file peer))
         (when (probe-file wire) (delete-file wire))

@@ -6,11 +6,13 @@ image/minimal/mkosi.extra/usr/local/bin/cl-init
 image/minimal/mkosi.extra/usr/local/bin/lilac-logd
 image/minimal/mkosi.extra/usr/local/bin/lilac-hostd
 image/minimal/mkosi.extra/usr/local/bin/lilac-ctl
+image/minimal/mkosi.extra/usr/local/bin/lilac-install
 image/minimal/mkosi.extra/usr/local/libexec/lilac-spawn
 image/desktop/mkosi.extra/usr/local/bin/cl-init
 image/desktop/mkosi.extra/usr/local/bin/lilac-logd
 image/desktop/mkosi.extra/usr/local/bin/lilac-hostd
 image/desktop/mkosi.extra/usr/local/bin/lilac-ctl
+image/desktop/mkosi.extra/usr/local/bin/lilac-install
 image/desktop/mkosi.extra/usr/local/libexec/lilac-spawn
 image/desktop/mkosi.extra/opt/generix/
 *.fasl

@@ -67,6 +67,14 @@ Records settled decisions, active proposals with explicit trade-offs, known trap
   - `:workspace` — `bwrap` with explicit project/media/GPU/audio grants
   - `:passthrough` — **no `bwrap` namespace cage**; runs directly with cgroup2 tracking, structured log capture, and optional RT scheduling grants (`:rt-audio t`) for Steam/Proton, DAWs, and trusted heavy native tools.
 
+### ADR-009: Pure-Data `install-spec.sexp` & Deterministic Two-Phase Installer (`lilac-install`)
+- **Status:** Agreed (2026-12-13); implementing v1 now.
+- **Decision:**
+  - Installation is driven by a **strictly pure-data** `install-spec.sexp` (`:version 1`, parsed with `*read-eval* nil`, never `eval`'d as root before disk ops) covering `:target`, `:storage` (`btrfs` + 4-way subvolume split `@root`, `@home`, `@var-log`, `@lilac-generations` at `/var/lib/lilac`), `:boot` (`:uefi` + `lilac-initrd`), `:source` (`:live-rootfs` offline clone in v1), `:system`, `:users` (no plaintext passwords), and `:network`.
+  - **Two-phase engine (`plan-install` → `apply-install-plan`):** Planning is 100% pure, dry-runnable, and unit-testable with hard safety guards (refuses disks holding `/` or any mounted partition). Interactive CLI/TUI or future Generix wizards only edit & preview the spec.
+  - **v1 scope discipline:** Dedicated-disk `:gpt-fresh` + unencrypted `btrfs` first; defer LUKS2 and dual-boot partition resizing until persistent `btrfs` install + Gear-2 rollback are proven in two-disk QEMU tests.
+  - **Persistent boot support in `lilac-init`:** `parse-mount-options` (separating VFS flags like `noatime` from fs-specific `subvol=@root,compress=zstd:1`) and `mount-fstab` run in PID 1 before supervised daemons start.
+
 ---
 
 ## Active Proposals & Open Design Topics
