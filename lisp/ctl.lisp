@@ -1321,53 +1321,58 @@ output to STREAM. Returns (values structured-result exit-code)."
 (defun lilac-ctl-cli-main ()
   "Executable toplevel for build/lilac-ctl (also serves poweroff/reboot/halt/shutdown symlinks)."
   (sb-ext:disable-debugger)
-  (let* ((prog-name (%ctl-argv0-basename (first sb-ext:*posix-argv*)))
-         (effective-args (%ctl-translate-power-alias prog-name (rest sb-ext:*posix-argv*)))
-         (parsed (parse-ctl-args effective-args))
-         (cmd (getf parsed :command))
-         (sexp (getf parsed :sexp)))
-    (cond
-      ((eq cmd :help)
-       (if sexp
-           (%ctl-write-sexp (list :ok t :help t) *standard-output*)
-           (%ctl-print-usage *standard-output*))
-       (finish-output *standard-output*)
-       (sb-ext:exit :code 0))
-      ((eq cmd :error)
-       (if sexp
-           (%ctl-write-sexp (list :ok nil :error (getf parsed :error)) *error-output*)
-           (format *error-output* "lilac-ctl: ~A~%Run 'lilac-ctl --help' for usage.~%"
-                   (getf parsed :error)))
-       (finish-output *error-output*)
-       (sb-ext:exit :code 2))
-      (t
-       (handler-case
-           (let ((backend (make-lilac-system-backend
-                           :init-socket-path (getf parsed :init-sock)
-                           :logd-socket-path (getf parsed :logd-sock)
-                           :hostd-socket-path (getf parsed :hostd-sock))))
-             (multiple-value-bind (_result code)
-                 (execute-ctl-command backend parsed :stream *standard-output*)
-               (declare (ignore _result))
-               (finish-output *standard-output*)
-               (sb-ext:exit :code (or code 0))))
-         (os-backend-error (c)
+  (handler-case
+      (let* ((prog-name (%ctl-argv0-basename (first sb-ext:*posix-argv*)))
+             (effective-args (%ctl-translate-power-alias prog-name (rest sb-ext:*posix-argv*)))
+             (parsed (parse-ctl-args effective-args))
+             (cmd (getf parsed :command))
+             (sexp (getf parsed :sexp)))
+        (cond
+          ((eq cmd :help)
            (if sexp
-               (%ctl-write-sexp
-                (list :ok nil
-                      :error (list :backend (and (os-error-backend c)
-                                                 (backend-name (os-error-backend c)))
-                                   :operation (os-error-operation c)
-                                   :type (os-error-type c)
-                                   :message (os-error-message c)
-                                   :restarts (os-error-restarts c)))
-                *error-output*)
-               (format *error-output* "lilac-ctl: ~A~%" c))
-           (finish-output *error-output*)
-           (sb-ext:exit :code 1))
-         (error (c)
+               (%ctl-write-sexp (list :ok t :help t) *standard-output*)
+               (%ctl-print-usage *standard-output*))
+           (finish-output *standard-output*)
+           (sb-ext:exit :code 0))
+          ((eq cmd :error)
            (if sexp
-               (%ctl-write-sexp (list :ok nil :error (princ-to-string c)) *error-output*)
-               (format *error-output* "lilac-ctl: ~A~%" c))
+               (%ctl-write-sexp (list :ok nil :error (getf parsed :error)) *error-output*)
+               (format *error-output* "lilac-ctl: ~A~%Run 'lilac-ctl --help' for usage.~%"
+                       (getf parsed :error)))
            (finish-output *error-output*)
-           (sb-ext:exit :code 1)))))))
+           (sb-ext:exit :code 2))
+          (t
+           (handler-case
+               (let ((backend (make-lilac-system-backend
+                               :init-socket-path (getf parsed :init-sock)
+                               :logd-socket-path (getf parsed :logd-sock)
+                               :hostd-socket-path (getf parsed :hostd-sock))))
+                 (multiple-value-bind (_result code)
+                     (execute-ctl-command backend parsed :stream *standard-output*)
+                   (declare (ignore _result))
+                   (finish-output *standard-output*)
+                   (sb-ext:exit :code (or code 0))))
+             (sb-int:broken-pipe ()
+               (sb-ext:exit :code 0))
+             (os-backend-error (c)
+               (if sexp
+                   (%ctl-write-sexp
+                    (list :ok nil
+                          :error (list :backend (and (os-error-backend c)
+                                                     (backend-name (os-error-backend c)))
+                                       :operation (os-error-operation c)
+                                       :type (os-error-type c)
+                                       :message (os-error-message c)
+                                       :restarts (os-error-restarts c)))
+                    *error-output*)
+                   (format *error-output* "lilac-ctl: ~A~%" c))
+               (finish-output *error-output*)
+               (sb-ext:exit :code 1))
+             (error (c)
+               (if sexp
+                   (%ctl-write-sexp (list :ok nil :error (princ-to-string c)) *error-output*)
+                   (format *error-output* "lilac-ctl: ~A~%" c))
+               (finish-output *error-output*)
+               (sb-ext:exit :code 1))))))
+    (sb-int:broken-pipe ()
+      (sb-ext:exit :code 0))))
