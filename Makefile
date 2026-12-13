@@ -21,7 +21,7 @@ build-logd:
 		--eval '(require :sb-bsd-sockets)' \
 		--eval '(asdf:load-asd (merge-pathnames "cl-lblm.asd" (truename ".")))' \
 		--eval '(asdf:load-system "cl-lblm")' \
-		--eval '(sb-ext:save-lisp-and-die "$(LOGD_BIN).tmp" :toplevel (function cl-lblm:lilac-logd-cli-main) :executable t :compression (if (member :sb-core-compression *features*) t nil))'
+		--eval '(sb-ext:save-lisp-and-die "$(LOGD_BIN).tmp" :toplevel (function cl-lblm:lilac-logd-cli-main) :executable t :save-runtime-options t :compression (if (member :sb-core-compression *features*) t nil))'
 	mv -f "$(LOGD_BIN).tmp" "$(LOGD_BIN)"
 
 build-hostd:
@@ -32,7 +32,7 @@ build-hostd:
 		--eval '(require :sb-bsd-sockets)' \
 		--eval '(asdf:load-asd (merge-pathnames "cl-lblm.asd" (truename ".")))' \
 		--eval '(asdf:load-system "cl-lblm")' \
-		--eval '(sb-ext:save-lisp-and-die "$(HOSTD_BIN).tmp" :toplevel (function cl-lblm:lilac-hostd-cli-main) :executable t :compression (if (member :sb-core-compression *features*) t nil))'
+		--eval '(sb-ext:save-lisp-and-die "$(HOSTD_BIN).tmp" :toplevel (function cl-lblm:lilac-hostd-cli-main) :executable t :save-runtime-options t :compression (if (member :sb-core-compression *features*) t nil))'
 	mv -f "$(HOSTD_BIN).tmp" "$(HOSTD_BIN)"
 
 build-ctl:
@@ -43,7 +43,7 @@ build-ctl:
 		--eval '(require :sb-bsd-sockets)' \
 		--eval '(asdf:load-asd (merge-pathnames "cl-lblm.asd" (truename ".")))' \
 		--eval '(asdf:load-system "cl-lblm")' \
-		--eval '(sb-ext:save-lisp-and-die "$(CTL_BIN).tmp" :toplevel (function cl-lblm:lilac-ctl-cli-main) :executable t :compression (if (member :sb-core-compression *features*) t nil))'
+		--eval '(sb-ext:save-lisp-and-die "$(CTL_BIN).tmp" :toplevel (function cl-lblm:lilac-ctl-cli-main) :executable t :save-runtime-options t :compression (if (member :sb-core-compression *features*) t nil))'
 	mv -f "$(CTL_BIN).tmp" "$(CTL_BIN)"
 
 build-install:
@@ -54,7 +54,7 @@ build-install:
 		--eval '(require :sb-bsd-sockets)' \
 		--eval '(asdf:load-asd (merge-pathnames "cl-lblm.asd" (truename ".")))' \
 		--eval '(asdf:load-system "cl-lblm")' \
-		--eval '(sb-ext:save-lisp-and-die "$(INSTALL_BIN).tmp" :toplevel (function cl-lblm:lilac-install-cli-main) :executable t :compression (if (member :sb-core-compression *features*) t nil))'
+		--eval '(sb-ext:save-lisp-and-die "$(INSTALL_BIN).tmp" :toplevel (function cl-lblm:lilac-install-cli-main) :executable t :save-runtime-options t :compression (if (member :sb-core-compression *features*) t nil))'
 	mv -f "$(INSTALL_BIN).tmp" "$(INSTALL_BIN)"
 
 build-bins: build-logd build-hostd build-ctl build-install
@@ -98,6 +98,10 @@ stage-minimal: build-bins build-initrd
 	install -Dm755 $(HOSTD_BIN) image/minimal/mkosi.extra/usr/local/bin/lilac-hostd
 	install -Dm755 $(CTL_BIN) image/minimal/mkosi.extra/usr/local/bin/lilac-ctl
 	install -Dm755 $(INSTALL_BIN) image/minimal/mkosi.extra/usr/local/bin/lilac-install
+	ln -sf lilac-ctl image/minimal/mkosi.extra/usr/local/bin/poweroff
+	ln -sf lilac-ctl image/minimal/mkosi.extra/usr/local/bin/reboot
+	ln -sf lilac-ctl image/minimal/mkosi.extra/usr/local/bin/halt
+	ln -sf lilac-ctl image/minimal/mkosi.extra/usr/local/bin/shutdown
 
 image-minimal: check-image-tools stage-minimal
 	cd image/minimal && mkosi -f build
@@ -121,6 +125,10 @@ stage-desktop: build-bins build-initrd
 	install -Dm755 $(HOSTD_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-hostd
 	install -Dm755 $(CTL_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-ctl
 	install -Dm755 $(INSTALL_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-install
+	ln -sf lilac-ctl image/desktop/mkosi.extra/usr/local/bin/poweroff
+	ln -sf lilac-ctl image/desktop/mkosi.extra/usr/local/bin/reboot
+	ln -sf lilac-ctl image/desktop/mkosi.extra/usr/local/bin/halt
+	ln -sf lilac-ctl image/desktop/mkosi.extra/usr/local/bin/shutdown
 	rm -rf image/desktop/mkosi.extra/opt/generix
 	mkdir -p image/desktop/mkosi.extra/opt/generix/build image/desktop/mkosi.extra/opt/generix/scripts
 	cp -a $(GENERIX_DIR)/generix.asd $(GENERIX_DIR)/lisp $(GENERIX_DIR)/apps image/desktop/mkosi.extra/opt/generix/
@@ -156,6 +164,10 @@ clean:
 		image/minimal/mkosi.extra/usr/local/bin/lilac-hostd \
 		image/minimal/mkosi.extra/usr/local/bin/lilac-ctl \
 		image/minimal/mkosi.extra/usr/local/bin/lilac-install \
+		image/minimal/mkosi.extra/usr/local/bin/poweroff \
+		image/minimal/mkosi.extra/usr/local/bin/reboot \
+		image/minimal/mkosi.extra/usr/local/bin/halt \
+		image/minimal/mkosi.extra/usr/local/bin/shutdown \
 		image/minimal/mkosi.extra/usr/local/libexec/lilac-spawn \
 		image/desktop/mkosi.output image/desktop/mkosi.cache image/desktop/mkosi.builddir \
 		image/desktop/mkosi.extra/usr/local/bin/cl-init \
@@ -163,5 +175,9 @@ clean:
 		image/desktop/mkosi.extra/usr/local/bin/lilac-hostd \
 		image/desktop/mkosi.extra/usr/local/bin/lilac-ctl \
 		image/desktop/mkosi.extra/usr/local/bin/lilac-install \
+		image/desktop/mkosi.extra/usr/local/bin/poweroff \
+		image/desktop/mkosi.extra/usr/local/bin/reboot \
+		image/desktop/mkosi.extra/usr/local/bin/halt \
+		image/desktop/mkosi.extra/usr/local/bin/shutdown \
 		image/desktop/mkosi.extra/usr/local/libexec/lilac-spawn \
 		image/desktop/mkosi.extra/opt/generix

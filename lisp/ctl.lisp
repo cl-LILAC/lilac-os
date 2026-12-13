@@ -1288,10 +1288,42 @@ output to STREAM. Returns (values structured-result exit-code)."
 ;;; Standalone CLI entrypoint (build/lilac-ctl)
 ;;; ---------------------------------------------------------------------------
 
+(defun %ctl-argv0-basename (argv0)
+  (when (stringp argv0)
+    (let ((slash (position #\/ argv0 :from-end t)))
+      (string-downcase (if slash (subseq argv0 (1+ slash)) argv0)))))
+
+(defun %ctl-translate-power-alias (prog-name args)
+  "Translate POSIX poweroff/reboot/halt/shutdown symlinks into lilac-ctl argv."
+  (cond
+    ((member prog-name '("poweroff" "reboot" "halt") :test #'string=)
+     (if (or (member "-h" args :test #'string=)
+             (member "--help" args :test #'string=))
+         '("--help")
+         (list "power" prog-name)))
+    ((string= prog-name "shutdown")
+     (cond
+       ((or (member "-h" args :test #'string=)
+            (member "--help" args :test #'string=))
+        ;; Note: `shutdown -h now` means halt/poweroff on POSIX, while `shutdown --help` shows help.
+        (if (member "--help" args :test #'string=)
+            '("--help")
+            '("power" "poweroff")))
+       ((or (member "-r" args :test #'string=)
+            (member "--reboot" args :test #'string=))
+        '("power" "reboot"))
+       ((member "-H" args :test #'string=)
+        '("power" "halt"))
+       (t
+        '("power" "poweroff"))))
+    (t args)))
+
 (defun lilac-ctl-cli-main ()
-  "Executable toplevel for build/lilac-ctl."
+  "Executable toplevel for build/lilac-ctl (also serves poweroff/reboot/halt/shutdown symlinks)."
   (sb-ext:disable-debugger)
-  (let* ((parsed (parse-ctl-args (rest sb-ext:*posix-argv*)))
+  (let* ((prog-name (%ctl-argv0-basename (first sb-ext:*posix-argv*)))
+         (effective-args (%ctl-translate-power-alias prog-name (rest sb-ext:*posix-argv*)))
+         (parsed (parse-ctl-args effective-args))
          (cmd (getf parsed :command))
          (sexp (getf parsed :sexp)))
     (cond
