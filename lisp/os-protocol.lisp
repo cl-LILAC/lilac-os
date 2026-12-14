@@ -173,6 +173,29 @@
     (declare (ignore node-id runtime-dir))
     (%unsupported backend :audio-set-default)))
 
+(defgeneric get-os-auth-status (backend)
+  (:documentation "Return a plist describing caller identity and auth ticket status.")
+  (:method ((backend os-backend))
+    (%unsupported backend :auth-status)))
+
+(defgeneric authenticate-os-user (backend password &key ttl)
+  (:documentation "Verify caller's password via PAM helper and grant a monotonic auth ticket.")
+  (:method ((backend os-backend) password &key ttl)
+    (declare (ignore password ttl))
+    (%unsupported backend :auth-verify)))
+
+(defgeneric revoke-os-auth (backend)
+  (:documentation "Revoke caller's active auth ticket on BACKEND.")
+  (:method ((backend os-backend))
+    (%unsupported backend :auth-revoke)))
+
+(defgeneric exec-os-privileged (backend command &key working-dir env)
+  (:documentation "Execute COMMAND (list of strings, no shell) with root privilege via BACKEND.
+Returns a plist (:EXIT-CODE int :STDOUT string :STDERR string).")
+  (:method ((backend os-backend) command &key working-dir env)
+    (declare (ignore command working-dir env))
+    (%unsupported backend :exec-privileged)))
+
 (defgeneric list-os-logs (backend &key limit subsystem)
   (:documentation "Return list of OS-LOG-RECORD objects.")
   (:method ((backend os-backend) &key limit subsystem)

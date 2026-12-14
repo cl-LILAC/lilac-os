@@ -20,6 +20,9 @@
 
 (defclass %hostd-client ()
   ((socket   :initarg :socket   :reader   %hostd-client-socket)
+   (peer-pid :initarg :peer-pid :reader   %hostd-client-peer-pid :initform nil)
+   (peer-uid :initarg :peer-uid :reader   %hostd-client-peer-uid :initform nil)
+   (peer-gid :initarg :peer-gid :reader   %hostd-client-peer-gid :initform nil)
    (buffer   :initarg :buffer   :accessor %hostd-client-buffer
              :initform (make-array 256 :element-type '(unsigned-byte 8)
                                    :adjustable t :fill-pointer 0))
@@ -28,6 +31,28 @@
 (defclass hostd-server ()
   ((socket-path        :initarg :socket-path        :reader   hostd-server-socket-path
                        :initform *default-hostd-socket-path*)
+   (policy-path        :initarg :policy-path        :reader   hostd-server-policy-path
+                       :initform *default-hostd-policy-path*)
+   (policy-rules       :initarg :policy-rules       :accessor hostd-server-policy-rules
+                       :initform nil)
+   (ticket-store       :initarg :ticket-store       :reader   hostd-server-ticket-store
+                       :initform (make-auth-ticket-store))
+   (auth-helper        :initarg :auth-helper        :reader   hostd-server-auth-helper
+                       :initform *default-auth-helper-path*)
+   (pam-service        :initarg :pam-service        :reader   hostd-server-pam-service
+                       :initform *default-pam-service*)
+   (passwd-path        :initarg :passwd-path        :reader   hostd-server-passwd-path
+                       :initform "/etc/passwd")
+   (group-path         :initarg :group-path         :reader   hostd-server-group-path
+                       :initform "/etc/group")
+   (spawn-helper       :initarg :spawn-helper       :reader   hostd-server-spawn-helper
+                       :initform "/usr/local/libexec/lilac-spawn")
+   (logd-socket-path   :initarg :logd-socket-path   :reader   hostd-server-logd-socket-path
+                       :initform *default-logd-socket-path*)
+   (enforce-policy-p   :initarg :enforce-policy-p   :accessor hostd-server-enforce-policy-p
+                       :initform t)
+   (owner-is-admin-p   :initarg :owner-is-admin-p   :accessor hostd-server-owner-is-admin-p
+                       :initform (/= (sb-posix:geteuid) 0))
    (providers          :accessor %hostd-providers          :initform nil)
    (listen-socket      :accessor %hostd-listen-socket      :initform nil)
    (clients            :accessor %hostd-clients            :initform nil)
@@ -69,12 +94,40 @@
                             (network-config-path "/etc/lilac/network.sexp")
                             (os-generations-dir "/var/lib/lilac/os-generations")
                             (auto-dhcp t)
-                            (dhcp-timeout 15))
+                            (dhcp-timeout 15)
+                            (policy-path *default-hostd-policy-path*)
+                            (policy-rules nil policy-rules-supplied-p)
+                            (ticket-store nil)
+                            (auth-helper *default-auth-helper-path*)
+                            (pam-service *default-pam-service*)
+                            (passwd-path "/etc/passwd")
+                            (group-path "/etc/group")
+                            (spawn-helper "/usr/local/libexec/lilac-spawn")
+                            (logd-socket-path *default-logd-socket-path*)
+                            (enforce-policy-p t)
+                            (owner-is-admin-p (/= (sb-posix:geteuid) 0)))
   "Construct a HOSTD-SERVER. Unless :PROVIDERS is explicitly supplied, registers
 default LINUX-NETWORK-PROVIDER, BTRFS-SNAPSHOT-PROVIDER, LINUX-POWER-PROVIDER,
 and LINUX-AUDIO-PROVIDER instances."
   (check-type socket-path string)
-  (let ((srv (make-instance 'hostd-server :socket-path socket-path)))
+  (let* ((rules (if policy-rules-supplied-p
+                    (%validate-policy-rules policy-rules)
+                    (if policy-path
+                        (load-hostd-policy :path policy-path :if-does-not-exist :default)
+                        (copy-tree *default-hostd-policy*))))
+         (srv (make-instance 'hostd-server
+                             :socket-path socket-path
+                             :policy-path policy-path
+                             :policy-rules rules
+                             :ticket-store (or ticket-store (make-auth-ticket-store))
+                             :auth-helper auth-helper
+                             :pam-service pam-service
+                             :passwd-path passwd-path
+                             :group-path group-path
+                             :spawn-helper spawn-helper
+                             :logd-socket-path logd-socket-path
+                             :enforce-policy-p (and enforce-policy-p t)
+                             :owner-is-admin-p (and owner-is-admin-p t))))
     (if providers-supplied-p
         (dolist (p providers)
           (register-host-provider srv p))
@@ -325,12 +378,234 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
 (defun %hostd-plist-key-present-p (plist key)
   (loop for (field) on plist by #'cddr thereis (eq field key)))
 
-(defun %dispatch-hostd-request (srv req)
+;;; ---------------------------------------------------------------------------
+;;; Peer Resolution, Policy Gate & Privileged Command Execution (ADR-011)
+;;; ---------------------------------------------------------------------------
+
+(defparameter *hostd-readonly-ops*
+  '(:ping :list-providers :net-links :net-routes :net-dns :net-status
+    :os-list :power-status :audio-status
+    :auth-status :auth-verify :auth-revoke))
+
+(defparameter *hostd-exec-max-stdout-bytes* 16384)
+(defparameter *hostd-exec-max-stderr-bytes* 8192)
+
+(defparameter *hostd-default-root-env*
+  '("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    "HOME=/root"
+    "USER=root"
+    "LANG=C.UTF-8"))
+
+(defparameter *hostd-blocked-env-keys*
+  '("LD_PRELOAD" "LD_LIBRARY_PATH" "LD_AUDIT" "LD_DEBUG" "LD_DYNAMIC_WEAK"
+    "GCONV_PATH" "GETCONF_DIR" "HOSTALIASES" "LOCALDOMAIN" "LOCPATH"
+    "MALLOC_TRACE" "NIS_PATH" "NLSPATH" "RESOLV_HOST_CONF" "RES_OPTIONS"
+    "TMPDIR" "TZDIR" "BASH_ENV" "ENV" "IFS" "CDPATH" "GLOBIGNORE"
+    "PATH" "HOME" "USER"))
+
+(defun %hostd-resolve-client-peer (srv conn)
+  "Resolve actual peer-info from CONN's SO_PEERCRED and policy-evaluation peer-info.
+Returns (values actual-peer policy-peer)."
+  (let* ((pid (and conn (%hostd-client-peer-pid conn)))
+         (uid (and conn (%hostd-client-peer-uid conn)))
+         (gid (and conn (%hostd-client-peer-gid conn))))
+    (multiple-value-bind (user primary-gid groups)
+        (if (and (integerp uid) (>= uid 0))
+            (resolve-uid-info uid
+                              :passwd-path (hostd-server-passwd-path srv)
+                              :group-path (hostd-server-group-path srv))
+            (values nil nil nil))
+      (let* ((actual (list :pid pid
+                           :uid uid
+                           :gid (or gid primary-gid)
+                           :user user
+                           :groups groups))
+             (owner-admin (and (hostd-server-owner-is-admin-p srv)
+                               (/= (sb-posix:geteuid) 0)
+                               (eql uid (sb-posix:geteuid))))
+             (policy-peer (if owner-admin
+                              (list :pid pid
+                                    :uid 0
+                                    :gid 0
+                                    :user (or user "root")
+                                    :groups (if (member "wheel" groups :test #'string=)
+                                                groups
+                                                (cons "wheel" groups)))
+                              actual)))
+        (values actual policy-peer)))))
+
+(defun %hostd-default-ticket-ttl (srv policy-peer)
+  (dolist (rule (hostd-server-policy-rules srv) 300)
+    (when (and (eq (getf rule :action) :auth-required)
+               (%policy-match-peer-p (getf rule :match) policy-peer)
+               (integerp (getf rule :ticket-ttl)))
+      (return (getf rule :ticket-ttl)))))
+
+(defun %hostd-valid-exec-command-p (command)
+  (and (consp command)
+       (%string-list-p command)
+       (> (length (first command)) 0)
+       (every (lambda (arg)
+                (and (not (find #\Nul arg))))
+              command)))
+
+(defun %hostd-valid-working-dir-p (dir)
+  (or (null dir)
+      (and (stringp dir)
+           (> (length dir) 0)
+           (char= (char dir 0) #\/)
+           (not (find #\Nul dir))
+           (not (find #\Newline dir))
+           (not (find #\Return dir)))))
+
+(defun %hostd-valid-exec-env-entry-p (entry)
+  (and (stringp entry)
+       (> (length entry) 1)
+       (not (find #\Nul entry))
+       (not (find #\Newline entry))
+       (not (find #\Return entry))
+       (let ((eq-pos (position #\= entry)))
+         (and eq-pos
+              (> eq-pos 0)
+              (let ((key (subseq entry 0 eq-pos)))
+                (and (every (lambda (ch)
+                              (or (alpha-char-p ch) (digit-char-p ch) (char= ch #\_)))
+                            key)
+                     (not (digit-char-p (char key 0)))
+                     (not (member key *hostd-blocked-env-keys* :test #'string-equal))))))))
+
+(defun %hostd-resolve-exec-binary (program)
+  (cond
+    ((char= (char program 0) #\/)
+     (when (and (probe-file program)
+                (ignore-errors (zerop (sb-posix:access program sb-posix:x-ok))))
+       program))
+    ((find #\/ program)
+     nil)
+    (t
+     (dolist (dir '("/usr/local/sbin" "/usr/local/bin" "/usr/sbin" "/usr/bin" "/sbin" "/bin") nil)
+       (let ((cand (concatenate 'string dir "/" program)))
+         (when (and (probe-file cand)
+                    (ignore-errors (zerop (sb-posix:access cand sb-posix:x-ok))))
+           (return cand)))))))
+
+(defun %hostd-truncate-string (str max-bytes)
+  (if (<= (length str) max-bytes)
+      str
+      (subseq str 0 max-bytes)))
+
+(defun %hostd-split-newlines (str)
+  (let ((lines nil)
+        (start 0)
+        (len (length str)))
+    (loop for i from 0 below len do
+      (when (char= (char str i) #\Newline)
+        (push (subseq str start i) lines)
+        (setf start (1+ i))))
+    (push (subseq str start len) lines)
+    (nreverse lines)))
+
+(defun %hostd-run-privileged-command (srv peer-info command working-dir extra-env)
+  (let ((exe (%hostd-resolve-exec-binary (first command))))
+    (unless exe
+      (error "Command not found or not executable: ~A" (first command)))
+    (when (and working-dir (not (probe-file working-dir)))
+      (error "Working directory does not exist: ~A" working-dir))
+    (let* ((clean-env (append *hostd-default-root-env* extra-env))
+           (spawn (hostd-server-spawn-helper srv))
+           (use-spawn (and (stringp spawn)
+                           (> (length spawn) 0)
+                           (probe-file spawn)
+                           (ignore-errors (zerop (sb-posix:access spawn sb-posix:x-ok)))))
+           (out (make-string-output-stream))
+           (err (make-string-output-stream))
+           (proc
+             (if use-spawn
+                 (let ((spawn-args (list "--null-stdin" "--clear-env")))
+                   (when working-dir
+                     (setf spawn-args (append spawn-args (list "--chdir" working-dir))))
+                   (dolist (kv clean-env)
+                     (setf spawn-args (append spawn-args (list "--env" kv))))
+                   (setf spawn-args (append spawn-args (list "--" exe) (rest command)))
+                   (sb-ext:run-program spawn spawn-args
+                                       :input nil
+                                       :output out
+                                       :error err
+                                       :search nil
+                                       :wait t))
+                 (sb-ext:run-program exe (rest command)
+                                     :input nil
+                                     :output out
+                                     :error err
+                                     :environment clean-env
+                                     :directory (when working-dir
+                                                  (sb-ext:parse-native-namestring
+                                                   working-dir nil *default-pathname-defaults*
+                                                   :as-directory t))
+                                     :search nil
+                                     :wait t)))
+           (exit-code (sb-ext:process-exit-code proc))
+           (raw-out (%hostd-truncate-string (get-output-stream-string out)
+                                            *hostd-exec-max-stdout-bytes*))
+           (raw-err (%hostd-truncate-string (get-output-stream-string err)
+                                            *hostd-exec-max-stderr-bytes*)))
+      (audit-policy-event :exec-privileged peer-info :exec-privileged
+                          :details (list :command command
+                                         :working-dir working-dir
+                                         :exit-code exit-code)
+                          :logd-socket-path (hostd-server-logd-socket-path srv))
+      (let ((res (list :exit-code exit-code
+                       :stdout raw-out
+                       :stderr raw-err)))
+        (when (find #\Newline raw-out)
+          (setf res (append res (list :stdout-lines (%hostd-split-newlines raw-out)))))
+        (when (find #\Newline raw-err)
+          (setf res (append res (list :stderr-lines (%hostd-split-newlines raw-err)))))
+        res))))
+
+(defun %dispatch-hostd-request (srv req &optional conn)
   (let ((id (getf req :id))
         (op (getf req :op))
         (args (getf req :args)))
-    (handler-case
-        (case op
+    (multiple-value-bind (actual-peer policy-peer)
+        (%hostd-resolve-client-peer srv conn)
+      ;; Policy gate before dispatch
+      (when (hostd-server-enforce-policy-p srv)
+        (multiple-value-bind (action rule)
+            (evaluate-policy (hostd-server-policy-rules srv) policy-peer op)
+          (declare (ignore rule))
+          (case action
+            (:deny
+             (audit-policy-event :deny actual-peer op
+                                 :details (list :reason :policy-deny)
+                                 :logd-socket-path (hostd-server-logd-socket-path srv))
+             (return-from %dispatch-hostd-request
+               (%hostd-error-reply id :permission-denied
+                                   (format nil "Permission denied for ~S (uid=~A)"
+                                           op (getf actual-peer :uid)))))
+            (:auth-required
+             (let ((uid (getf actual-peer :uid)))
+               (if (and (integerp uid)
+                        (auth-ticket-valid-p (hostd-server-ticket-store srv) uid))
+                   (audit-policy-event :allow actual-peer op
+                                       :details (list :via :ticket)
+                                       :logd-socket-path (hostd-server-logd-socket-path srv))
+                   (progn
+                     (audit-policy-event :auth-required actual-peer op
+                                         :details (list :reason :ticket-missing)
+                                         :logd-socket-path (hostd-server-logd-socket-path srv))
+                     (return-from %dispatch-hostd-request
+                       (%hostd-error-reply
+                        id :auth-required
+                        (format nil "Authentication required for ~S; run 'lilac-ctl auth login'"
+                                op)))))))
+            (:allow
+             (unless (member op *hostd-readonly-ops* :test #'eq)
+               (audit-policy-event :allow actual-peer op
+                                   :details (list :via :policy)
+                                   :logd-socket-path (hostd-server-logd-socket-path srv)))))))
+      (handler-case
+          (case op
           (:ping
            (list :id id :ok t
                  :result (list :pong t
@@ -633,13 +908,87 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
                 (list :id id :ok t
                       :result (provider-set-default-audio-node p (getf args :node-id)
                                                                :runtime-dir (getf args :runtime-dir)))))))
+          (:auth-status
+           (let* ((uid (getf actual-peer :uid))
+                  (store (hostd-server-ticket-store srv))
+                  (active (and (integerp uid) (auth-ticket-valid-p store uid)))
+                  (remaining (if active (auth-ticket-remaining store uid) 0)))
+             (list :id id :ok t
+                   :result (list :uid uid
+                                 :user (getf actual-peer :user)
+                                 :groups (getf actual-peer :groups)
+                                 :ticket-active-p (and active t)
+                                 :remaining-seconds remaining))))
+          (:auth-verify
+           (cond
+             ((not (and (%plist-p args)
+                        (stringp (getf args :password))))
+              (%hostd-error-reply id :invalid-args
+                                  ":auth-verify requires plist with string :password"))
+             ((and (%hostd-plist-key-present-p args :ttl)
+                   (not (or (null (getf args :ttl))
+                            (typep (getf args :ttl) '(integer 1 3600)))))
+              (%hostd-error-reply id :invalid-args
+                                  ":auth-verify :ttl must be an integer between 1 and 3600"))
+             (t
+              (let* ((uid (getf actual-peer :uid))
+                     (user (getf actual-peer :user))
+                     (password (getf args :password))
+                     (ttl (or (getf args :ttl)
+                              (%hostd-default-ticket-ttl srv policy-peer))))
+                (if (and (integerp uid) (stringp user) (> (length user) 0)
+                         (verify-user-password user password
+                                               :auth-helper (hostd-server-auth-helper srv)
+                                               :pam-service (hostd-server-pam-service srv)))
+                    (let ((store (hostd-server-ticket-store srv)))
+                      (grant-auth-ticket store uid :ttl ttl :user user)
+                      (audit-policy-event :auth-granted actual-peer :auth-verify
+                                          :details (list :ttl ttl)
+                                          :logd-socket-path (hostd-server-logd-socket-path srv))
+                      (list :id id :ok t
+                            :result (list :authenticated t
+                                          :uid uid
+                                          :user user
+                                          :remaining-seconds (auth-ticket-remaining store uid))))
+                    (progn
+                      (audit-policy-event :auth-failed actual-peer :auth-verify
+                                          :details (list :reason (if user :invalid-credentials :unknown-uid))
+                                          :logd-socket-path (hostd-server-logd-socket-path srv))
+                      (%hostd-error-reply id :auth-failed "Authentication failed")))))))
+          (:auth-revoke
+           (let* ((uid (getf actual-peer :uid))
+                  (store (hostd-server-ticket-store srv)))
+             (when (integerp uid)
+               (revoke-auth-ticket store uid))
+             (audit-policy-event :auth-revoked actual-peer :auth-revoke
+                                 :logd-socket-path (hostd-server-logd-socket-path srv))
+             (list :id id :ok t
+                   :result (list :revoked t :uid uid))))
+          (:exec-privileged
+           (cond
+             ((not (and (%plist-p args)
+                        (%hostd-valid-exec-command-p (getf args :command))
+                        (%hostd-valid-working-dir-p (getf args :working-dir))
+                        (or (null (getf args :env))
+                            (and (%string-list-p (getf args :env))
+                                 (<= (length (getf args :env)) 64)
+                                 (every #'%hostd-valid-exec-env-entry-p (getf args :env))))))
+              (%hostd-error-reply id :invalid-args
+                                  ":exec-privileged requires non-empty string list :command and optional safe :working-dir / :env"))
+             (t
+              (list :id id :ok t
+                    :result (%hostd-run-privileged-command
+                             srv actual-peer
+                             (getf args :command)
+                             (getf args :working-dir)
+                             (getf args :env))))))
           (:shutdown
            (setf (%hostd-shutdown-requested srv) t)
            (list :id id :ok t :result (list :accepted t :action :shutdown)))
           (otherwise
            (%hostd-error-reply id :unknown-op (format nil "Unsupported hostd op ~S" op))))
-      (error (c)
-        (%hostd-error-reply id :operation-failed (princ-to-string c))))))
+        (error (c)
+          (%hostd-error-reply id :operation-failed (princ-to-string c)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Non-blocking Client Event Loop
@@ -669,7 +1018,7 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
                        (handler-case
                            (let ((req (%hostd-safe-read-request line)))
                              (if (%plist-p req)
-                                 (%dispatch-hostd-request srv req)
+                                 (%dispatch-hostd-request srv req conn)
                                  (%hostd-error-reply nil :malformed-request
                                                      "Request must be a plist with unique keyword keys")))
                          (error (c)
@@ -693,7 +1042,15 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
                                                          "hostd client limit reached"))
                    nil :nosignal t))
                 (ignore-errors (sb-bsd-sockets:socket-close csock)))
-              (push (make-instance '%hostd-client :socket csock) (%hostd-clients srv)))))))
+              (multiple-value-bind (pid uid gid)
+                  (handler-case (socket-peer-credentials csock)
+                    (error () (values nil nil nil)))
+                (push (make-instance '%hostd-client
+                                     :socket csock
+                                     :peer-pid pid
+                                     :peer-uid uid
+                                     :peer-gid gid)
+                      (%hostd-clients srv))))))))
   ;; Drain readable bytes from active clients
   (let ((scratch (%hostd-recv-scratch srv)))
     (dolist (conn (%hostd-clients srv))
@@ -818,6 +1175,11 @@ LILAC_NOTIFY_FD readiness."
         (resolv-conf "/etc/resolv.conf")
         (network-config "/etc/lilac/network.sexp")
         (os-generations-dir "/var/lib/lilac/os-generations")
+        (policy-path *default-hostd-policy-path*)
+        (auth-helper *default-auth-helper-path*)
+        (pam-service *default-pam-service*)
+        (spawn-helper "/usr/local/libexec/lilac-spawn")
+        (logd-socket *default-logd-socket-path*)
         (auto-dhcp t)
         (dhcp-timeout 15)
         (ctl-expr nil)
@@ -832,6 +1194,11 @@ LILAC_NOTIFY_FD readiness."
           ((string= a "--resolv-conf")        (when (< (1+ i) n) (incf i) (setf resolv-conf (nth i argv))))
           ((string= a "--network-config")     (when (< (1+ i) n) (incf i) (setf network-config (nth i argv))))
           ((string= a "--os-generations-dir") (when (< (1+ i) n) (incf i) (setf os-generations-dir (nth i argv))))
+          ((string= a "--policy")             (when (< (1+ i) n) (incf i) (setf policy-path (nth i argv))))
+          ((string= a "--auth-helper")        (when (< (1+ i) n) (incf i) (setf auth-helper (nth i argv))))
+          ((string= a "--pam-service")        (when (< (1+ i) n) (incf i) (setf pam-service (nth i argv))))
+          ((string= a "--spawn-helper")       (when (< (1+ i) n) (incf i) (setf spawn-helper (nth i argv))))
+          ((string= a "--logd-socket")        (when (< (1+ i) n) (incf i) (setf logd-socket (nth i argv))))
           ((string= a "--dhcp-timeout")
            (when (< (1+ i) n)
              (incf i)
@@ -848,7 +1215,11 @@ LILAC_NOTIFY_FD readiness."
       (incf i))
     (list :mode mode :socket socket :sys-net-dir sys-net-dir
           :resolv-conf resolv-conf :network-config network-config
-          :os-generations-dir os-generations-dir :auto-dhcp auto-dhcp
+          :os-generations-dir os-generations-dir
+          :policy-path policy-path :auth-helper auth-helper
+          :pam-service pam-service :spawn-helper spawn-helper
+          :logd-socket logd-socket
+          :auto-dhcp auto-dhcp
           :dhcp-timeout dhcp-timeout :ctl-expr ctl-expr)))
 
 (defun lilac-hostd-cli-main ()
@@ -911,6 +1282,11 @@ LILAC_NOTIFY_FD readiness."
                                      :resolv-conf-path (getf opts :resolv-conf)
                                      :network-config-path (getf opts :network-config)
                                      :os-generations-dir (getf opts :os-generations-dir)
+                                     :policy-path (getf opts :policy-path)
+                                     :auth-helper (getf opts :auth-helper)
+                                     :pam-service (getf opts :pam-service)
+                                     :spawn-helper (getf opts :spawn-helper)
+                                     :logd-socket-path (getf opts :logd-socket)
                                      :auto-dhcp (getf opts :auto-dhcp)
                                      :dhcp-timeout (getf opts :dhcp-timeout))))
          (%hostd-install-signals srv)

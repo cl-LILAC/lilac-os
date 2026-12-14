@@ -23,6 +23,7 @@
        (:file "hostd-client")
        (:file "system")))
      (:file "logd")
+     (:file "policy")
      (:file "hostd")
      (:file "unit-import")
      (:file "ctl")

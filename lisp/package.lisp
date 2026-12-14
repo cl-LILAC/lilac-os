@@ -39,6 +39,10 @@
    #:set-os-audio-volume
    #:set-os-audio-mute
    #:set-os-default-audio-node
+   #:get-os-auth-status
+   #:authenticate-os-user
+   #:revoke-os-auth
+   #:exec-os-privileged
    #:list-os-logs
    #:query-os-logs
    #:submit-os-log
@@ -302,7 +306,31 @@
    #:parse-proc-asound-cards
    #:hostd-server
    #:hostd-server-running-p
+   #:hostd-server-policy-path
+   #:hostd-server-policy-rules
+   #:hostd-server-ticket-store
+   #:hostd-server-enforce-policy-p
+   #:hostd-server-owner-is-admin-p
    #:make-hostd-server
+   ;; Pure-data policy, SO_PEERCRED, group resolver, monotonic auth tickets & audit (ADR-011)
+   #:*default-hostd-policy-path*
+   #:*default-hostd-policy*
+   #:*default-auth-helper-path*
+   #:*default-pam-service*
+   #:socket-peer-credentials
+   #:resolve-uid-info
+   #:load-hostd-policy
+   #:evaluate-policy
+   #:monotonic-seconds
+   #:auth-ticket-store
+   #:make-auth-ticket-store
+   #:grant-auth-ticket
+   #:auth-ticket-valid-p
+   #:auth-ticket-remaining
+   #:revoke-auth-ticket
+   #:prune-expired-tickets
+   #:verify-user-password
+   #:audit-policy-event
    #:register-host-provider
    #:find-host-provider
    #:list-registered-host-providers

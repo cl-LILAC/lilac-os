@@ -705,6 +705,92 @@
        (%ctl-parse-error base "Unknown guest subcommand ~S (expected list, plan, run, or tiers)"
                          (first rest))))))
 
+(defun %ctl-parse-auth (rest base)
+  (when (null rest)
+    (return-from %ctl-parse-auth
+      (append base (list :command :auth :subcommand :status))))
+  (let ((sub (%ctl-to-keyword (first rest)))
+        (tail (rest rest)))
+    (case sub
+      (:status
+       (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
+         (when args
+           (return-from %ctl-parse-auth (%ctl-parse-error base "Usage: auth status")))
+         (append base (list :command :auth :subcommand :status))))
+      (:login
+       (let ((password-stdin nil)
+             (ttl nil)
+             (sexp (getf base :sexp))
+             (cur tail))
+         (loop while cur do
+           (let ((tok (pop cur)))
+             (cond
+               ((string= tok "--sexp") (setf sexp t))
+               ((string= tok "--password-stdin") (setf password-stdin t))
+               ((string= tok "--ttl")
+                (unless cur
+                  (return-from %ctl-parse-auth (%ctl-parse-error base "Missing value for --ttl")))
+                (let* ((raw (pop cur))
+                       (val (%ctl-parse-int raw :min 1)))
+                  (unless (and val (<= val 3600))
+                    (return-from %ctl-parse-auth
+                      (%ctl-parse-error base "Invalid --ttl ~S (expected integer 1..3600)" raw)))
+                  (setf ttl val)))
+               (t
+                (return-from %ctl-parse-auth
+                  (%ctl-parse-error base "Unknown auth login option: ~A" tok))))))
+         (let ((opts (copy-list base)))
+           (setf (getf opts :sexp) sexp)
+           (append opts (list :command :auth
+                              :subcommand :login
+                              :password-stdin password-stdin
+                              :ttl ttl)))))
+      (:revoke
+       (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
+         (when args
+           (return-from %ctl-parse-auth (%ctl-parse-error base "Usage: auth revoke")))
+         (append base (list :command :auth :subcommand :revoke))))
+      (otherwise
+       (%ctl-parse-error base "Unknown auth subcommand ~S (expected status, login, or revoke)"
+                         (first rest))))))
+
+(defun %ctl-parse-do (rest base)
+  (let ((working-dir nil)
+        (env nil)
+        (sexp (getf base :sexp))
+        (command nil)
+        (cur rest))
+    (loop while cur do
+      (let ((tok (pop cur)))
+        (cond
+          ((string= tok "--")
+           (setf command cur)
+           (return))
+          ((string= tok "--sexp")
+           (setf sexp t))
+          ((string= tok "--working-dir")
+           (unless cur
+             (return-from %ctl-parse-do (%ctl-parse-error base "Missing value for --working-dir")))
+           (setf working-dir (pop cur)))
+          ((string= tok "--env")
+           (unless cur
+             (return-from %ctl-parse-do (%ctl-parse-error base "Missing value for --env")))
+           (push (pop cur) env))
+          ((and (> (length tok) 0) (char= (char tok 0) #\-))
+           (return-from %ctl-parse-do (%ctl-parse-error base "Unknown do option: ~A" tok)))
+          (t
+           (setf command (cons tok cur))
+           (return)))))
+    (unless command
+      (return-from %ctl-parse-do
+        (%ctl-parse-error base "Usage: do [--working-dir DIR] [--env KEY=VALUE] [--] <cmd> [args...]")))
+    (let ((opts (copy-list base)))
+      (setf (getf opts :sexp) sexp)
+      (append opts (list :command :do
+                         :exec-command command
+                         :working-dir working-dir
+                         :env (nreverse env))))))
+
 (defun %ctl-parse-no-arg-command (cmd rest base)
   (multiple-value-bind (args base) (%ctl-extract-trailing-sexp rest base)
     (when args
@@ -891,6 +977,8 @@ Returns a plist describing global socket/format options and the parsed command."
           (:power      (%ctl-parse-power tail base))
           (:audio      (%ctl-parse-audio tail base))
           (:guest      (%ctl-parse-guest tail base))
+          (:auth       (%ctl-parse-auth tail base))
+          (:do         (%ctl-parse-do tail base))
           (otherwise
            (%ctl-parse-error base "Unknown command: ~A" cmd-str)))))))
 
@@ -1140,7 +1228,9 @@ Returns a plist describing global socket/format options and the parsed command."
   (format stream "  providers~%")
   (format stream "  power [status|backlight <0..100> [--device DEV]|profile <power-saver|balanced|performance>|suspend [--state mem|freeze]|poweroff|reboot|halt|stop]~%")
   (format stream "  audio [status|volume <node-id> <0..150|0.0..1.5>|mute <node-id> <on|off|toggle>|default <node-id>]~%")
-  (format stream "  guest [list [--dir DIR]|plan [--dir DIR] <name> [-- args...]|run [--dir DIR] <name> [-- args...]|tiers]~%"))
+  (format stream "  guest [list [--dir DIR]|plan [--dir DIR] <name> [-- args...]|run [--dir DIR] <name> [-- args...]|tiers]~%")
+  (format stream "  auth [status|login [--password-stdin] [--ttl SECS]|revoke]~%")
+  (format stream "  do [--working-dir DIR] [--env KEY=VALUE] [--] <cmd> [args...]~%"))
 
 (defun %ctl-print-services-table (services stream)
   (if (null services)
@@ -1463,6 +1553,63 @@ Returns a plist describing global socket/format options and the parsed command."
 (defun %ctl-safe-call (thunk)
   (handler-case (funcall thunk)
     (os-backend-error () nil)))
+
+(defun %ctl-stream-tty-fd (stream)
+  "Return the integer file descriptor of STREAM if it is a TTY, else NIL."
+  (let ((fd (ignore-errors (sb-sys:fd-stream-fd stream))))
+    (when (and (integerp fd) (>= fd 0)
+               (ignore-errors (not (zerop (sb-unix:unix-isatty fd)))))
+      fd)))
+
+(defun %ctl-stdin-interactive-p ()
+  (not (null (%ctl-stream-tty-fd *standard-input*))))
+
+(defun %ctl-read-password-from-stream (in-stream out-stream prompt)
+  (let ((fd (%ctl-stream-tty-fd in-stream)))
+    (if fd
+        (let* ((orig (sb-posix:tcgetattr fd))
+               (noecho (sb-posix:tcgetattr fd)))
+          (setf (sb-posix:termios-lflag noecho)
+                (logandc2 (sb-posix:termios-lflag noecho) sb-posix:echo))
+          (when prompt
+            (write-string prompt out-stream)
+            (finish-output out-stream))
+          (unwind-protect
+               (progn
+                 (sb-posix:tcsetattr fd sb-posix:tcsanow noecho)
+                 (string-right-trim '(#\Return) (or (read-line in-stream nil "") "")))
+            (ignore-errors (sb-posix:tcsetattr fd sb-posix:tcsanow orig))
+            (when prompt
+              (terpri out-stream)
+              (finish-output out-stream))))
+        (string-right-trim '(#\Return) (or (read-line in-stream nil "") "")))))
+
+(defun %ctl-read-password (&key (prompt "Password: ") (password-stdin nil))
+  "Read a password line. When PASSWORD-STDIN is true, reads directly from
+*STANDARD-INPUT*. Otherwise prefers /dev/tty when interactive, disabling echo
+via POSIX termios and restoring it in UNWIND-PROTECT."
+  (if password-stdin
+      (string-right-trim '(#\Return) (or (read-line *standard-input* nil "") ""))
+      (if (and (%ctl-stdin-interactive-p) (probe-file "/dev/tty"))
+          (handler-case
+              (with-open-file (tty "/dev/tty" :direction :io
+                                              :if-exists :overwrite
+                                              :external-format :utf-8)
+                (%ctl-read-password-from-stream tty tty prompt))
+            (error ()
+              (%ctl-read-password-from-stream *standard-input* *error-output* prompt)))
+          (%ctl-read-password-from-stream *standard-input* *error-output* prompt))))
+
+(defun %ctl-print-auth-status (status stream)
+  (format stream "User:   ~A (uid ~A)~%"
+          (%ctl-str (getf status :user) "unknown")
+          (%ctl-str (getf status :uid)))
+  (let ((groups (getf status :groups)))
+    (format stream "Groups: ~A~%"
+            (if groups (%ctl-join-strings groups ", ") "none")))
+  (if (getf status :ticket-active-p)
+      (format stream "Ticket: active (~Ds remaining)~%" (or (getf status :remaining-seconds) 0))
+      (format stream "Ticket: inactive~%")))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Command execution
@@ -1939,6 +2086,61 @@ output to STREAM. Returns (values structured-result exit-code)."
                       (%ctl-write-sexp (%ctl-to-sexp res) stream)
                       (values (%ctl-to-sexp res) (or exit-code 0)))
                     (values (%ctl-to-sexp res) (or exit-code 0))))))))
+
+        (:auth
+         (ecase sub
+           (:status
+            (let ((st (get-os-auth-status backend)))
+              (emit st (lambda () (%ctl-print-auth-status st stream)))))
+           (:login
+            (let* ((password (%ctl-read-password :prompt "Password: "
+                                                 :password-stdin (getf parsed-opts :password-stdin)))
+                   (res (authenticate-os-user backend password :ttl (getf parsed-opts :ttl))))
+              (emit res
+                    (lambda ()
+                      (format stream "Authenticated as ~A (uid ~D, ticket valid for ~Ds).~%"
+                              (%ctl-str (getf res :user))
+                              (or (getf res :uid) 0)
+                              (or (getf res :remaining-seconds) 0))))))
+           (:revoke
+            (let ((res (revoke-os-auth backend)))
+              (emit res
+                    (lambda ()
+                      (format stream "Revoked authentication ticket (uid ~A).~%"
+                              (%ctl-str (getf res :uid)))))))))
+
+        (:do
+         (let* ((command (getf parsed-opts :exec-command))
+                (working-dir (getf parsed-opts :working-dir))
+                (env (getf parsed-opts :env))
+                (res (handler-case
+                         (exec-os-privileged backend command
+                                             :working-dir working-dir
+                                             :env env)
+                       (os-remote-error (c)
+                         (if (and (eq (os-error-type c) :auth-required)
+                                  (%ctl-stdin-interactive-p))
+                             (let ((pw (%ctl-read-password
+                                        :prompt "Authentication required. Password: "
+                                        :password-stdin nil)))
+                               (authenticate-os-user backend pw)
+                               (exec-os-privileged backend command
+                                                   :working-dir working-dir
+                                                   :env env))
+                             (error c)))))
+                (exit-code (or (getf res :exit-code) 0))
+                (stdout (or (getf res :stdout) ""))
+                (stderr (or (getf res :stderr) "")))
+           (if sexp
+               (progn
+                 (%ctl-write-sexp (%ctl-to-sexp res) stream)
+                 (values (%ctl-to-sexp res) exit-code))
+               (progn
+                 (when (> (length stdout) 0)
+                   (write-string stdout stream))
+                 (when (> (length stderr) 0)
+                   (write-string stderr *error-output*))
+                 (values (%ctl-to-sexp res) exit-code)))))
 
         (otherwise
          (let ((res (list :ok nil :error (format nil "Unsupported command ~S" cmd))))

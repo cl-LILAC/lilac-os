@@ -298,9 +298,15 @@
          (progn
            (write-manifest manifest directory)
            (setf process
-                 (sb-ext:run-program (truename "../lilac-init/build/cl-init")
-                                     (list "--serve" "--socket" path "--manifest" manifest)
-                                     :wait nil :input nil :output t :error :output))
+                 (sb-ext:run-program
+                  (or (let ((env (sb-ext:posix-getenv "LILAC_INIT")))
+                        (and env (> (length env) 0)
+                             (probe-file (format nil "~A/build/cl-init" (string-right-trim "/" env)))))
+                      (probe-file "../lilac-init/build/cl-init")
+                      (probe-file "../../lilac-init/build/cl-init")
+                      (truename "../lilac-init/build/cl-init"))
+                  (list "--serve" "--socket" path "--manifest" manifest)
+                  :wait nil :input nil :output t :error :output))
            (let ((ping (wait-until
                         (lambda ()
                           (unless (sb-ext:process-alive-p process)

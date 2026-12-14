@@ -16,7 +16,9 @@
                            (pathname (if (char= (char s (1- (length s))) #\/)
                                          s
                                          (concatenate 'string s "/"))))
-                         (merge-pathnames "../generix/" lilac-root)))))
+                         (or (probe-file (merge-pathnames "../generix/" lilac-root))
+                             (probe-file (merge-pathnames "../../generix/" lilac-root))
+                             (merge-pathnames "../generix/" lilac-root))))))
   (asdf:load-asd (merge-pathnames "cl-lblm.asd" lilac-root))
   (asdf:load-system :cl-lblm)
   (asdf:load-asd (merge-pathnames "generix.asd" generix-dir))

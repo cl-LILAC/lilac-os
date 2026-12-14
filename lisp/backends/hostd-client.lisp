@@ -42,7 +42,8 @@
 
 (defmethod backend-capabilities ((backend hostd-backend))
   '(:host-providers :network-links :network-routes :network-dns
-    :network-control :network-dhcp :os-snapshots :power :audio))
+    :network-control :network-dhcp :os-snapshots :power :audio
+    :auth :exec-privileged))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Transport, framing, and strict safe s-expression decoding
@@ -724,6 +725,87 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
     (%hostd-validate-fields backend :audio-set-default res
                             :ok '(eql t)
                             :node-id '(integer 1 *))))
+
+(defun %hostd-join-lines (lines)
+  (with-output-to-string (out)
+    (loop for (line . more) on lines do
+      (write-string line out)
+      (when more (write-char #\Newline out)))))
+
+(defmethod get-os-auth-status ((backend hostd-backend))
+  (let ((res (%hostd-rpc backend :auth-status nil)))
+    (%hostd-validate-fields backend :auth-status res
+                            :uid '(or null (integer 0 *))
+                            :user '(or null string)
+                            :groups '(satisfies %string-list-p)
+                            :ticket-active-p 'boolean
+                            :remaining-seconds '(integer 0 *))))
+
+(defmethod authenticate-os-user ((backend hostd-backend) password &key ttl)
+  (unless (stringp password)
+    (error 'os-backend-error :backend backend :operation :auth-verify
+                             :type :invalid-args
+                             :message "PASSWORD must be a string"))
+  (when (and ttl (not (typep ttl '(integer 1 3600))))
+    (error 'os-backend-error :backend backend :operation :auth-verify
+                             :type :invalid-args
+                             :message "TTL must be an integer between 1 and 3600"))
+  (let ((res (%hostd-rpc backend :auth-verify
+                         (if ttl
+                             (list :password password :ttl ttl)
+                             (list :password password)))))
+    (%hostd-validate-fields backend :auth-verify res
+                            :authenticated '(eql t)
+                            :uid '(integer 0 *)
+                            :user 'string
+                            :remaining-seconds '(integer 0 *))))
+
+(defmethod revoke-os-auth ((backend hostd-backend))
+  (let ((res (%hostd-rpc backend :auth-revoke nil)))
+    (%hostd-validate-fields backend :auth-revoke res
+                            :revoked 'boolean
+                            :uid '(or null (integer 0 *)))))
+
+(defmethod exec-os-privileged ((backend hostd-backend) command &key working-dir env)
+  (unless (and (consp command) (%string-list-p command) (> (length (first command)) 0))
+    (error 'os-backend-error :backend backend :operation :exec-privileged
+                             :type :invalid-args
+                             :message "COMMAND must be a non-empty list of strings"))
+  (unless (typep working-dir '(or null string))
+    (error 'os-backend-error :backend backend :operation :exec-privileged
+                             :type :invalid-args
+                             :message "WORKING-DIR must be a string or NIL"))
+  (unless (or (null env) (%string-list-p env))
+    (error 'os-backend-error :backend backend :operation :exec-privileged
+                             :type :invalid-args
+                             :message "ENV must be a list of KEY=VALUE strings or NIL"))
+  (let ((res (%hostd-rpc backend :exec-privileged
+                         (list :command command
+                               :working-dir working-dir
+                               :env env))))
+    (%hostd-validate-fields backend :exec-privileged res
+                            :exit-code 'integer
+                            :stdout 'string
+                            :stderr 'string)
+    (let* ((out-lines (getf res :stdout-lines))
+           (err-lines (getf res :stderr-lines))
+           (stdout (if out-lines
+                       (progn
+                         (unless (%string-list-p out-lines)
+                           (error 'os-protocol-error :backend backend :operation :exec-privileged
+                                                     :message "Invalid :stdout-lines from lilac-hostd"))
+                         (%hostd-join-lines out-lines))
+                       (getf res :stdout)))
+           (stderr (if err-lines
+                       (progn
+                         (unless (%string-list-p err-lines)
+                           (error 'os-protocol-error :backend backend :operation :exec-privileged
+                                                     :message "Invalid :stderr-lines from lilac-hostd"))
+                         (%hostd-join-lines err-lines))
+                       (getf res :stderr))))
+      (list :exit-code (getf res :exit-code)
+            :stdout stdout
+            :stderr stderr))))
 
 (defmethod inspect-os-object ((backend hostd-backend) kind name)
   (case kind

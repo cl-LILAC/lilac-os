@@ -1,7 +1,9 @@
 SBCL         ?= sbcl
+CC           ?= cc
 SBCL_HEAP_MB ?= 128
 LILAC_INIT   ?= ../lilac-init
 GENERIX_DIR  ?= ../generix
+AUTH_BIN     := build/lilac-auth
 LOGD_BIN     := build/lilac-logd
 HOSTD_BIN    := build/lilac-hostd
 CTL_BIN      := build/lilac-ctl
@@ -9,13 +11,18 @@ INSTALL_BIN  := build/lilac-install
 GENERIX_CORE := build/generix-desktop
 INITRD_IMG   := build/lilac-initrd.cpio.zst
 
-.PHONY: test build-logd build-hostd build-ctl build-install build-generix-core build-bins build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial smoke-qemu-install stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop image boot-qemu clean
+.PHONY: test build-auth build-logd build-hostd build-ctl build-install build-generix-core build-bins build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial smoke-qemu-install stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop image boot-qemu clean
 
 test:
 	$(SBCL) --noinform --non-interactive --load tests/run-tests.lisp
 	$(SBCL) --noinform --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-power-audio.lisp
 	$(SBCL) --noinform --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-guests.lisp
+	$(SBCL) --noinform --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-auth-policy.lisp
 	$(SBCL) --noinform --non-interactive --load tests/test-generix-bridge.lisp
+
+build-auth:
+	mkdir -p build
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE c/lilac_auth.c -lpam -o $(AUTH_BIN)
 
 build-logd:
 	mkdir -p build
@@ -61,7 +68,7 @@ build-install:
 		--eval '(sb-ext:save-lisp-and-die "$(INSTALL_BIN).tmp" :toplevel (function cl-lblm:lilac-install-cli-main) :executable t :save-runtime-options t :compression (if (member :sb-core-compression *features*) t nil))'
 	mv -f "$(INSTALL_BIN).tmp" "$(INSTALL_BIN)"
 
-build-bins: build-logd build-hostd build-ctl build-install
+build-bins: build-auth build-logd build-hostd build-ctl build-install
 
 build-generix-core:
 	mkdir -p build
@@ -105,6 +112,7 @@ build-initrd:
 stage-minimal: build-bins build-initrd
 	install -Dm755 $(LILAC_INIT)/build/cl-init image/minimal/mkosi.extra/usr/local/bin/cl-init
 	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/minimal/mkosi.extra/usr/local/libexec/lilac-spawn
+	install -Dm755 $(AUTH_BIN) image/minimal/mkosi.extra/usr/local/libexec/lilac-auth
 	install -Dm755 $(LOGD_BIN) image/minimal/mkosi.extra/usr/local/bin/lilac-logd
 	install -Dm755 $(HOSTD_BIN) image/minimal/mkosi.extra/usr/local/bin/lilac-hostd
 	install -Dm755 $(CTL_BIN) image/minimal/mkosi.extra/usr/local/bin/lilac-ctl
@@ -132,6 +140,7 @@ smoke-qemu-install:
 stage-desktop: build-bins build-initrd build-generix-core
 	install -Dm755 $(LILAC_INIT)/build/cl-init image/desktop/mkosi.extra/usr/local/bin/cl-init
 	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/desktop/mkosi.extra/usr/local/libexec/lilac-spawn
+	install -Dm755 $(AUTH_BIN) image/desktop/mkosi.extra/usr/local/libexec/lilac-auth
 	install -Dm755 $(LOGD_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-logd
 	install -Dm755 $(HOSTD_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-hostd
 	install -Dm755 $(CTL_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-ctl
@@ -182,6 +191,7 @@ clean:
 		image/minimal/mkosi.extra/usr/local/bin/halt \
 		image/minimal/mkosi.extra/usr/local/bin/shutdown \
 		image/minimal/mkosi.extra/usr/local/libexec/lilac-spawn \
+		image/minimal/mkosi.extra/usr/local/libexec/lilac-auth \
 		image/desktop/mkosi.output image/desktop/mkosi.cache image/desktop/mkosi.builddir \
 		image/desktop/mkosi.extra/usr/local/bin/cl-init \
 		image/desktop/mkosi.extra/usr/local/bin/lilac-logd \
@@ -193,6 +203,7 @@ clean:
 		image/desktop/mkosi.extra/usr/local/bin/halt \
 		image/desktop/mkosi.extra/usr/local/bin/shutdown \
 		image/desktop/mkosi.extra/usr/local/libexec/lilac-spawn \
+		image/desktop/mkosi.extra/usr/local/libexec/lilac-auth \
 		image/desktop/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generix-desktop \
 		image/desktop/mkosi.extra/home/lilac/.config/generix/plugins/lilac-os-bridge/plugin.lisp \
 		image/desktop/mkosi.extra/opt/generix

@@ -372,6 +372,23 @@ is supplied."
                              node-id :runtime-dir runtime-dir))
 
 ;;; ---------------------------------------------------------------------------
+;;; Authentication & Zero-Setuid Privileged Execution (delegated to lilac-hostd)
+;;; ---------------------------------------------------------------------------
+
+(defmethod get-os-auth-status ((backend lilac-system-backend))
+  (get-os-auth-status (%sys-require-host backend :auth-status)))
+
+(defmethod authenticate-os-user ((backend lilac-system-backend) password &key ttl)
+  (authenticate-os-user (%sys-require-host backend :auth-verify) password :ttl ttl))
+
+(defmethod revoke-os-auth ((backend lilac-system-backend))
+  (revoke-os-auth (%sys-require-host backend :auth-revoke)))
+
+(defmethod exec-os-privileged ((backend lilac-system-backend) command &key working-dir env)
+  (exec-os-privileged (%sys-require-host backend :exec-privileged)
+                      command :working-dir working-dir :env env))
+
+;;; ---------------------------------------------------------------------------
 ;;; Object inspection routing
 ;;; ---------------------------------------------------------------------------
 
