@@ -1,7 +1,7 @@
-;; Declarative boot manifest for LILAC Graphical QEMU Desktop (Phase 4A / ADR-011 Slice 3)
-;; Boot chain: udevd -> udev-trigger -> (lilac-hostd + seatd) -> generix (:generation-slot :desktop)
-;; lilac-hostd's linux-session-provider handles autologin (/etc/lilac/session.sexp),
-;; /run/user/<uid> preparation, and per-user cl-init --serve before signaling LILAC_NOTIFY_FD ready.
+;; Declarative boot manifest for LILAC Graphical QEMU Desktop
+;; Boot chain: udevd -> udev-trigger -> (lilac-hostd + seatd) -> unprivileged VT1 :greeter
+;; On login, lilac-hostd's linux-session-provider prepares /run/user/<uid>,
+;; starts per-user cl-init --serve, and launches the active :desktop generation (Generix).
 ;; Read by lilac-init with *read-eval* strictly NIL.
 
 (:name :lilac-logd
@@ -35,7 +35,7 @@
  :max-restarts 3
  :backoff-seconds 0.5
  :autostart t
- :description "Coldplugs DRM/input devices before seatd and generix start")
+ :description "Coldplugs DRM/input devices before seatd and lilac-hostd start")
 
 (:name :lilac-hostd
  :command ("/usr/local/bin/lilac-hostd" "--serve" "--socket" "/run/lilac/hostd.sock")
@@ -60,35 +60,22 @@
  :autostart t
  :description "Lightweight DRM/input seat daemon (no systemd-logind)")
 
-(:name :generix
- :command ("/var/lib/lilac/generations/desktop/gen-001/generix-desktop")
- :generation-slot :desktop
- :generation-grace-seconds 10.0
+(:name :greeter
+ :command ("/usr/local/bin/lilac-ctl" "greeter" "--seat" "seat0" "--vt" "1" "--loop")
  :dependencies (:lilac-hostd :seatd)
  :wants (:lilac-logd)
- :user "lilac"
- :group "seat"
- :working-dir "/opt/generix"
- :env ("HOME=/home/lilac"
-       "USER=lilac"
-       "SHELL=/bin/bash"
-       "PATH=/usr/local/bin:/usr/bin:/bin"
+ :user "greeter"
+ :stdio (:tty "/dev/tty1")
+ :setsid t
+ :env ("PATH=/usr/local/bin:/usr/bin:/bin"
        "LANG=C.UTF-8"
-       "TERMINAL=/usr/bin/foot"
-       "XDG_RUNTIME_DIR=/run/user/1000"
-       "XDG_SESSION_TYPE=wayland"
-       "XDG_CURRENT_DESKTOP=generix"
-       "LIBSEAT_BACKEND=seatd"
-       "WLR_RENDERER=pixman"
-       "WLR_LIBINPUT_NO_DEVICES=1"
-       "WLR_NO_HARDWARE_CURSORS=1")
- :readiness (:path "/run/user/1000/wayland-0")
- :readiness-timeout 45.0
- :restart-policy :on-failure
- :max-restarts 3
- :backoff-seconds 1.0
+       "TERM=linux")
+ :readiness :immediate
+ :restart-policy :always
+ :max-restarts 10
+ :backoff-seconds 0.5
  :autostart t
- :description "Generix Motif/CDE x Genera Wayland compositor supervised by lilac-init")
+ :description "Unprivileged CL VT1 login greeter (talks to lilac-hostd session-provider)")
 
 (:name :console-shell
  :command ("/bin/sh" "-i")

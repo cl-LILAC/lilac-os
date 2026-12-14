@@ -166,6 +166,16 @@ Returns (values uid gid home shell) or (values nil nil nil nil)."
 ;;; Pure-Data /etc/lilac/session.sexp Loader
 ;;; ---------------------------------------------------------------------------
 
+(defun %valid-session-env-list-p (env)
+  (and (%string-list-p env)
+       (every (lambda (entry)
+                (let ((eq-pos (position #\= entry)))
+                  (and eq-pos (> eq-pos 0)
+                       (not (find #\Nul entry))
+                       (not (find #\Newline entry))
+                       (not (find #\Return entry)))))
+              env)))
+
 (defun %default-disabled-session-config ()
   (list :version 1
         :mode :disabled
@@ -173,9 +183,12 @@ Returns (values uid gid home shell) or (values nil nil nil nil)."
         :vt 1
         :autologin-user nil
         :manage-compositor nil
+        :generation-slot nil
+        :generations-root nil
         :runtime-dir-root "/run/user"
         :user-supervisor nil
         :compositor nil
+        :compositor-env nil
         :working-dir nil))
 
 (defun %plist-key-present-p (plist key)
@@ -186,7 +199,8 @@ Returns (values uid gid home shell) or (values nil nil nil nil)."
     (error "Session config must be a plist with unique keyword keys"))
   (loop for (k nil) on form by #'cddr do
     (unless (member k '(:version :mode :seat :vt :autologin-user :manage-compositor
-                        :runtime-dir-root :user-supervisor :compositor :working-dir)
+                        :generation-slot :generations-root
+                        :runtime-dir-root :user-supervisor :compositor :compositor-env :working-dir)
                     :test #'eq)
       (error "Unknown key ~S in session config" k)))
   (let* ((version (if (%plist-key-present-p form :version) (getf form :version) 1))
@@ -195,11 +209,14 @@ Returns (values uid gid home shell) or (values nil nil nil nil)."
          (vt (if (%plist-key-present-p form :vt) (getf form :vt) 1))
          (autologin-user (getf form :autologin-user))
          (manage-compositor (getf form :manage-compositor))
+         (generation-slot (getf form :generation-slot))
+         (generations-root (getf form :generations-root))
          (runtime-dir-root (if (%plist-key-present-p form :runtime-dir-root)
                                (getf form :runtime-dir-root)
                                "/run/user"))
          (user-supervisor (getf form :user-supervisor))
          (compositor (getf form :compositor))
+         (compositor-env (getf form :compositor-env))
          (working-dir (getf form :working-dir)))
     (unless (eql version 1)
       (error "Unsupported session config :version ~S (expected 1)" version))
@@ -215,6 +232,10 @@ Returns (values uid gid home shell) or (values nil nil nil nil)."
       (error "Session config :mode :autologin requires :autologin-user"))
     (unless (typep manage-compositor 'boolean)
       (error "Invalid session config :manage-compositor ~S (expected boolean)" manage-compositor))
+    (when (and generation-slot (not (keywordp generation-slot)))
+      (error "Invalid session config :generation-slot ~S (expected keyword or NIL)" generation-slot))
+    (when (and generations-root (not (%valid-session-abs-path-p generations-root)))
+      (error "Invalid session config :generations-root ~S" generations-root))
     (unless (and (%valid-session-abs-path-p runtime-dir-root)
                  (string/= (string-right-trim "/" runtime-dir-root) ""))
       (error "Invalid session config :runtime-dir-root ~S" runtime-dir-root))
@@ -222,6 +243,8 @@ Returns (values uid gid home shell) or (values nil nil nil nil)."
       (error "Invalid session config :user-supervisor ~S" user-supervisor))
     (when (and compositor (not (%valid-session-command-p compositor)))
       (error "Invalid session config :compositor ~S" compositor))
+    (when (and compositor-env (not (%valid-session-env-list-p compositor-env)))
+      (error "Invalid session config :compositor-env ~S (expected list of KEY=VALUE strings)" compositor-env))
     (when (and working-dir (not (%valid-session-abs-path-p working-dir)))
       (error "Invalid session config :working-dir ~S" working-dir))
     (list :version version
@@ -230,9 +253,12 @@ Returns (values uid gid home shell) or (values nil nil nil nil)."
           :vt vt
           :autologin-user autologin-user
           :manage-compositor (and manage-compositor t)
+          :generation-slot generation-slot
+          :generations-root (when generations-root (string-right-trim "/" generations-root))
           :runtime-dir-root (string-right-trim "/" runtime-dir-root)
           :user-supervisor user-supervisor
           :compositor compositor
+          :compositor-env compositor-env
           :working-dir working-dir)))
 
 (defun load-session-config (&key (path *default-session-config-path*))
@@ -411,6 +437,10 @@ Missing PATH returns the safe :DISABLED default configuration."
                               :initform nil)
    (logd-socket-path          :initarg :logd-socket-path          :reader session-provider-logd-socket-path
                               :initform *default-logd-socket-path*)
+   (cmdline-path              :initarg :cmdline-path              :reader session-provider-cmdline-path
+                              :initform "/proc/cmdline")
+   (generations-root          :initarg :generations-root          :reader session-provider-generations-root
+                              :initform *default-generations-root*)
    (chown-p                   :initarg :chown-p                   :reader session-provider-chown-p
                               :initform (zerop (sb-posix:geteuid)))
    (spawn-fn                  :initarg :spawn-fn                  :reader session-provider-spawn-fn
@@ -436,6 +466,8 @@ Missing PATH returns the safe :DISABLED default configuration."
                                       (user-supervisor-cmd '("/usr/local/bin/cl-init" "--serve")
                                                            user-supervisor-cmd-supplied-p)
                                       (logd-socket-path *default-logd-socket-path*)
+                                      (cmdline-path "/proc/cmdline")
+                                      (generations-root *default-generations-root*)
                                       (chown-p (zerop (sb-posix:geteuid)))
                                       (spawn-fn nil))
   "Construct a LINUX-SESSION-PROVIDER with injectable paths for hermetic testing."
@@ -452,6 +484,8 @@ Missing PATH returns the safe :DISABLED default configuration."
                  :user-supervisor-cmd user-supervisor-cmd
                  :user-supervisor-explicit (and user-supervisor-cmd-supplied-p t)
                  :logd-socket-path logd-socket-path
+                 :cmdline-path cmdline-path
+                 :generations-root (if generations-root (string-right-trim "/" generations-root) *default-generations-root*)
                  :chown-p (and chown-p t)
                  :spawn-fn spawn-fn))
 
@@ -486,24 +520,93 @@ Missing PATH returns the safe :DISABLED default configuration."
                       (ignore-errors (zerop (sb-posix:access cand sb-posix:x-ok))))
              (return cand))))))))
 
-(defun %session-build-env (username home shell runtime-dir session-id seat vt)
-  (append (list (format nil "HOME=~A" home)
-                (format nil "USER=~A" username)
-                (format nil "SHELL=~A" shell)
-                "PATH=/usr/local/bin:/usr/bin:/bin"
-                "LANG=C.UTF-8"
-                (format nil "XDG_RUNTIME_DIR=~A" runtime-dir)
-                (format nil "XDG_SESSION_ID=~A" session-id)
-                (format nil "XDG_SEAT=~A" seat))
-          (when vt
-            (list (format nil "XDG_VTNR=~D" vt)))))
+(defun %session-read-cmdline-param (cmdline-path key)
+  "Read a KEY=VALUE token from CMDLINE-PATH (e.g. /proc/cmdline), returning VALUE or NIL."
+  (when (and (stringp cmdline-path) (probe-file cmdline-path))
+    (handler-case
+        (let* ((line (with-open-file (in cmdline-path :direction :input :external-format :utf-8)
+                       (or (read-line in nil "") "")))
+               (prefix (concatenate 'string key "="))
+               (plen (length prefix)))
+          (loop with i = 0
+                with n = (length line)
+                while (< i n) do
+                  (loop while (and (< i n) (member (char line i) '(#\Space #\Tab #\Return))) do (incf i))
+                  (let ((start i))
+                    (loop while (and (< i n) (not (member (char line i) '(#\Space #\Tab #\Return)))) do (incf i))
+                    (when (> i start)
+                      (let ((tok (subseq line start i)))
+                        (when (and (> (length tok) plen)
+                                   (string= tok prefix :end1 plen))
+                          (return-from %session-read-cmdline-param (subseq tok plen))))))))
+      (error () nil))))
+
+(defun %session-apply-cmdline-overrides (provider cfg)
+  "Allow kernel cmdline overrides (lilac.session_mode=autologin|greeter,
+lilac.autologin=<user>) for automated smokes and recovery boots."
+  (let* ((out (copy-list cfg))
+         (cmdline (session-provider-cmdline-path provider))
+         (mode-str (%session-read-cmdline-param cmdline "lilac.session_mode"))
+         (auto-user (%session-read-cmdline-param cmdline "lilac.autologin")))
+    (when (and auto-user (%valid-session-username-p auto-user))
+      (setf (getf out :autologin-user) auto-user
+            (getf out :mode) :autologin))
+    (cond
+      ((and mode-str (string-equal mode-str "autologin") (getf out :autologin-user))
+       (setf (getf out :mode) :autologin))
+      ((and mode-str (string-equal mode-str "greeter"))
+       (setf (getf out :mode) :greeter))
+      ((and mode-str (string-equal mode-str "disabled"))
+       (setf (getf out :mode) :disabled)))
+    out))
+
+(defun %session-resolve-compositor-command (provider cfg)
+  "Resolve the session compositor command: prefer the active Pillar 2 generation
+for :GENERATION-SLOT (e.g. :desktop) when staged on disk, falling back to :COMPOSITOR."
+  (let ((slot (getf cfg :generation-slot)))
+    (when slot
+      (let ((root (or (getf cfg :generations-root)
+                      (session-provider-generations-root provider)
+                      *default-generations-root*)))
+        (let ((gens (ignore-errors (read-staged-generations slot :root root))))
+          (let ((active (find-if #'os-generation-active-p gens)))
+            (when (and active (%valid-session-command-p (os-generation-command active)))
+              (return-from %session-resolve-compositor-command
+                (os-generation-command active))))))))
+  (getf cfg :compositor))
+
+(defun %session-merge-env-strings (base extra)
+  "Merge EXTRA KEY=VALUE strings onto BASE, replacing any duplicate keys."
+  (if (null extra)
+      base
+      (flet ((env-key (s)
+               (let ((pos (position #\= s)))
+                 (if pos (subseq s 0 pos) s))))
+        (let ((extra-keys (mapcar #'env-key extra)))
+          (append (remove-if (lambda (s) (member (env-key s) extra-keys :test #'string=)) base)
+                  extra)))))
+
+(defun %session-build-env (username home shell runtime-dir session-id seat vt &optional extra-env)
+  (%session-merge-env-strings
+   (append (list (format nil "HOME=~A" home)
+                 (format nil "USER=~A" username)
+                 (format nil "SHELL=~A" shell)
+                 "PATH=/usr/local/bin:/usr/bin:/bin"
+                 "LANG=C.UTF-8"
+                 (format nil "XDG_RUNTIME_DIR=~A" runtime-dir)
+                 (format nil "XDG_SESSION_ID=~A" session-id)
+                 (format nil "XDG_SEAT=~A" seat))
+           (when vt
+             (list (format nil "XDG_VTNR=~D" vt))))
+   extra-env))
 
 (defun %session-spawn-child (provider cmd &key username uid gid home shell runtime-dir
-                                               session-id seat vt working-dir)
+                                               session-id seat vt working-dir
+                                               extra-env log-path)
   "Spawn CMD as USERNAME (using lilac-spawn when running as root or when a custom
 spawn-helper is injected, or directly via sb-ext:run-program in unprivileged tests).
 Returns (values process-or-nil pid-or-nil)."
-  (let* ((env (%session-build-env username home shell runtime-dir session-id seat vt))
+  (let* ((env (%session-build-env username home shell runtime-dir session-id seat vt extra-env))
          (chdir (cond
                   ((and working-dir (probe-file working-dir)) working-dir)
                   ((and home (probe-file home)) home)
@@ -529,6 +632,9 @@ Returns (values process-or-nil pid-or-nil)."
              (use-spawn (and spawn-ok
                              (or (zerop (sb-posix:geteuid))
                                  (string/= spawn *default-session-spawn-helper*))))
+             (out-target (if (and log-path (%valid-session-abs-path-p log-path))
+                             log-path
+                             nil))
              (proc (if use-spawn
                        (let ((args (list "--null-stdin" "--clear-env" "--user" username)))
                          (when chdir
@@ -537,10 +643,16 @@ Returns (values process-or-nil pid-or-nil)."
                            (setf args (append args (list "--env" kv))))
                          (setf args (append args (list "--" exe) (rest cmd)))
                          (sb-ext:run-program spawn args
-                                             :input nil :output nil :error nil
+                                             :input nil
+                                             :output out-target
+                                             :if-output-exists :supersede
+                                             :error :output
                                              :search nil :wait nil))
                        (sb-ext:run-program exe (rest cmd)
-                                           :input nil :output nil :error nil
+                                           :input nil
+                                           :output out-target
+                                           :if-output-exists :supersede
+                                           :error :output
                                            :environment env
                                            :directory (when chdir
                                                         (sb-ext:parse-native-namestring
@@ -647,9 +759,10 @@ Returns (values process-or-nil pid-or-nil)."
                          :runtime-dir-root (%session-effective-runtime-root provider)))))
 
 (defmethod provider-start ((provider linux-session-provider))
-  (let ((cfg (handler-case
-                 (load-session-config :path (session-provider-config-path provider))
-               (error () (%default-disabled-session-config)))))
+  (let* ((raw-cfg (handler-case
+                      (load-session-config :path (session-provider-config-path provider))
+                    (error () (%default-disabled-session-config))))
+         (cfg (%session-apply-cmdline-overrides provider raw-cfg)))
     (setf (%session-provider-config provider) cfg)
     (when (and (eq (getf cfg :mode) :autologin)
                (getf cfg :autologin-user))
@@ -662,7 +775,7 @@ Returns (values process-or-nil pid-or-nil)."
                                     :seat (or (getf cfg :seat) "seat0")
                                     :vt (getf cfg :vt)
                                     :command (when (getf cfg :manage-compositor)
-                                               (getf cfg :compositor))
+                                               (%session-resolve-compositor-command provider cfg))
                                     :skip-auth t)))))
     t))
 
@@ -693,7 +806,7 @@ Returns (values process-or-nil pid-or-nil)."
          (eff-vt (if vt vt (getf cfg :vt)))
          (eff-cmd (or command
                       (when (getf cfg :manage-compositor)
-                        (getf cfg :compositor)))))
+                        (%session-resolve-compositor-command provider cfg)))))
     (unless (%valid-session-seat-p eff-seat)
       (%session-error :invalid-args "Invalid seat name ~S" eff-seat))
     (unless (%valid-session-vt-p eff-vt)
@@ -751,7 +864,9 @@ Returns (values process-or-nil pid-or-nil)."
                                     :runtime-dir runtime-dir
                                     :session-id sid
                                     :seat eff-seat :vt eff-vt
-                                    :working-dir (or (getf cfg :working-dir) home))
+                                    :working-dir (or (getf cfg :working-dir) home)
+                                    :extra-env (getf cfg :compositor-env)
+                                    :log-path (format nil "~A/compositor.log" runtime-dir))
             (setf (%session-record-compositor-proc rec) cproc
                   (%session-record-compositor-pid rec) cpid)))
         (setf (%session-record-state rec) :active

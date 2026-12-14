@@ -102,13 +102,15 @@ sys.exit(1)
   (let* ((dsk-cfg-path (namestring (merge-pathnames "image/desktop/mkosi.extra/etc/lilac/session.sexp"
                                                     (truename "."))))
          (cfg (load-session-config :path dsk-cfg-path)))
-    (check "staged desktop image session.sexp loads cleanly as :autologin for lilac"
+    (check "staged desktop image session.sexp loads cleanly as :greeter with :manage-compositor t and :generation-slot :desktop"
            (and (eql 1 (getf cfg :version))
-                (eq :autologin (getf cfg :mode))
+                (eq :greeter (getf cfg :mode))
                 (string= "lilac" (getf cfg :autologin-user))
                 (string= "seat0" (getf cfg :seat))
                 (eql 1 (getf cfg :vt))
-                (null (getf cfg :manage-compositor))
+                (eq t (getf cfg :manage-compositor))
+                (eq :desktop (getf cfg :generation-slot))
+                (member "LIBSEAT_BACKEND=seatd" (getf cfg :compositor-env) :test #'string=)
                 (string= "/run/user" (getf cfg :runtime-dir-root)))))
 
   ;; Missing file returns safe disabled default
@@ -616,6 +618,120 @@ sys.exit(1)
       (when logd-thr (ignore-errors (sb-thread:join-thread logd-thr)))
       (when logd-srv (ignore-errors (stop-logd-server logd-srv))))))
 
+(defclass mock-wait-greeter-backend (os-backend)
+  ((sessions :initform nil :accessor mock-wg-sessions)
+   (polls    :initform 0   :accessor mock-wg-polls)
+   (logins   :initform 0   :accessor mock-wg-logins))
+  (:default-initargs :name :mock-wait-greeter))
+
+(defmethod list-os-sessions ((b mock-wait-greeter-backend))
+  (copy-list (mock-wg-sessions b)))
+
+(defmethod get-os-session ((b mock-wait-greeter-backend) id)
+  (incf (mock-wg-polls b))
+  (let ((s (find id (mock-wg-sessions b) :key #'os-session-id :test #'string=)))
+    ;; Simulate compositor exiting on the second poll so wait-loop returns cleanly!
+    (when (and s (>= (mock-wg-polls b) 2))
+      (setf (mock-wg-sessions b) (remove s (mock-wg-sessions b))
+            (mock-wg-polls b) 0)
+      (return-from get-os-session nil))
+    s))
+
+(defmethod login-os-session ((b mock-wait-greeter-backend) username password &key seat vt command)
+  (declare (ignore command))
+  (unless (and (string= username "lilac") (string= password "ok"))
+    (error 'os-remote-error :backend b :operation :session-login
+                            :type :auth-failed :message "Invalid credentials"))
+  (incf (mock-wg-logins b))
+  (let ((s (make-instance 'os-session
+                          :id (format nil "sess-~D" (mock-wg-logins b))
+                          :user username :uid 1000 :gid 1000
+                          :seat (or seat "seat0") :vt vt
+                          :state :active :runtime-dir "/run/user/1000"
+                          :started-at 1)))
+    (push s (mock-wg-sessions b))
+    s))
+
+(defun test-vt1-greeter-loop-and-generations (tmpdir)
+  (let* ((base (format nil "~A/vt1-gen" tmpdir))
+         (cfg-path (format nil "~A/session.sexp" base))
+         (cmdline-path (format nil "~A/cmdline" base))
+         (gen-root (format nil "~A/generations" base))
+         (passwd-path (format nil "~A/passwd" base))
+         (group-path (format nil "~A/group" base))
+         (rt-root (format nil "~A/run-user" base))
+         (home-dir (format nil "~A/home/lilac" base))
+         (spawned-calls nil))
+    (ensure-directories-exist (format nil "~A/" home-dir))
+    (write-file-text passwd-path (format nil "lilac:x:1000:1000:LILAC:~A:/bin/bash~%" home-dir))
+    (write-file-text group-path (format nil "wheel:x:998:lilac~%"))
+    (stage-os-generation :desktop "gen-009"
+                         '("/opt/generix/generix-gen-009")
+                         :root gen-root
+                         :description "Test active desktop generation")
+    (write-file-text cfg-path
+                (format nil "(:version 1
+ :mode :greeter
+ :seat \"seat0\"
+ :vt 1
+ :autologin-user \"lilac\"
+ :manage-compositor t
+ :generation-slot :desktop
+ :generations-root ~S
+ :runtime-dir-root ~S
+ :compositor (\"/usr/bin/fallback-compositor\")
+ :compositor-env (\"LIBSEAT_BACKEND=seatd\" \"WLR_RENDERER=pixman\")
+ :working-dir ~S)" gen-root rt-root base))
+    (write-file-text cmdline-path (format nil "console=ttyS0 lilac.session_mode=autologin~%"))
+    (let ((cfg (load-session-config :path cfg-path)))
+      (check "load-session-config parses :generation-slot, :generations-root, and :compositor-env"
+             (and (eq :greeter (getf cfg :mode))
+                  (eq :desktop (getf cfg :generation-slot))
+                  (equal '("LIBSEAT_BACKEND=seatd" "WLR_RENDERER=pixman")
+                         (getf cfg :compositor-env)))))
+    (let ((prov (make-linux-session-provider
+                 :config-path cfg-path
+                 :cmdline-path cmdline-path
+                 :generations-root gen-root
+                 :passwd-path passwd-path
+                 :group-path group-path
+                 :runtime-dir-root rt-root
+                 :chown-p nil
+                 :spawn-fn (lambda (cmd &key user uid gid chdir env)
+                             (declare (ignore uid gid chdir))
+                             (push (list :cmd cmd :user user :env env) spawned-calls)
+                             4242))))
+      (provider-start prov)
+      (let ((comp-call (find "/opt/generix/generix-gen-009" spawned-calls
+                             :key (lambda (c) (first (getf c :cmd))) :test #'string=)))
+        (check "cmdline lilac.session_mode=autologin overrides :greeter and resolves active Pillar 2 :desktop generation + :compositor-env"
+               (and (= 1 (length (provider-list-sessions prov)))
+                    comp-call
+                    (member "LIBSEAT_BACKEND=seatd" (getf comp-call :env) :test #'string=)
+                    (member "WLR_RENDERER=pixman" (getf comp-call :env) :test #'string=))))
+      (provider-stop prov))
+    ;; Test run-greeter-session :wait-p t :loop-p t through 2 full login -> wait-for-logout cycles
+    (let* ((mb (make-instance 'mock-wait-greeter-backend))
+           (in (make-string-input-stream (format nil "lilac~%ok~%lilac~%ok~%")))
+           (out (make-string-output-stream)))
+      (multiple-value-bind (sess status)
+          (run-greeter-session mb :input in :output out
+                               :seat "seat0" :vt 1
+                               :wait-p t :loop-p t :poll-seconds 0.01)
+        (let ((text (get-output-stream-string out)))
+          (check "run-greeter-session --loop waits for session logout and re-prompts cleanly for second login"
+                 (and sess
+                      (eq :ok status)
+                      (= 2 (mock-wg-logins mb))
+                      (string= "sess-2" (os-session-id sess))
+                      (search "Session sess-1 active" text)
+                      (search "Session sess-2 active" text))))))
+    (let ((parsed (parse-ctl-args '("greeter" "--seat" "seat0" "--vt" "1" "--loop"))))
+      (check "parse-ctl-args parses greeter --loop and sets :wait-p and :loop-p"
+             (and (eq :greeter (getf parsed :command))
+                  (getf parsed :wait-p)
+                  (getf parsed :loop-p))))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Runner
 ;;; ---------------------------------------------------------------------------
@@ -627,7 +743,8 @@ sys.exit(1)
          (progn
            (test-session-config-and-passwd tmpdir)
            (test-provider-autologin-and-reaping tmpdir)
-           (test-end-to-end-session-stack tmpdir))
+           (test-end-to-end-session-stack tmpdir)
+           (test-vt1-greeter-loop-and-generations tmpdir))
       (rm-rf tmpdir)))
   (format t "~&Session manager results: ~D passed, ~D failed.~%" *pass* *fail*)
   (sb-ext:exit :code (if (zerop *fail*) 0 1)))

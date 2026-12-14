@@ -899,6 +899,8 @@
   (let ((seat "seat0")
         (vt 1)
         (once nil)
+        (wait-p nil)
+        (loop-p nil)
         (sexp (getf base :sexp))
         (command nil)
         (cur rest))
@@ -910,6 +912,8 @@
            (return))
           ((string= tok "--sexp") (setf sexp t))
           ((string= tok "--once") (setf once t))
+          ((string= tok "--wait") (setf wait-p t))
+          ((string= tok "--loop") (setf loop-p t wait-p t))
           ((string= tok "--seat")
            (unless cur
              (return-from %ctl-parse-greeter
@@ -934,6 +938,8 @@
                          :seat seat
                          :vt vt
                          :once once
+                         :wait-p wait-p
+                         :loop-p loop-p
                          :exec-command command)))))
 
 (defun %ctl-parse-no-arg-command (cmd rest base)
@@ -1716,9 +1722,23 @@ Returns a plist describing global socket/format options and the parsed command."
   (handler-case (funcall thunk)
     (os-backend-error () nil)))
 
+(defun %ctl-unwrap-stream (stream)
+  "Unwrap SYNONYM-STREAM / TWO-WAY-STREAM / ECHO-STREAM to the underlying FD-STREAM."
+  (loop repeat 8
+        do (cond
+             ((typep stream 'synonym-stream)
+              (setf stream (symbol-value (synonym-stream-symbol stream))))
+             ((typep stream 'two-way-stream)
+              (setf stream (two-way-stream-input-stream stream)))
+             ((typep stream 'echo-stream)
+              (setf stream (echo-stream-input-stream stream)))
+             (t (return stream))))
+  stream)
+
 (defun %ctl-stream-tty-fd (stream)
   "Return the integer file descriptor of STREAM if it is a TTY, else NIL."
-  (let ((fd (ignore-errors (sb-sys:fd-stream-fd stream))))
+  (let* ((underlying (%ctl-unwrap-stream stream))
+         (fd (ignore-errors (sb-sys:fd-stream-fd underlying))))
     (when (and (integerp fd) (>= fd 0)
                (ignore-errors (not (zerop (sb-unix:unix-isatty fd)))))
       fd)))
@@ -1815,62 +1835,112 @@ via POSIX termios and restoring it in UNWIND-PROTECT."
       (handler-case (machine-instance) (error () nil))
       "lilac"))
 
+(defun %greeter-find-active-session-for-seat (backend seat vt)
+  "Return an active/locked OS-SESSION on SEAT (and matching VT when VT is non-nil), or NIL."
+  (handler-case
+      (find-if (lambda (s)
+                 (and (string= (or (os-session-seat s) "") seat)
+                      (or (null vt) (eql (os-session-vt s) vt))
+                      (member (os-session-state s) '(:opening :active :locked) :test #'eq)))
+               (list-os-sessions backend))
+    (error () nil)))
+
+(defun %greeter-wait-for-session-end (backend session-id &key (poll-seconds 0.3))
+  "Sleep quietly without reading stdin until SESSION-ID is no longer active."
+  (loop
+    (let ((live (handler-case (get-os-session backend session-id)
+                  (error () nil))))
+      (unless (and live
+                   (member (os-session-state live) '(:opening :active :locked) :test #'eq))
+        (return t)))
+    (sleep poll-seconds)))
+
 (defun run-greeter-session (backend &key (input *standard-input*)
                                       (output *standard-output*)
                                       (seat "seat0")
                                       (vt 1)
                                       command
-                                      once-p)
+                                      once-p
+                                      wait-p
+                                      loop-p
+                                      (poll-seconds 0.3))
   "Minimal Common Lisp TUI login greeter over os-protocol.
 Prompts for username and password (echo disabled on TTY), calls LOGIN-OS-SESSION,
 and loops on authentication failure unless ONCE-P is true.
+When WAIT-P or LOOP-P is true, waits silently while any session on SEAT/VT is
+active (never contending for TTY input with the Wayland compositor), and with
+LOOP-P re-displays the login screen automatically after logout.
 Returns (values os-session-or-nil status-keyword)."
-  (let ((hostname (%ctl-read-hostname)))
-    (format output "~%========================================~%")
-    (format output "  LILAC OS Login (~A)~%" hostname)
-    (format output "  Seat: ~A~@[   VT: ~D~]~%" seat vt)
-    (format output "========================================~%")
-    (finish-output output)
-    (loop
-      (write-string "Username: " output)
-      (finish-output output)
-      (let ((raw-user (read-line input nil :eof)))
-        (when (eq raw-user :eof)
-          (return (values nil :eof)))
-        (let ((username (string-trim '(#\Space #\Tab #\Return #\Newline) raw-user)))
-          (cond
-            ((zerop (length username))
-             (when once-p
-               (return (values nil :empty))))
-            (t
-             (let* ((tty-p (not (null (%ctl-stream-tty-fd input))))
-                    (password
-                      (if tty-p
-                          (%ctl-read-password-from-stream input output "Password: ")
-                          (progn
-                            (write-string "Password: " output)
-                            (finish-output output)
-                            (let ((raw-pw (read-line input nil :eof)))
-                              (when (eq raw-pw :eof)
-                                (return (values nil :eof)))
-                              (string-right-trim '(#\Return) raw-pw))))))
-               (handler-case
-                   (let ((sess (login-os-session backend username password
-                                                 :seat seat :vt vt :command command)))
-                     (format output "~%Welcome, ~A! Session ~A active (~A).~%"
-                             (os-session-user sess)
-                             (os-session-id sess)
-                             (os-session-runtime-dir sess))
-                     (finish-output output)
-                     (return (values sess :ok)))
-                 (error (c)
-                   (format output "Login failed: ~A~%"
-                           (if (typep c 'os-backend-error)
-                               (or (os-error-message c) (princ-to-string c))
-                               (princ-to-string c)))
-                   (finish-output output)
-                   (when once-p
-                     (return (values nil :failed)))))))))))))
+  (let* ((tty-p (not (null (%ctl-stream-tty-fd input))))
+         (should-wait (or wait-p loop-p))
+         (last-sess nil))
+    (flet ((print-banner ()
+             (let ((hostname (%ctl-read-hostname)))
+               (when tty-p
+                 ;; ANSI clear screen + cursor home on real VT1
+                 (format output "~C[2J~C[H" #\Escape #\Escape))
+               (format output "~%========================================~%")
+               (format output "  LILAC OS Login (~A)~%" hostname)
+               (format output "  Seat: ~A~@[   VT: ~D~]~%" seat vt)
+               (format output "========================================~%")
+               (finish-output output))))
+      (loop
+        ;; If a session (e.g. autologin) is already active on this seat/VT, wait for it to finish
+        (when should-wait
+          (let ((existing (%greeter-find-active-session-for-seat backend seat vt)))
+            (when existing
+              (setf last-sess existing)
+              (%greeter-wait-for-session-end backend (os-session-id existing)
+                                             :poll-seconds poll-seconds))))
+        (print-banner)
+        (let ((logged-in
+                (loop
+                  (write-string "Username: " output)
+                  (finish-output output)
+                  (let ((raw-user (read-line input nil :eof)))
+                    (when (eq raw-user :eof)
+                      (return-from run-greeter-session
+                        (values last-sess (if last-sess :ok :eof))))
+                    (let ((username (string-trim '(#\Space #\Tab #\Return #\Newline) raw-user)))
+                      (cond
+                        ((zerop (length username))
+                         (when once-p
+                           (return-from run-greeter-session (values nil :empty))))
+                        (t
+                         (let ((password
+                                 (if tty-p
+                                     (%ctl-read-password-from-stream input output "Password: ")
+                                     (progn
+                                       (write-string "Password: " output)
+                                       (finish-output output)
+                                       (let ((raw-pw (read-line input nil :eof)))
+                                         (when (eq raw-pw :eof)
+                                           (return-from run-greeter-session
+                                             (values last-sess (if last-sess :ok :eof))))
+                                         (string-right-trim '(#\Return) raw-pw))))))
+                           (handler-case
+                               (let ((sess (login-os-session backend username password
+                                                             :seat seat :vt vt :command command)))
+                                 (format output "~%Welcome, ~A! Session ~A active (~A).~%"
+                                         (os-session-user sess)
+                                         (os-session-id sess)
+                                         (os-session-runtime-dir sess))
+                                 (finish-output output)
+                                 (return sess))
+                             (error (c)
+                               (format output "Login failed: ~A~%"
+                                       (if (typep c 'os-backend-error)
+                                           (or (os-error-message c) (princ-to-string c))
+                                           (princ-to-string c)))
+                               (finish-output output)
+                               (when once-p
+                                 (return-from run-greeter-session (values nil :failed)))))))))))))
+          (setf last-sess logged-in)
+          (when should-wait
+            (%greeter-wait-for-session-end backend (os-session-id logged-in)
+                                           :poll-seconds poll-seconds))
+          (unless (and loop-p (not once-p))
+            (return (values logged-in :ok))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Command execution
@@ -2460,7 +2530,9 @@ output to STREAM. Returns (values structured-result exit-code)."
                                   :seat (or (getf parsed-opts :seat) "seat0")
                                   :vt (getf parsed-opts :vt)
                                   :command (getf parsed-opts :exec-command)
-                                  :once-p (getf parsed-opts :once))
+                                  :once-p (getf parsed-opts :once)
+                                  :wait-p (getf parsed-opts :wait-p)
+                                  :loop-p (getf parsed-opts :loop-p))
            (if sess
                (let ((pure (%ctl-to-sexp sess)))
                  (when sexp

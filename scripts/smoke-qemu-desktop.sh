@@ -6,6 +6,7 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 IMAGE_RAW="${1:-$REPO_DIR/image/desktop/mkosi.output/lilac-desktop.raw}"
 CL_INIT_BIN="${CL_INIT_BIN:-$REPO_DIR/../lilac-init/build/cl-init}"
 SCREENSHOT_OUT="${LILAC_DESKTOP_SCREENSHOT:-$REPO_DIR/build/qemu-generix-boot.png}"
+GREETER_SCREENSHOT_OUT="${LILAC_GREETER_SCREENSHOT:-$REPO_DIR/build/qemu-greeter.png}"
 TIMEOUT_SECS="${LILAC_DESKTOP_TIMEOUT:-90}"
 RAM_MB="${LILAC_DESKTOP_RAM:-2048}"
 
@@ -23,7 +24,6 @@ CTL_SOCK="$TMPDIR/ctl.sock"
 MON_SOCK="$TMPDIR/mon.sock"
 SERIAL_LOG="$TMPDIR/serial.log"
 DISK_COPY="$TMPDIR/disk.raw"
-PPM_FILE="$TMPDIR/screen.ppm"
 QEMU_PID=""
 
 cleanup() {
@@ -76,6 +76,7 @@ qemu-system-x86_64 \
   -device qemu-xhci \
   -device usb-kbd \
   -device usb-tablet \
+  -device virtio-rng-pci \
   -nic user,model=virtio-net-pci \
   -no-reboot \
   -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
@@ -107,91 +108,53 @@ if [[ "$READY" -ne 1 ]]; then
 fi
 echo "[desktop-smoke] PASS: PID 1 ready banner observed on ttyS0"
 
-# 2. Wait for :SEATD, :LILAC-LOGD, and :GENERIX to reach :RUNNING (:READY-P T -> wayland-0 bound!)
-GEN_OK=0
-for _ in $(seq 1 $((TIMEOUT_SECS * 2))); do
-  GEN_SVC="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :inspect-object :args (:kind :service :name :generix))' 2>/dev/null | tr '\n' ' ' || true)"
-  if grep -q ':STATE :RUNNING' <<<"$GEN_SVC" && grep -q ':READY-P T' <<<"$GEN_SVC"; then
-    GEN_OK=1
-    break
-  fi
-  if grep -q ':STATE :FAILED' <<<"$GEN_SVC"; then
-    echo "[desktop-smoke] FAIL: :GENERIX entered :FAILED state!" >&2
-    echo "$GEN_SVC" >&2
-    "$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :recent-logs :args (:limit 40 :subsystem :generix))' >&2 || true
-    "$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :recent-logs :args (:limit 40 :subsystem :seatd))' >&2 || true
+# 2. Wait for :LILAC-LOGD, :LILAC-HOSTD, :SEATD, and :GREETER to come up
+for svc in lilac-logd lilac-hostd seatd greeter; do
+  SVC_OK=0
+  for _ in $(seq 1 120); do
+    INFO="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" "(:op :inspect-object :args (:kind :service :name :$svc))" 2>/dev/null | tr '\n' ' ' || true)"
+    if grep -q ':STATE :RUNNING' <<<"$INFO" && grep -q ':READY-P T' <<<"$INFO"; then
+      SVC_OK=1
+      break
+    fi
+    sleep 0.25
+  done
+  if [[ "$SVC_OK" -ne 1 ]]; then
+    echo "[desktop-smoke] FAIL: :$svc did not reach :RUNNING + :READY-P T!" >&2
+    "$CL_INIT_BIN" --ctl "$CTL_SOCK" list >&2 || true
     exit 1
   fi
-  sleep 0.5
 done
+echo "[desktop-smoke] PASS: :LILAC-LOGD, :LILAC-HOSTD, :SEATD, and unprivileged VT1 :GREETER running!"
 
-if [[ "$GEN_OK" -ne 1 ]]; then
-  echo "[desktop-smoke] FAIL: Timed out waiting for :GENERIX to bind /run/user/1000/wayland-0" >&2
-  "$CL_INIT_BIN" --ctl "$CTL_SOCK" list >&2 || true
-  "$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :recent-logs :args (:limit 40 :subsystem :generix))' >&2 || true
-  "$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :recent-logs :args (:limit 20 :subsystem :seatd))' >&2 || true
-  "$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :recent-logs :args (:limit 20 :subsystem :udev-trigger))' >&2 || true
-  exit 1
-fi
-echo "[desktop-smoke] PASS: :GENERIX running on real DRM/KMS via seatd and bound /run/user/1000/wayland-0!"
-echo "[desktop-smoke] generix -> $GEN_SVC"
+# Helper: capture PPM via QEMU monitor -> RGB PNG with pixel diversity check
+capture_png() {
+  local out_png="$1"
+  local ppm_file="$TMPDIR/screen-$(basename "$out_png").ppm"
+  mkdir -p "$(dirname "$out_png")"
+  python3 - "$MON_SOCK" "$ppm_file" "$out_png" <<'PY'
+import socket, struct, sys, time, zlib
 
-LOGD_SVC="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :inspect-object :args (:kind :service :name :lilac-logd))' 2>/dev/null | tr '\n' ' ' || true)"
-if ! grep -q ':STATE :RUNNING' <<<"$LOGD_SVC"; then
-  echo "[desktop-smoke] FAIL: :LILAC-LOGD not running: $LOGD_SVC" >&2
-  exit 1
-fi
-echo "[desktop-smoke] PASS: :LILAC-LOGD running alongside graphical desktop"
-
-HOSTD_OK=0
-for _ in $(seq 1 60); do
-  HOSTD_SVC="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :inspect-object :args (:kind :service :name :lilac-hostd))' 2>/dev/null | tr '\n' ' ' || true)"
-  if grep -q ':STATE :RUNNING' <<<"$HOSTD_SVC" && grep -q ':READY-P T' <<<"$HOSTD_SVC"; then
-    HOSTD_OK=1
-    break
-  fi
-  sleep 0.25
-done
-if [[ "$HOSTD_OK" -ne 1 ]]; then
-  echo "[desktop-smoke] FAIL: :LILAC-HOSTD did not reach :RUNNING + :READY-P T!" >&2
-  "$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :recent-logs :args (:limit 30 :subsystem :lilac-hostd))' >&2 || true
-  exit 1
-fi
-echo "[desktop-smoke] PASS: :LILAC-HOSTD running alongside graphical desktop (auto-DHCP active)"
-
-# 3. Capture live QEMU framebuffer screenshot via monitor screendump
-sleep 3
-GEN_LOGS="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :recent-logs :args (:limit 15 :subsystem :generix))' 2>/dev/null || true)"
-echo "[desktop-smoke] generix logs (tail):"
-echo "$GEN_LOGS" | tail -n 15
-if [[ -S "$MON_SOCK" ]]; then
-  python3 - "$MON_SOCK" "$PPM_FILE" <<'PY' || true
-import socket, sys, time
+mon_sock, ppm_path, png_path = sys.argv[1:4]
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(3.0)
-s.connect(sys.argv[1])
+s.connect(mon_sock)
 time.sleep(0.1)
 try:
     s.recv(4096)
 except Exception:
     pass
-s.sendall(f"screendump {sys.argv[2]}\n".encode())
+s.sendall(f"screendump {ppm_path}\n".encode())
 time.sleep(0.5)
 try:
     s.recv(4096)
 except Exception:
     pass
 s.close()
-PY
-  if [[ -s "$PPM_FILE" ]]; then
-    mkdir -p "$(dirname "$SCREENSHOT_OUT")"
-    python3 - "$PPM_FILE" "$SCREENSHOT_OUT" <<'PY'
-import struct, sys, zlib
 
-with open(sys.argv[1], "rb") as f:
+with open(ppm_path, "rb") as f:
     data = f.read()
 
-# Parse binary PPM (P6) header
 idx = 0
 tokens = []
 while len(tokens) < 4:
@@ -205,16 +168,14 @@ while len(tokens) < 4:
     while idx < len(data) and data[idx] not in b" \t\r\n#":
         idx += 1
     tokens.append(data[start:idx])
-# Skip single whitespace byte after maxval
 idx += 1
 magic, w_b, h_b, maxval_b = tokens
 assert magic == b"P6", f"unexpected PPM magic: {magic!r}"
 w, h, maxval = int(w_b), int(h_b), int(maxval_b)
-assert maxval == 255, f"unexpected maxval: {maxval}"
+assert maxval == 255
 rgb = data[idx:idx + w * h * 3]
-assert len(rgb) == w * h * 3, f"short PPM payload: {len(rgb)} != {w*h*3}"
+assert len(rgb) == w * h * 3
 
-# Sample pixel diversity
 sample_colors = set()
 step = max(1, (w * h) // 20000)
 for p in range(0, w * h, step):
@@ -222,7 +183,6 @@ for p in range(0, w * h, step):
     sample_colors.add((rgb[o], rgb[o+1], rgb[o+2]))
 non_black = any(c != (0, 0, 0) for c in sample_colors)
 
-# Encode RGB PNG with pure stdlib zlib + struct
 def png_chunk(ctype, payload):
     c = ctype + payload
     return struct.pack(">I", len(payload)) + c + struct.pack(">I", zlib.crc32(c) & 0xffffffff)
@@ -230,7 +190,7 @@ def png_chunk(ctype, payload):
 stride = w * 3
 raw = bytearray()
 for y in range(h):
-    raw.append(0)  # filter type 0 (None)
+    raw.append(0)
     raw.extend(rgb[y * stride:(y + 1) * stride])
 
 ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
@@ -240,17 +200,91 @@ png = (
     + png_chunk(b"IDAT", zlib.compress(bytes(raw), 6))
     + png_chunk(b"IEND", b"")
 )
-with open(sys.argv[2], "wb") as out:
+with open(png_path, "wb") as out:
     out.write(png)
 
-print(f"[desktop-smoke] Screenshot saved: {sys.argv[2]} ({w}x{h}, non_black={non_black}, sampled_colors={len(sample_colors)})")
+print(f"[desktop-smoke] Screenshot saved: {png_path} ({w}x{h}, non_black={non_black}, sampled_colors={len(sample_colors)})")
 if not non_black or len(sample_colors) < 2:
-    print("[desktop-smoke] WARN: Framebuffer appears blank or single-color!", file=sys.stderr)
+    print("[desktop-smoke] FAIL: Framebuffer appears blank or single-color!", file=sys.stderr)
+    sys.exit(2)
 PY
-  fi
-fi
+}
 
-# 4. Clean poweroff via ttyS1
+send_keys() {
+  python3 - "$MON_SOCK" "$@" <<'PY'
+import socket, sys, time
+
+mon_sock = sys.argv[1]
+keys = sys.argv[2:]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(3.0)
+s.connect(mon_sock)
+time.sleep(0.1)
+try:
+    s.recv(4096)
+except Exception:
+    pass
+for k in keys:
+    s.sendall(f"sendkey {k}\n".encode())
+    time.sleep(0.08)
+    try:
+        s.recv(4096)
+    except Exception:
+        pass
+s.close()
+PY
+}
+
+# 3. Give VT1 greeter 1.5s to render banner, capture greeter screenshot, then log in via real USB keyboard!
+sleep 1.5
+capture_png "$GREETER_SCREENSHOT_OUT"
+
+echo "[desktop-smoke] Typing 'lilac' + 'lilac' into VT1 CL greeter via USB keyboard..."
+send_keys l i l a c ret
+sleep 0.6
+send_keys l i l a c ret
+
+# 4. Wait for seatd to open a client (Generix DRM/KMS active!) and give Generix 4s to render + spawn foot
+SEAT_OK=0
+for _ in $(seq 1 60); do
+  if grep -q "Opened client 1 on seat0" "$SERIAL_LOG" 2>/dev/null; then
+    SEAT_OK=1
+    break
+  fi
+  sleep 0.25
+done
+if [[ "$SEAT_OK" -ne 1 ]]; then
+  echo "[desktop-smoke] FAIL: Generix did not open seat0 after VT1 greeter login!" >&2
+  tail -n 50 "$SERIAL_LOG" >&2 || true
+  exit 1
+fi
+sleep 4
+echo "[desktop-smoke] PASS: VT1 greeter authenticated 'lilac' via PAM and launched Generix on real DRM/KMS!"
+capture_png "$SCREENSHOT_OUT"
+
+# 5. Exit Generix via Super+Esc -> Enter (quit confirmation) and verify seat0 releases cleanly back to greeter!
+echo "[desktop-smoke] Sending Super+Esc + Enter to exit Generix and return to VT1 greeter..."
+send_keys meta_l-esc
+sleep 0.5
+send_keys ret
+LOGOUT_OK=0
+for _ in $(seq 1 40); do
+  if grep -q "Removed client 1 from seat0" "$SERIAL_LOG" 2>/dev/null; then
+    LOGOUT_OK=1
+    break
+  fi
+  sleep 0.25
+done
+if [[ "$LOGOUT_OK" -ne 1 ]]; then
+  echo "[desktop-smoke] FAIL: Generix did not cleanly disconnect from seat0 on Super+Esc!" >&2
+  tail -n 40 "$SERIAL_LOG" >&2 || true
+  exit 1
+fi
+sleep 1.5
+capture_png "$REPO_DIR/build/qemu-greeter-after-logout.png"
+echo "[desktop-smoke] PASS: Clean logout returned seat0 to VT1 greeter!"
+
+# 6. Clean poweroff via ttyS1
 "$CL_INIT_BIN" --ctl "$CTL_SOCK" poweroff >/dev/null
 for _ in $(seq 1 50); do
   kill -0 "$QEMU_PID" 2>/dev/null || break
@@ -264,4 +298,4 @@ if grep -qi "Kernel panic" "$SERIAL_LOG"; then
   tail -n 40 "$SERIAL_LOG" >&2
   exit 1
 fi
-echo "[desktop-smoke] PASS: Clean graphical QEMU desktop boot & poweroff with zero kernel panics!"
+echo "[desktop-smoke] PASS: Full boot -> VT1 greeter -> login -> Generix -> Super+Esc logout -> poweroff passed with zero kernel panics!"
