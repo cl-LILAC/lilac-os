@@ -43,6 +43,12 @@
    #:authenticate-os-user
    #:revoke-os-auth
    #:exec-os-privileged
+   #:list-os-sessions
+   #:get-os-session
+   #:login-os-session
+   #:logout-os-session
+   #:lock-os-session
+   #:unlock-os-session
    #:list-os-logs
    #:query-os-logs
    #:submit-os-log
@@ -158,6 +164,19 @@
    #:os-audio-cards
    #:os-audio-default-sink
    #:os-audio-default-source
+   #:os-session
+   #:os-session-id
+   #:os-session-user
+   #:os-session-uid
+   #:os-session-gid
+   #:os-session-seat
+   #:os-session-vt
+   #:os-session-state
+   #:os-session-runtime-dir
+   #:os-session-user-supervisor-pid
+   #:os-session-compositor-pid
+   #:os-session-started-at
+   #:os-session-metadata
    #:os-log-record
    #:os-log-seq
    #:os-log-source
@@ -304,6 +323,23 @@
    #:parse-wpctl-status
    #:parse-wpctl-volume
    #:parse-proc-asound-cards
+   ;; Pluggable Session / Login Manager (ADR-011 Slice 3)
+   #:*default-session-config-path*
+   #:session-provider-error
+   #:session-error-type
+   #:session-error-message
+   #:session-provider
+   #:provider-list-sessions
+   #:provider-get-session
+   #:provider-login-session
+   #:provider-logout-session
+   #:provider-lock-session
+   #:provider-unlock-session
+   #:provider-reap-sessions
+   #:linux-session-provider
+   #:make-linux-session-provider
+   #:load-session-config
+   #:resolve-user-passwd-entry
    #:hostd-server
    #:hostd-server-running-p
    #:hostd-server-policy-path
@@ -353,6 +389,7 @@
    #:make-lilac-system-backend
    #:parse-ctl-args
    #:execute-ctl-command
+   #:run-greeter-session
    #:lilac-ctl-cli-main
    ;; Systemd .service -> lilac-init S-expression importer (Path C)
    #:unit-import-error

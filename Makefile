@@ -18,6 +18,7 @@ test:
 	$(SBCL) --noinform --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-power-audio.lisp
 	$(SBCL) --noinform --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-guests.lisp
 	$(SBCL) --noinform --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-auth-policy.lisp
+	$(SBCL) --noinform --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-session.lisp
 	$(SBCL) --noinform --non-interactive --load tests/test-generix-bridge.lisp
 
 build-auth:

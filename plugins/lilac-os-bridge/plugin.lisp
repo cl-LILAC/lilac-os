@@ -44,6 +44,7 @@
    #:os-network-link-presentation
    #:os-power-status-presentation
    #:os-audio-node-presentation
+   #:os-session-presentation
    #:foreign-guest-presentation
    ;; LILAC OS Desk application & interactive API
    #:lilac-os-desk
@@ -72,6 +73,7 @@
    #:desk-net-summary-label
    #:desk-power-summary-label
    #:desk-audio-summary-label
+   #:desk-session-summary-label
    #:cycle-log-source-filter
    #:cycle-log-level-filter
    #:start-selected-service
@@ -217,6 +219,8 @@ with automatic user-session cl-init discovery when XDG_RUNTIME_DIR is set."
   "A live host power, battery, backlight, and profile snapshot (CL-LBLM:OS-POWER-STATUS).")
 (define-presentation-type os-audio-node-presentation (presentation-object)
   "A host audio sink or source node (CL-LBLM:OS-AUDIO-NODE).")
+(define-presentation-type os-session-presentation (presentation-object)
+  "An active LILAC OS login session (CL-LBLM:OS-SESSION).")
 (define-presentation-type foreign-guest-presentation (presentation-object)
   "A Pillar 4 contained foreign Linux application descriptor (CL-LBLM:FOREIGN-GUEST-APP).")
 
@@ -273,6 +277,14 @@ with automatic user-session cl-init discovery when XDG_RUNTIME_DIR is set."
                   (cl-lblm:os-audio-node-kind obj)
                   (cl-lblm:os-audio-node-id obj)
                   (cl-lblm:os-audio-node-name obj))))
+
+(defmethod present-object ((obj cl-lblm:os-session))
+  (values 'os-session-presentation
+          (format nil "#<OS-SESSION ~A ~A@~A ~A>"
+                  (cl-lblm:os-session-id obj)
+                  (cl-lblm:os-session-user obj)
+                  (cl-lblm:os-session-seat obj)
+                  (cl-lblm:os-session-state obj))))
 
 (defmethod present-object ((obj cl-lblm:foreign-guest-app))
   (values 'foreign-guest-presentation
@@ -521,6 +533,44 @@ with automatic user-session cl-init discovery when XDG_RUNTIME_DIR is set."
                                   "-")))
     (%inspector-label (format nil "Metadata   ~S" (cl-lblm:os-audio-node-metadata obj))))))
 
+(defmethod inspect-object ((obj cl-lblm:os-session) (body ui-vstack))
+  (let* ((status-line (%inspector-label ""))
+         (sid (cl-lblm:os-session-id obj)))
+    (%set-inspector-widgets
+     body
+     (list
+      (%inspector-label (format nil "Session   ~A   User ~A"
+                                sid (cl-lblm:os-session-user obj))
+                        :accent)
+      (%inspector-label (format nil "UID/GID   ~D/~D   Seat   ~A   VT   ~A"
+                                (cl-lblm:os-session-uid obj)
+                                (cl-lblm:os-session-gid obj)
+                                (cl-lblm:os-session-seat obj)
+                                (or (cl-lblm:os-session-vt obj) "-")))
+      (%inspector-label (format nil "State   ~S   Runtime Dir   ~A"
+                                (cl-lblm:os-session-state obj)
+                                (cl-lblm:os-session-runtime-dir obj)))
+      (%inspector-label (format nil "Supervisor PID   ~A   Compositor PID   ~A"
+                                (or (cl-lblm:os-session-user-supervisor-pid obj) "-")
+                                (or (cl-lblm:os-session-compositor-pid obj) "-")))
+      (make-instance 'ui-hstack :gap 6 :padding 2
+        :children (list
+                   (%inspector-button "Lock"
+                     (lambda ()
+                       (handler-case
+                           (progn
+                             (cl-lblm:lock-os-session (current-lilac-os-backend) sid)
+                             (setf (ui-label-text status-line) (format nil "Locked session ~A" sid)))
+                         (error (c) (setf (ui-label-text status-line) (%format-error-summary c))))))
+                   (%inspector-button "Logout"
+                     (lambda ()
+                       (handler-case
+                           (progn
+                             (cl-lblm:logout-os-session (current-lilac-os-backend) sid)
+                             (setf (ui-label-text status-line) (format nil "Logged out session ~A" sid)))
+                         (error (c) (setf (ui-label-text status-line) (%format-error-summary c))))))))
+      status-line))))
+
 (defmethod inspect-object ((obj cl-lblm:foreign-guest-app) (body ui-vstack))
   (let ((tier (%safe-accessor (find-symbol "GUEST-TIER" :cl-lblm) obj nil))
         (desc (%safe-accessor (find-symbol "GUEST-DESCRIPTION" :cl-lblm) obj "")))
@@ -566,6 +616,7 @@ with automatic user-session cl-init discovery when XDG_RUNTIME_DIR is set."
    (net-summary-label  :accessor desk-net-summary-label)
    (power-summary-label :accessor desk-power-summary-label)
    (audio-summary-label :accessor desk-audio-summary-label)
+   (session-summary-label :accessor desk-session-summary-label)
    (status-label       :initform (make-instance 'ui-label :text "Ready") :reader desk-status-label)
    (refresh-lock       :initform (sb-thread:make-mutex :name "lilac-desk-refresh")
                        :reader   %desk-refresh-lock)
@@ -761,6 +812,21 @@ with automatic user-session cl-init discovery when XDG_RUNTIME_DIR is set."
             up (length links)
             (if ns (%join-strings ns ", ") "none"))))
 
+(defun %format-session-summary (sessions)
+  (if (null sessions)
+      "Sessions: none"
+      (format nil "Sessions: ~D active (~A)"
+              (length sessions)
+              (%join-strings
+               (mapcar (lambda (s)
+                         (format nil "~A ~A@~A [~A]"
+                                 (cl-lblm:os-session-id s)
+                                 (cl-lblm:os-session-user s)
+                                 (cl-lblm:os-session-seat s)
+                                 (%format-keyword-name (cl-lblm:os-session-state s))))
+                       sessions)
+               ", "))))
+
 (defun %fetch-desk-snapshot (backend svc-backend log-source log-level scope)
   "Fetch all 5 tabs' backend data without touching any UI widgets. Safe on a background thread."
   (let ((services nil) (services-err nil)
@@ -771,6 +837,7 @@ with automatic user-session cl-init discovery when XDG_RUNTIME_DIR is set."
         (links nil) (dns nil) (net-err nil)
         (power nil) (power-err nil) (power-conn-err nil)
         (audio nil) (audio-err nil) (audio-conn-err nil)
+        (sessions nil) (sessions-err nil) (sessions-conn-err nil)
         (guests nil))
     (handler-case
         (setf services (cl-lblm:list-os-services svc-backend))
@@ -812,6 +879,11 @@ with automatic user-session cl-init discovery when XDG_RUNTIME_DIR is set."
       (cl-lblm:os-backend-error (c)
         (setf audio-err (%format-error-summary c)
               audio-conn-err (typep c 'cl-lblm:os-connection-error))))
+    (handler-case
+        (setf sessions (cl-lblm:list-os-sessions backend))
+      (cl-lblm:os-backend-error (c)
+        (setf sessions-err (%format-error-summary c)
+              sessions-conn-err (typep c 'cl-lblm:os-connection-error))))
     (setf guests (cl-lblm:list-foreign-guests))
     (list :scope scope
           :log-source log-source
@@ -824,6 +896,7 @@ with automatic user-session cl-init discovery when XDG_RUNTIME_DIR is set."
           :links links :dns dns :net-err net-err
           :power power :power-err power-err :power-conn-err power-conn-err
           :audio audio :audio-err audio-err :audio-conn-err audio-conn-err
+          :sessions sessions :sessions-err sessions-err :sessions-conn-err sessions-conn-err
           :guests guests)))
 
 (defun %apply-desk-snapshot (app snap &key preserve-status)
@@ -904,11 +977,32 @@ with automatic user-session cl-init discovery when XDG_RUNTIME_DIR is set."
             (setf (ui-rows stbl) (mapcar #'%snapshot-row (getf snap :snapshots)))
             (%restore-table-selection stbl #'cl-lblm:os-snapshot-id old-s))))
 
-    ;; 5. System (Network, Power, Audio, Foreign Guests)
+    ;; 5. System (Sessions, Network, Power, Audio, Foreign Guests)
     (let ((sys-rows nil)
+          (sessions-err (getf snap :sessions-err))
           (net-err (getf snap :net-err))
           (power-err (getf snap :power-err))
           (audio-err (getf snap :audio-err)))
+      (if sessions-err
+          (progn
+            (setf (ui-label-text (desk-session-summary-label app))
+                  (format nil "Sessions: unavailable (~A)" sessions-err))
+            (when (getf snap :sessions-conn-err)
+              (push (format nil "sessions (~A)" sessions-err) errors)))
+          (let ((sessions (getf snap :sessions)))
+            (setf (ui-label-text (desk-session-summary-label app))
+                  (%format-session-summary sessions))
+            (dolist (sess sessions)
+              (push (list sess "Session"
+                          (format nil "~A (~A)"
+                                  (cl-lblm:os-session-id sess)
+                                  (cl-lblm:os-session-user sess))
+                          (%format-keyword-name (cl-lblm:os-session-state sess))
+                          (format nil "~A~@[ vt~D~] ~A"
+                                  (cl-lblm:os-session-seat sess)
+                                  (cl-lblm:os-session-vt sess)
+                                  (cl-lblm:os-session-runtime-dir sess)))
+                    sys-rows))))
       (if net-err
           (progn
             (setf (ui-label-text (desk-net-summary-label app))
@@ -1324,6 +1418,7 @@ for in-memory mocks or headless tests. Pass :SYNC T or :SYNC NIL to override."
                              (make-instance 'ui-scroll-view :weight 1 :children (list snapshots-table)))))
 
          ;; Tab 5: System
+         (session-lbl (make-instance 'ui-label :text "Sessions: -"))
          (net-lbl (make-instance 'ui-label :text "Network: -"))
          (power-lbl (make-instance 'ui-label :text "Power: -"))
          (audio-lbl (make-instance 'ui-label :text "Audio: -"))
@@ -1343,6 +1438,7 @@ for in-memory mocks or headless tests. Pass :SYNC T or :SYNC NIL to override."
                                :children (list (make-instance 'ui-button :label "Refresh"
                                                  :action (lambda (n) (declare (ignore n))
                                                            (refresh-lilac-os-desk app)))))
+                             session-lbl
                              net-lbl
                              power-lbl
                              audio-lbl
@@ -1372,7 +1468,8 @@ for in-memory mocks or headless tests. Pass :SYNC T or :SYNC NIL to override."
           (desk-log-level-button app) log-level-btn
           (desk-net-summary-label app) net-lbl
           (desk-power-summary-label app) power-lbl
-          (desk-audio-summary-label app) audio-lbl)
+          (desk-audio-summary-label app) audio-lbl
+          (desk-session-summary-label app) session-lbl)
     (ui-attach (ui-app-root app) body)
     (when auto-refresh
       (refresh-lilac-os-desk app))))

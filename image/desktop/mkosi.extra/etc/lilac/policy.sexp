@@ -3,7 +3,7 @@
 ;; Rules are evaluated in order; first match wins; default fallback is :deny.
 
 ((:match (:uid 0) :ops :all :action :allow)
- (:match :any :ops (:ping :list-providers :net-links :net-routes :net-dns :net-status :os-list :power-status :audio-status :auth-status :auth-verify :auth-revoke) :action :allow)
+ (:match :any :ops (:ping :list-providers :net-links :net-routes :net-dns :net-status :os-list :power-status :audio-status :auth-status :auth-verify :auth-revoke :session-list :session-get :session-login :session-unlock :session-lock :session-logout) :action :allow)
  (:match (:group "seat") :ops (:power-set-backlight :audio-set-volume :audio-set-mute :audio-set-default) :action :allow)
  (:match (:group "wheel") :ops (:power-set-backlight :audio-set-volume :audio-set-mute :audio-set-default) :action :allow)
  (:match (:group "wheel") :ops (:net-up :net-down :net-dhcp :net-set-dns :os-create :os-delete :os-activate :os-confirm :os-rollback :os-prune :power-set-profile :power-suspend :exec-privileged :service-control :system-power) :action :auth-required :ticket-ttl 300)

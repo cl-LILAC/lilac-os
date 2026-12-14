@@ -16,7 +16,9 @@
     (:match :any
      :ops (:ping :list-providers :net-links :net-routes :net-dns :net-status
            :os-list :power-status :audio-status
-           :auth-status :auth-verify :auth-revoke)
+           :auth-status :auth-verify :auth-revoke
+           :session-list :session-get :session-login :session-unlock
+           :session-lock :session-logout)
      :action :allow)
     (:match (:group "seat")
      :ops (:power-set-backlight :audio-set-volume :audio-set-mute :audio-set-default)

@@ -791,6 +791,151 @@
                          :working-dir working-dir
                          :env (nreverse env))))))
 
+(defun %ctl-parse-session (rest base)
+  (when (null rest)
+    (return-from %ctl-parse-session
+      (append base (list :command :session :subcommand :list))))
+  (let ((sub (%ctl-to-keyword (first rest)))
+        (tail (rest rest)))
+    (case sub
+      (:list
+       (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
+         (when args
+           (return-from %ctl-parse-session
+             (%ctl-parse-error base "Usage: session list")))
+         (append base (list :command :session :subcommand :list))))
+      (:status
+       (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
+         (unless (= (length args) 1)
+           (return-from %ctl-parse-session
+             (%ctl-parse-error base "Usage: session status <id>")))
+         (append base (list :command :session :subcommand :status :id (first args)))))
+      (:login
+       (let ((password-stdin nil)
+             (seat nil)
+             (vt nil)
+             (sexp (getf base :sexp))
+             (username nil)
+             (command nil)
+             (cur tail))
+         (loop while cur do
+           (let ((tok (pop cur)))
+             (cond
+               ((string= tok "--")
+                (setf command cur)
+                (return))
+               ((string= tok "--sexp") (setf sexp t))
+               ((string= tok "--password-stdin") (setf password-stdin t))
+               ((string= tok "--seat")
+                (unless cur
+                  (return-from %ctl-parse-session
+                    (%ctl-parse-error base "Missing value for --seat")))
+                (setf seat (pop cur)))
+               ((string= tok "--vt")
+                (unless cur
+                  (return-from %ctl-parse-session
+                    (%ctl-parse-error base "Missing value for --vt")))
+                (let* ((raw (pop cur))
+                       (val (%ctl-parse-int raw :min 1)))
+                  (unless (and val (<= val 63))
+                    (return-from %ctl-parse-session
+                      (%ctl-parse-error base "Invalid --vt ~S (expected integer 1..63)" raw)))
+                  (setf vt val)))
+               ((and (> (length tok) 0) (char= (char tok 0) #\-))
+                (return-from %ctl-parse-session
+                  (%ctl-parse-error base "Unknown session login option: ~A" tok)))
+               ((null username)
+                (setf username tok))
+               (t
+                (return-from %ctl-parse-session
+                  (%ctl-parse-error base "Unexpected session login argument ~A (use -- before command)" tok))))))
+         (unless username
+           (return-from %ctl-parse-session
+             (%ctl-parse-error base "Usage: session login <user> [--password-stdin] [--seat S] [--vt N] [-- cmd...]")))
+         (let ((opts (copy-list base)))
+           (setf (getf opts :sexp) sexp)
+           (append opts (list :command :session
+                              :subcommand :login
+                              :username username
+                              :password-stdin password-stdin
+                              :seat seat
+                              :vt vt
+                              :exec-command command)))))
+      ((:logout :lock)
+       (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
+         (unless (= (length args) 1)
+           (return-from %ctl-parse-session
+             (%ctl-parse-error base "Usage: session ~(~A~) <id>" sub)))
+         (append base (list :command :session :subcommand sub :id (first args)))))
+      (:unlock
+       (let ((password-stdin nil)
+             (sexp (getf base :sexp))
+             (pos nil)
+             (cur tail))
+         (loop while cur do
+           (let ((tok (pop cur)))
+             (cond
+               ((string= tok "--sexp") (setf sexp t))
+               ((string= tok "--password-stdin") (setf password-stdin t))
+               ((and (> (length tok) 0) (char= (char tok 0) #\-))
+                (return-from %ctl-parse-session
+                  (%ctl-parse-error base "Unknown session unlock option: ~A" tok)))
+               (t (push tok pos)))))
+         (setf pos (nreverse pos))
+         (unless (= (length pos) 1)
+           (return-from %ctl-parse-session
+             (%ctl-parse-error base "Usage: session unlock <id> [--password-stdin]")))
+         (let ((opts (copy-list base)))
+           (setf (getf opts :sexp) sexp)
+           (append opts (list :command :session
+                              :subcommand :unlock
+                              :id (first pos)
+                              :password-stdin password-stdin)))))
+      (otherwise
+       (%ctl-parse-error base "Unknown session subcommand ~S (expected list, status, login, logout, lock, or unlock)"
+                         (first rest))))))
+
+(defun %ctl-parse-greeter (rest base)
+  (let ((seat "seat0")
+        (vt 1)
+        (once nil)
+        (sexp (getf base :sexp))
+        (command nil)
+        (cur rest))
+    (loop while cur do
+      (let ((tok (pop cur)))
+        (cond
+          ((string= tok "--")
+           (setf command cur)
+           (return))
+          ((string= tok "--sexp") (setf sexp t))
+          ((string= tok "--once") (setf once t))
+          ((string= tok "--seat")
+           (unless cur
+             (return-from %ctl-parse-greeter
+               (%ctl-parse-error base "Missing value for --seat")))
+           (setf seat (pop cur)))
+          ((string= tok "--vt")
+           (unless cur
+             (return-from %ctl-parse-greeter
+               (%ctl-parse-error base "Missing value for --vt")))
+           (let* ((raw (pop cur))
+                  (val (%ctl-parse-int raw :min 1)))
+             (unless (and val (<= val 63))
+               (return-from %ctl-parse-greeter
+                 (%ctl-parse-error base "Invalid --vt ~S (expected integer 1..63)" raw)))
+             (setf vt val)))
+          (t
+           (return-from %ctl-parse-greeter
+             (%ctl-parse-error base "Unknown greeter option or argument: ~A" tok))))))
+    (let ((opts (copy-list base)))
+      (setf (getf opts :sexp) sexp)
+      (append opts (list :command :greeter
+                         :seat seat
+                         :vt vt
+                         :once once
+                         :exec-command command)))))
+
 (defun %ctl-parse-no-arg-command (cmd rest base)
   (multiple-value-bind (args base) (%ctl-extract-trailing-sexp rest base)
     (when args
@@ -979,6 +1124,8 @@ Returns a plist describing global socket/format options and the parsed command."
           (:guest      (%ctl-parse-guest tail base))
           (:auth       (%ctl-parse-auth tail base))
           (:do         (%ctl-parse-do tail base))
+          (:session    (%ctl-parse-session tail base))
+          (:greeter    (%ctl-parse-greeter tail base))
           (otherwise
            (%ctl-parse-error base "Unknown command: ~A" cmd-str)))))))
 
@@ -1100,6 +1247,19 @@ Returns a plist describing global socket/format options and the parsed command."
            :cards (os-audio-cards obj)
            :default-sink (os-audio-default-sink obj)
            :default-source (os-audio-default-source obj)))
+    (os-session
+     (list :id (os-session-id obj)
+           :user (os-session-user obj)
+           :uid (os-session-uid obj)
+           :gid (os-session-gid obj)
+           :seat (os-session-seat obj)
+           :vt (os-session-vt obj)
+           :state (os-session-state obj)
+           :runtime-dir (os-session-runtime-dir obj)
+           :user-supervisor-pid (os-session-user-supervisor-pid obj)
+           :compositor-pid (os-session-compositor-pid obj)
+           :started-at (os-session-started-at obj)
+           :metadata (os-session-metadata obj)))
     (foreign-guest-app
      (list :name (guest-name obj)
            :runtime (guest-runtime obj)
@@ -1230,7 +1390,9 @@ Returns a plist describing global socket/format options and the parsed command."
   (format stream "  audio [status|volume <node-id> <0..150|0.0..1.5>|mute <node-id> <on|off|toggle>|default <node-id>]~%")
   (format stream "  guest [list [--dir DIR]|plan [--dir DIR] <name> [-- args...]|run [--dir DIR] <name> [-- args...]|tiers]~%")
   (format stream "  auth [status|login [--password-stdin] [--ttl SECS]|revoke]~%")
-  (format stream "  do [--working-dir DIR] [--env KEY=VALUE] [--] <cmd> [args...]~%"))
+  (format stream "  do [--working-dir DIR] [--env KEY=VALUE] [--] <cmd> [args...]~%")
+  (format stream "  session [list|status <id>|login <user> [--password-stdin] [--seat S] [--vt N] [-- cmd...]|logout <id>|lock <id>|unlock <id> [--password-stdin]]~%")
+  (format stream "  greeter [--seat S] [--vt N] [--once] [-- cmd...]~%"))
 
 (defun %ctl-print-services-table (services stream)
   (if (null services)
@@ -1610,6 +1772,105 @@ via POSIX termios and restoring it in UNWIND-PROTECT."
   (if (getf status :ticket-active-p)
       (format stream "Ticket: active (~Ds remaining)~%" (or (getf status :remaining-seconds) 0))
       (format stream "Ticket: inactive~%")))
+
+(defun %ctl-print-sessions-table (sessions stream)
+  (if (null sessions)
+      (format stream "No active sessions.~%")
+      (%ctl-print-table
+       stream
+       '("ID" "USER" "UID" "SEAT" "VT" "STATE" "RUNTIME-DIR" "SUP-PID" "COMP-PID")
+       (mapcar (lambda (s)
+                 (list (%ctl-str (os-session-id s))
+                       (%ctl-str (os-session-user s))
+                       (%ctl-str (os-session-uid s))
+                       (%ctl-str (os-session-seat s))
+                       (%ctl-str (os-session-vt s))
+                       (%ctl-str (os-session-state s))
+                       (%ctl-str (os-session-runtime-dir s))
+                       (%ctl-str (os-session-user-supervisor-pid s))
+                       (%ctl-str (os-session-compositor-pid s))))
+               sessions))))
+
+(defun %ctl-print-session-detail (sess stream)
+  (format stream "Session: ~A~%" (%ctl-str (os-session-id sess)))
+  (format stream "  User:            ~A (uid ~D, gid ~D)~%"
+          (%ctl-str (os-session-user sess))
+          (os-session-uid sess)
+          (os-session-gid sess))
+  (format stream "  Seat / VT:       ~A / ~A~%"
+          (%ctl-str (os-session-seat sess))
+          (%ctl-str (os-session-vt sess)))
+  (format stream "  State:           ~A~%" (%ctl-str (os-session-state sess)))
+  (format stream "  Runtime Dir:     ~A~%" (%ctl-str (os-session-runtime-dir sess)))
+  (format stream "  Supervisor PID:  ~A~%" (%ctl-str (os-session-user-supervisor-pid sess)))
+  (format stream "  Compositor PID:  ~A~%" (%ctl-str (os-session-compositor-pid sess)))
+  (format stream "  Started At:      ~A~%" (%ctl-format-timestamp (os-session-started-at sess))))
+
+(defun %ctl-read-hostname ()
+  (or (handler-case
+          (with-open-file (in "/etc/hostname" :direction :input :external-format :utf-8)
+            (let ((line (string-trim '(#\Space #\Tab #\Return #\Newline) (or (read-line in nil "") ""))))
+              (when (> (length line) 0) line)))
+        (error () nil))
+      (handler-case (machine-instance) (error () nil))
+      "lilac"))
+
+(defun run-greeter-session (backend &key (input *standard-input*)
+                                      (output *standard-output*)
+                                      (seat "seat0")
+                                      (vt 1)
+                                      command
+                                      once-p)
+  "Minimal Common Lisp TUI login greeter over os-protocol.
+Prompts for username and password (echo disabled on TTY), calls LOGIN-OS-SESSION,
+and loops on authentication failure unless ONCE-P is true.
+Returns (values os-session-or-nil status-keyword)."
+  (let ((hostname (%ctl-read-hostname)))
+    (format output "~%========================================~%")
+    (format output "  LILAC OS Login (~A)~%" hostname)
+    (format output "  Seat: ~A~@[   VT: ~D~]~%" seat vt)
+    (format output "========================================~%")
+    (finish-output output)
+    (loop
+      (write-string "Username: " output)
+      (finish-output output)
+      (let ((raw-user (read-line input nil :eof)))
+        (when (eq raw-user :eof)
+          (return (values nil :eof)))
+        (let ((username (string-trim '(#\Space #\Tab #\Return #\Newline) raw-user)))
+          (cond
+            ((zerop (length username))
+             (when once-p
+               (return (values nil :empty))))
+            (t
+             (let* ((tty-p (not (null (%ctl-stream-tty-fd input))))
+                    (password
+                      (if tty-p
+                          (%ctl-read-password-from-stream input output "Password: ")
+                          (progn
+                            (write-string "Password: " output)
+                            (finish-output output)
+                            (let ((raw-pw (read-line input nil :eof)))
+                              (when (eq raw-pw :eof)
+                                (return (values nil :eof)))
+                              (string-right-trim '(#\Return) raw-pw))))))
+               (handler-case
+                   (let ((sess (login-os-session backend username password
+                                                 :seat seat :vt vt :command command)))
+                     (format output "~%Welcome, ~A! Session ~A active (~A).~%"
+                             (os-session-user sess)
+                             (os-session-id sess)
+                             (os-session-runtime-dir sess))
+                     (finish-output output)
+                     (return (values sess :ok)))
+                 (error (c)
+                   (format output "Login failed: ~A~%"
+                           (if (typep c 'os-backend-error)
+                               (or (os-error-message c) (princ-to-string c))
+                               (princ-to-string c)))
+                   (finish-output output)
+                   (when once-p
+                     (return (values nil :failed)))))))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Command execution
@@ -2141,6 +2402,74 @@ output to STREAM. Returns (values structured-result exit-code)."
                  (when (> (length stderr) 0)
                    (write-string stderr *error-output*))
                  (values (%ctl-to-sexp res) exit-code)))))
+
+        (:session
+         (ecase sub
+           (:list
+            (let ((sessions (list-os-sessions backend)))
+              (emit sessions (lambda () (%ctl-print-sessions-table sessions stream)))))
+           (:status
+            (let* ((sid (getf parsed-opts :id))
+                   (sess (get-os-session backend sid)))
+              (if sess
+                  (emit sess (lambda () (%ctl-print-session-detail sess stream)))
+                  (emit nil
+                        (lambda () (format stream "Session ~A not found.~%" sid))
+                        1))))
+           (:login
+            (let* ((username (getf parsed-opts :username))
+                   (password (%ctl-read-password :prompt (format nil "Password for ~A: " username)
+                                                 :password-stdin (getf parsed-opts :password-stdin)))
+                   (sess (login-os-session backend username password
+                                           :seat (getf parsed-opts :seat)
+                                           :vt (getf parsed-opts :vt)
+                                           :command (getf parsed-opts :exec-command))))
+              (emit sess (lambda () (%ctl-print-session-detail sess stream)))))
+           (:logout
+            (let* ((sid (getf parsed-opts :id))
+                   (res (logout-os-session backend sid)))
+              (emit res
+                    (lambda ()
+                      (format stream "Logged out session ~A (user ~A).~%"
+                              (%ctl-str (getf res :id))
+                              (%ctl-str (getf res :user)))))))
+           (:lock
+            (let* ((sid (getf parsed-opts :id))
+                   (sess (lock-os-session backend sid)))
+              (emit sess
+                    (lambda ()
+                      (format stream "Locked session ~A (state: ~A).~%"
+                              (os-session-id sess)
+                              (%ctl-str (os-session-state sess)))))))
+           (:unlock
+            (let* ((sid (getf parsed-opts :id))
+                   (password (%ctl-read-password :prompt "Password: "
+                                                 :password-stdin (getf parsed-opts :password-stdin)))
+                   (sess (unlock-os-session backend sid password)))
+              (emit sess
+                    (lambda ()
+                      (format stream "Unlocked session ~A (state: ~A).~%"
+                              (os-session-id sess)
+                              (%ctl-str (os-session-state sess)))))))))
+
+        (:greeter
+         (multiple-value-bind (sess status)
+             (run-greeter-session backend
+                                  :input *standard-input*
+                                  :output (if sexp *error-output* stream)
+                                  :seat (or (getf parsed-opts :seat) "seat0")
+                                  :vt (getf parsed-opts :vt)
+                                  :command (getf parsed-opts :exec-command)
+                                  :once-p (getf parsed-opts :once))
+           (if sess
+               (let ((pure (%ctl-to-sexp sess)))
+                 (when sexp
+                   (%ctl-write-sexp pure stream))
+                 (values pure 0))
+               (let ((res (list :ok nil :status status)))
+                 (when sexp
+                   (%ctl-write-sexp res stream))
+                 (values res 1)))))
 
         (otherwise
          (let ((res (list :ok nil :error (format nil "Unsupported command ~S" cmd))))

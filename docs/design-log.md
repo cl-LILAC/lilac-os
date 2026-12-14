@@ -84,7 +84,7 @@ Records settled decisions, active proposals with explicit trade-offs, known trap
   - For upstream Arch host daemons installed via `pacman`, provide an explicit **import-time** translator in `lilac-os` (`lilac-ctl import-unit <unit> [--enable] [--write] [--reload]`) that translates the common `.service` subset into auditable `/etc/lilac/services.d/<name>.lisp` files while loudly reporting unsupported directives (never failing silently).
 
 ### ADR-011: Default User Split, `opendoas`, Zero-Setuid `SO_PEERCRED` Policy (`lilac-auth`), and CL Session Manager
-- **Status:** Agreed (2026-12-14); implementing in 3 worktree slices.
+- **Status:** Implemented & live-verified in QEMU across all 3 worktree slices (2026-12-14).
 - **Decision:**
   1. **Default user split:** Live/QEMU dev images ship `lilac` (UID 1000, `wheel` + `seat`/`video`/`input`, `/bin/bash`, dev password `lilac`); persistent installs (`lilac-install`) never hardcode default users/passwords and require explicit `:users` in `install-spec.sexp`.
   2. **Privilege escalation (two complementary layers, never setuid SBCL):**

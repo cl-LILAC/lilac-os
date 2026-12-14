@@ -93,6 +93,7 @@
                             (resolv-conf-path "/etc/resolv.conf")
                             (network-config-path "/etc/lilac/network.sexp")
                             (os-generations-dir "/var/lib/lilac/os-generations")
+                            (session-config-path *default-session-config-path*)
                             (auto-dhcp t)
                             (dhcp-timeout 15)
                             (policy-path *default-hostd-policy-path*)
@@ -108,7 +109,7 @@
                             (owner-is-admin-p (/= (sb-posix:geteuid) 0)))
   "Construct a HOSTD-SERVER. Unless :PROVIDERS is explicitly supplied, registers
 default LINUX-NETWORK-PROVIDER, BTRFS-SNAPSHOT-PROVIDER, LINUX-POWER-PROVIDER,
-and LINUX-AUDIO-PROVIDER instances."
+LINUX-AUDIO-PROVIDER, and LINUX-SESSION-PROVIDER instances."
   (check-type socket-path string)
   (let* ((rules (if policy-rules-supplied-p
                     (%validate-policy-rules policy-rules)
@@ -147,7 +148,16 @@ and LINUX-AUDIO-PROVIDER instances."
            (make-linux-power-provider))
           (register-host-provider
            srv
-           (make-linux-audio-provider))))
+           (make-linux-audio-provider))
+          (register-host-provider
+           srv
+           (make-linux-session-provider :config-path session-config-path
+                                        :passwd-path passwd-path
+                                        :group-path group-path
+                                        :auth-helper auth-helper
+                                        :pam-service pam-service
+                                        :spawn-helper spawn-helper
+                                        :logd-socket-path logd-socket-path))))
     srv))
 
 ;;; ---------------------------------------------------------------------------
@@ -342,6 +352,20 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
         :default-sink (os-audio-default-sink status)
         :default-source (os-audio-default-source status)))
 
+(defun %os-session->plist (sess)
+  (list :id (os-session-id sess)
+        :user (os-session-user sess)
+        :uid (os-session-uid sess)
+        :gid (os-session-gid sess)
+        :seat (os-session-seat sess)
+        :vt (os-session-vt sess)
+        :state (os-session-state sess)
+        :runtime-dir (os-session-runtime-dir sess)
+        :user-supervisor-pid (os-session-user-supervisor-pid sess)
+        :compositor-pid (os-session-compositor-pid sess)
+        :started-at (os-session-started-at sess)
+        :metadata (os-session-metadata sess)))
+
 ;;; ---------------------------------------------------------------------------
 ;;; RPC Dispatch
 ;;; ---------------------------------------------------------------------------
@@ -375,6 +399,56 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
       (return-from %require-audio-provider nil))
     p))
 
+(defun %require-session-provider (srv)
+  (let ((p (find-host-provider srv :session)))
+    (unless (typep p 'session-provider)
+      (return-from %require-session-provider nil))
+    p))
+
+(defun %hostd-authorize-session-target (srv id op actual-peer policy-peer sess)
+  "Fine-grained owner-or-admin authorization for :SESSION-LOCK / :SESSION-LOGOUT.
+Returns NIL when allowed, or a hostd error reply plist when denied/auth-required."
+  (when (hostd-server-enforce-policy-p srv)
+    (let* ((peer-uid (getf policy-peer :uid))
+           (actual-uid (getf actual-peer :uid))
+           (session-uid (os-session-uid sess))
+           (is-root (eql peer-uid 0))
+           (is-owner (and (integerp actual-uid) (eql actual-uid session-uid)))
+           (is-wheel (and (member "wheel" (getf policy-peer :groups) :test #'string=) t)))
+      (cond
+        ((or is-root is-owner)
+         nil)
+        (is-wheel
+         (if (and (integerp actual-uid)
+                  (auth-ticket-valid-p (hostd-server-ticket-store srv) actual-uid))
+             (progn
+               (audit-policy-event :allow actual-peer op
+                                   :details (list :via :ticket
+                                                  :session-id (os-session-id sess)
+                                                  :target-uid session-uid)
+                                   :logd-socket-path (hostd-server-logd-socket-path srv))
+               nil)
+             (progn
+               (audit-policy-event :auth-required actual-peer op
+                                   :details (list :reason :ticket-missing
+                                                  :session-id (os-session-id sess)
+                                                  :target-uid session-uid)
+                                   :logd-socket-path (hostd-server-logd-socket-path srv))
+               (%hostd-error-reply
+                id :auth-required
+                (format nil "Authentication required for ~S on session ~A; run 'lilac-ctl auth login'"
+                        op (os-session-id sess))))))
+        (t
+         (audit-policy-event :deny actual-peer op
+                             :details (list :reason :not-session-owner
+                                            :session-id (os-session-id sess)
+                                            :target-uid session-uid)
+                             :logd-socket-path (hostd-server-logd-socket-path srv))
+         (%hostd-error-reply
+          id :permission-denied
+          (format nil "Permission denied for ~S on session ~A (uid=~A, owner=~D)"
+                  op (os-session-id sess) actual-uid session-uid)))))))
+
 (defun %hostd-plist-key-present-p (plist key)
   (loop for (field) on plist by #'cddr thereis (eq field key)))
 
@@ -385,7 +459,9 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
 (defparameter *hostd-readonly-ops*
   '(:ping :list-providers :net-links :net-routes :net-dns :net-status
     :os-list :power-status :audio-status
-    :auth-status :auth-verify :auth-revoke))
+    :auth-status :auth-verify :auth-revoke
+    :session-list :session-get :session-login :session-unlock
+    :session-lock :session-logout))
 
 (defparameter *hostd-exec-max-stdout-bytes* 16384)
 (defparameter *hostd-exec-max-stderr-bytes* 8192)
@@ -982,11 +1058,103 @@ Returns (values actual-peer policy-peer)."
                              (getf args :command)
                              (getf args :working-dir)
                              (getf args :env))))))
+          (:session-list
+           (let ((p (%require-session-provider srv)))
+             (if p
+                 (list :id id :ok t
+                       :result (mapcar #'%os-session->plist (provider-list-sessions p)))
+                 (%hostd-error-reply id :provider-not-found "No :session provider registered"))))
+          (:session-get
+           (let ((p (%require-session-provider srv)))
+             (cond
+               ((null p)
+                (%hostd-error-reply id :provider-not-found "No :session provider registered"))
+               ((not (and (%plist-p args) (%valid-session-id-p (getf args :id))))
+                (%hostd-error-reply id :invalid-args ":session-get requires plist with valid session :id"))
+               (t
+                (let ((sess (provider-get-session p (getf args :id))))
+                  (list :id id :ok t
+                        :result (when sess (%os-session->plist sess))))))))
+          (:session-login
+           (let ((p (%require-session-provider srv)))
+             (cond
+               ((null p)
+                (%hostd-error-reply id :provider-not-found "No :session provider registered"))
+               ((not (and (%plist-p args)
+                          (%valid-session-username-p (getf args :username))
+                          (stringp (getf args :password))
+                          (or (null (getf args :seat)) (%valid-session-seat-p (getf args :seat)))
+                          (%valid-session-vt-p (getf args :vt))
+                          (or (null (getf args :command)) (%valid-session-command-p (getf args :command)))))
+                (%hostd-error-reply id :invalid-args
+                                    ":session-login requires valid :username, string :password, and optional :seat, :vt, :command"))
+               (t
+                (let ((sess (provider-login-session p
+                                                    (getf args :username)
+                                                    (getf args :password)
+                                                    :seat (getf args :seat)
+                                                    :vt (getf args :vt)
+                                                    :command (getf args :command))))
+                  (list :id id :ok t
+                        :result (if (typep sess 'os-session)
+                                    (%os-session->plist sess)
+                                    sess)))))))
+          (:session-logout
+           (let ((p (%require-session-provider srv)))
+             (cond
+               ((null p)
+                (%hostd-error-reply id :provider-not-found "No :session provider registered"))
+               ((not (and (%plist-p args) (%valid-session-id-p (getf args :id))))
+                (%hostd-error-reply id :invalid-args ":session-logout requires plist with valid session :id"))
+               (t
+                (let ((sess (provider-get-session p (getf args :id))))
+                  (if (null sess)
+                      (%hostd-error-reply id :session-not-found
+                                          (format nil "Session ~A not found" (getf args :id)))
+                      (or (%hostd-authorize-session-target srv id :session-logout actual-peer policy-peer sess)
+                          (list :id id :ok t
+                                :result (provider-logout-session p (getf args :id))))))))))
+          (:session-lock
+           (let ((p (%require-session-provider srv)))
+             (cond
+               ((null p)
+                (%hostd-error-reply id :provider-not-found "No :session provider registered"))
+               ((not (and (%plist-p args) (%valid-session-id-p (getf args :id))))
+                (%hostd-error-reply id :invalid-args ":session-lock requires plist with valid session :id"))
+               (t
+                (let ((sess (provider-get-session p (getf args :id))))
+                  (if (null sess)
+                      (%hostd-error-reply id :session-not-found
+                                          (format nil "Session ~A not found" (getf args :id)))
+                      (or (%hostd-authorize-session-target srv id :session-lock actual-peer policy-peer sess)
+                          (let ((locked (provider-lock-session p (getf args :id))))
+                            (list :id id :ok t
+                                  :result (if (typep locked 'os-session)
+                                              (%os-session->plist locked)
+                                              locked))))))))))
+          (:session-unlock
+           (let ((p (%require-session-provider srv)))
+             (cond
+               ((null p)
+                (%hostd-error-reply id :provider-not-found "No :session provider registered"))
+               ((not (and (%plist-p args)
+                          (%valid-session-id-p (getf args :id))
+                          (stringp (getf args :password))))
+                (%hostd-error-reply id :invalid-args
+                                    ":session-unlock requires plist with valid session :id and string :password"))
+               (t
+                (let ((unlocked (provider-unlock-session p (getf args :id) (getf args :password))))
+                  (list :id id :ok t
+                        :result (if (typep unlocked 'os-session)
+                                    (%os-session->plist unlocked)
+                                    unlocked)))))))
           (:shutdown
            (setf (%hostd-shutdown-requested srv) t)
            (list :id id :ok t :result (list :accepted t :action :shutdown)))
           (otherwise
            (%hostd-error-reply id :unknown-op (format nil "Unsupported hostd op ~S" op))))
+        (session-provider-error (c)
+          (%hostd-error-reply id (session-error-type c) (session-error-message c)))
         (error (c)
           (%hostd-error-reply id :operation-failed (princ-to-string c)))))))
 
@@ -1140,8 +1308,11 @@ LILAC_NOTIFY_FD readiness."
     fds))
 
 (defun hostd-step (srv)
-  "Perform one non-blocking accept/read/dispatch pass on SRV."
-  (%poll-hostd-clients srv))
+  "Perform one non-blocking accept/read/dispatch pass on SRV and reap exited session children."
+  (%poll-hostd-clients srv)
+  (let ((sp (find-host-provider srv :session)))
+    (when (typep sp 'session-provider)
+      (ignore-errors (provider-reap-sessions sp)))))
 
 (defun run-hostd (srv &key (tick-seconds 0.05))
   "Run SRV's main event loop until shutdown is requested or signal arrives."
@@ -1175,6 +1346,7 @@ LILAC_NOTIFY_FD readiness."
         (resolv-conf "/etc/resolv.conf")
         (network-config "/etc/lilac/network.sexp")
         (os-generations-dir "/var/lib/lilac/os-generations")
+        (session-config *default-session-config-path*)
         (policy-path *default-hostd-policy-path*)
         (auth-helper *default-auth-helper-path*)
         (pam-service *default-pam-service*)
@@ -1194,6 +1366,7 @@ LILAC_NOTIFY_FD readiness."
           ((string= a "--resolv-conf")        (when (< (1+ i) n) (incf i) (setf resolv-conf (nth i argv))))
           ((string= a "--network-config")     (when (< (1+ i) n) (incf i) (setf network-config (nth i argv))))
           ((string= a "--os-generations-dir") (when (< (1+ i) n) (incf i) (setf os-generations-dir (nth i argv))))
+          ((string= a "--session-config")     (when (< (1+ i) n) (incf i) (setf session-config (nth i argv))))
           ((string= a "--policy")             (when (< (1+ i) n) (incf i) (setf policy-path (nth i argv))))
           ((string= a "--auth-helper")        (when (< (1+ i) n) (incf i) (setf auth-helper (nth i argv))))
           ((string= a "--pam-service")        (when (< (1+ i) n) (incf i) (setf pam-service (nth i argv))))
@@ -1216,6 +1389,7 @@ LILAC_NOTIFY_FD readiness."
     (list :mode mode :socket socket :sys-net-dir sys-net-dir
           :resolv-conf resolv-conf :network-config network-config
           :os-generations-dir os-generations-dir
+          :session-config session-config
           :policy-path policy-path :auth-helper auth-helper
           :pam-service pam-service :spawn-helper spawn-helper
           :logd-socket logd-socket
@@ -1230,7 +1404,7 @@ LILAC_NOTIFY_FD readiness."
       (:help
        (format t "Usage: lilac-hostd [--serve | --ctl SOCKET EXPR | --help]~%")
        (format t "  --serve [--socket PATH] [--no-auto-dhcp] [--resolv-conf PATH] [--network-config PATH] [--os-generations-dir PATH] [--sys-net-dir PATH] [--dhcp-timeout SECS]~%")
-       (format t "  --ctl SOCKET (ping|providers|links|routes|dns|status|snapshots|power|audio|shutdown|'<sexp>')~%")
+       (format t "  --ctl SOCKET (ping|providers|links|routes|dns|status|snapshots|power|audio|sessions|shutdown|'<sexp>')~%")
        (sb-ext:exit :code 0))
       (:ctl
        (handler-case
@@ -1265,6 +1439,9 @@ LILAC_NOTIFY_FD readiness."
                             (%hostd-rpc backend :audio-status
                                         (when (and rt (> (length rt) 0) (%valid-runtime-dir-p rt))
                                           (list :runtime-dir rt)))))
+                         ((or (string-equal expr "sessions")
+                              (string-equal expr "session-list"))
+                          (%hostd-rpc backend :session-list nil))
                          ((string-equal expr "shutdown")       (%hostd-rpc backend :shutdown nil))
                          (t
                           (let ((form (%hostd-safe-read-request expr)))
@@ -1282,6 +1459,7 @@ LILAC_NOTIFY_FD readiness."
                                      :resolv-conf-path (getf opts :resolv-conf)
                                      :network-config-path (getf opts :network-config)
                                      :os-generations-dir (getf opts :os-generations-dir)
+                                     :session-config-path (getf opts :session-config)
                                      :policy-path (getf opts :policy-path)
                                      :auth-helper (getf opts :auth-helper)
                                      :pam-service (getf opts :pam-service)

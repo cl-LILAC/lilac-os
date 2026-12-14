@@ -43,7 +43,7 @@
 (defmethod backend-capabilities ((backend hostd-backend))
   '(:host-providers :network-links :network-routes :network-dns
     :network-control :network-dhcp :os-snapshots :power :audio
-    :auth :exec-privileged))
+    :auth :exec-privileged :sessions))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Transport, framing, and strict safe s-expression decoding
@@ -429,6 +429,39 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
                    :default-sink (getf plist :default-sink)
                    :default-source (getf plist :default-source))))
 
+(defun %hydrate-os-session (backend op plist)
+  (%hostd-validate-fields backend op plist
+                          :id 'string
+                          :user 'string
+                          :uid '(integer 0 *)
+                          :gid '(integer 0 *)
+                          :seat 'string
+                          :vt '(or null (integer 1 63))
+                          :state '(member :opening :active :locked :closing :closed)
+                          :runtime-dir 'string
+                          :user-supervisor-pid '(or null (integer 1 *))
+                          :compositor-pid '(or null (integer 1 *))
+                          :started-at '(integer 0 *)
+                          :metadata '(satisfies %plist-p))
+  (let ((id (getf plist :id))
+        (user (getf plist :user)))
+    (unless (and (> (length id) 0) (> (length user) 0))
+      (error 'os-protocol-error :backend backend :operation op
+                                :message "Session :id and :user must be non-empty strings"))
+    (make-instance 'os-session
+                   :id id
+                   :user user
+                   :uid (getf plist :uid)
+                   :gid (getf plist :gid)
+                   :seat (getf plist :seat)
+                   :vt (getf plist :vt)
+                   :state (getf plist :state)
+                   :runtime-dir (getf plist :runtime-dir)
+                   :user-supervisor-pid (getf plist :user-supervisor-pid)
+                   :compositor-pid (getf plist :compositor-pid)
+                   :started-at (getf plist :started-at)
+                   :metadata (getf plist :metadata))))
+
 (defun %hostd-resolve-client-runtime-dir (backend op runtime-dir)
   (when runtime-dir
     (unless (%valid-runtime-dir-p runtime-dir)
@@ -807,6 +840,83 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
             :stdout stdout
             :stderr stderr))))
 
+(defmethod list-os-sessions ((backend hostd-backend))
+  (let ((rows (%hostd-rpc backend :session-list nil)))
+    (unless (%proper-list-p rows)
+      (error 'os-protocol-error :backend backend :operation :session-list
+                                :message "Expected list of sessions from lilac-hostd"))
+    (mapcar (lambda (row) (%hydrate-os-session backend :session-list row)) rows)))
+
+(defmethod get-os-session ((backend hostd-backend) id)
+  (unless (and (stringp id) (> (length id) 0))
+    (error 'os-backend-error :backend backend :operation :session-get
+                             :type :invalid-args
+                             :message "Session ID must be a non-empty string"))
+  (let ((res (%hostd-rpc backend :session-get (list :id id))))
+    (when res
+      (%hydrate-os-session backend :session-get res))))
+
+(defmethod login-os-session ((backend hostd-backend) username password &key seat vt command)
+  (unless (and (stringp username) (> (length username) 0))
+    (error 'os-backend-error :backend backend :operation :session-login
+                             :type :invalid-args
+                             :message "USERNAME must be a non-empty string"))
+  (unless (stringp password)
+    (error 'os-backend-error :backend backend :operation :session-login
+                             :type :invalid-args
+                             :message "PASSWORD must be a string"))
+  (unless (typep seat '(or null string))
+    (error 'os-backend-error :backend backend :operation :session-login
+                             :type :invalid-args
+                             :message "SEAT must be a string or NIL"))
+  (unless (typep vt '(or null (integer 1 63)))
+    (error 'os-backend-error :backend backend :operation :session-login
+                             :type :invalid-args
+                             :message "VT must be an integer 1..63 or NIL"))
+  (unless (or (null command) (and (consp command) (%string-list-p command)))
+    (error 'os-backend-error :backend backend :operation :session-login
+                             :type :invalid-args
+                             :message "COMMAND must be a non-empty list of strings or NIL"))
+  (%hydrate-os-session
+   backend :session-login
+   (%hostd-rpc backend :session-login
+               (list :username username
+                     :password password
+                     :seat seat
+                     :vt vt
+                     :command command))))
+
+(defmethod logout-os-session ((backend hostd-backend) id)
+  (unless (and (stringp id) (> (length id) 0))
+    (error 'os-backend-error :backend backend :operation :session-logout
+                             :type :invalid-args
+                             :message "Session ID must be a non-empty string"))
+  (let ((res (%hostd-rpc backend :session-logout (list :id id))))
+    (%hostd-validate-fields backend :session-logout res
+                            :stopped '(eql t)
+                            :id 'string
+                            :user 'string)))
+
+(defmethod lock-os-session ((backend hostd-backend) id)
+  (unless (and (stringp id) (> (length id) 0))
+    (error 'os-backend-error :backend backend :operation :session-lock
+                             :type :invalid-args
+                             :message "Session ID must be a non-empty string"))
+  (%hydrate-os-session backend :session-lock (%hostd-rpc backend :session-lock (list :id id))))
+
+(defmethod unlock-os-session ((backend hostd-backend) id password)
+  (unless (and (stringp id) (> (length id) 0))
+    (error 'os-backend-error :backend backend :operation :session-unlock
+                             :type :invalid-args
+                             :message "Session ID must be a non-empty string"))
+  (unless (stringp password)
+    (error 'os-backend-error :backend backend :operation :session-unlock
+                             :type :invalid-args
+                             :message "PASSWORD must be a string"))
+  (%hydrate-os-session backend :session-unlock
+                       (%hostd-rpc backend :session-unlock
+                                   (list :id id :password password))))
+
 (defmethod inspect-os-object ((backend hostd-backend) kind name)
   (case kind
     (:network-link
@@ -826,4 +936,7 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
      (get-os-power-status backend))
     (:audio
      (get-os-audio-status backend))
+    (:session
+     (when (stringp name)
+       (get-os-session backend name)))
     (otherwise nil)))

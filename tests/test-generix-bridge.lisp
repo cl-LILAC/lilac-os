@@ -138,6 +138,7 @@
    (dns         :initarg :dns       :initform nil :accessor mock-dns)
    (power       :initarg :power     :initform nil :accessor mock-power)
    (audio       :initarg :audio     :initform nil :accessor mock-audio)
+   (sessions    :initarg :sessions  :initform nil :accessor mock-sessions)
    (calls       :initform nil       :accessor mock-calls))
   (:default-initargs :name :mock-lilac))
 
@@ -269,6 +270,10 @@
   (%maybe-offline b :audio-status)
   (mock-audio b))
 
+(defmethod list-os-sessions ((b mock-lilac-backend))
+  (%maybe-offline b :list-sessions)
+  (mock-sessions b))
+
 (defclass slow-mock-lilac-backend (mock-lilac-backend)
   ((delay-seconds      :initarg :delay-seconds :initform 0.25 :accessor slow-delay-seconds)
    (service-poll-count :initform 0 :accessor slow-service-poll-count)
@@ -351,7 +356,12 @@
          (audio (make-instance 'os-audio-status
                                :backend-kind :pipewire
                                :sinks (list sink) :sources (list source)
-                               :default-sink 48 :default-source 49)))
+                               :default-sink 48 :default-source 49))
+         (sess (make-instance 'os-session
+                              :id "sess-1" :user "lilac" :uid 1000 :gid 1000
+                              :seat "seat0" :vt 1 :state :active
+                              :runtime-dir "/run/user/1000"
+                              :user-supervisor-pid 150 :started-at 1700000000)))
     (make-instance 'mock-lilac-backend
                    :services (list svc-logd svc-hostd svc-desk svc-crash)
                    :faults (list fault-42)
@@ -361,7 +371,8 @@
                    :links links
                    :dns dns
                    :power power
-                   :audio audio)))
+                   :audio audio
+                   :sessions (list sess))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; 3. Exercise Bridge: Presentations, Inspector, Desk App & Front Panel Badge
@@ -401,6 +412,7 @@
                    (cons 'lilac.generix-bridge:os-network-link-presentation (first (mock-links mock)))
                    (cons 'lilac.generix-bridge:os-power-status-presentation (mock-power mock))
                    (cons 'lilac.generix-bridge:os-audio-node-presentation (first (os-audio-sinks (mock-audio mock))))
+                   (cons 'lilac.generix-bridge:os-session-presentation (first (mock-sessions mock)))
                    (cons 'lilac.generix-bridge:foreign-guest-presentation (find-foreign-guest :firefox)))))
            (dolist (pair sample-objects)
              (let ((expected-ptype (car pair))
@@ -439,7 +451,8 @@
                          (search "audio" (fifth guest-row))
                          (search "10.0.2.3" (ui-label-text (lilac.generix-bridge:desk-net-summary-label app)))
                          (search "AC online" (ui-label-text (lilac.generix-bridge:desk-power-summary-label app)))
-                         (search "pipewire" (ui-label-text (lilac.generix-bridge:desk-audio-summary-label app))))))
+                         (search "pipewire" (ui-label-text (lilac.generix-bridge:desk-audio-summary-label app)))
+                         (search "sess-1" (ui-label-text (lilac.generix-bridge:desk-session-summary-label app))))))
 
            ;; Headless layout & paint across all 5 tabs
            (let ((canvas (generix.canvas:make-rgba-canvas 960 640))

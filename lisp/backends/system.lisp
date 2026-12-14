@@ -389,6 +389,34 @@ is supplied."
                       command :working-dir working-dir :env env))
 
 ;;; ---------------------------------------------------------------------------
+;;; Session / Login Management (delegated to lilac-hostd)
+;;; ---------------------------------------------------------------------------
+
+(defmethod list-os-sessions ((backend lilac-system-backend))
+  (let ((host (system-host-backend backend)))
+    (when host
+      (list-os-sessions host))))
+
+(defmethod get-os-session ((backend lilac-system-backend) id)
+  (let ((host (system-host-backend backend)))
+    (when host
+      (get-os-session host id))))
+
+(defmethod login-os-session ((backend lilac-system-backend) username password
+                             &key seat vt command)
+  (login-os-session (%sys-require-host backend :session-login)
+                    username password :seat seat :vt vt :command command))
+
+(defmethod logout-os-session ((backend lilac-system-backend) id)
+  (logout-os-session (%sys-require-host backend :session-logout) id))
+
+(defmethod lock-os-session ((backend lilac-system-backend) id)
+  (lock-os-session (%sys-require-host backend :session-lock) id))
+
+(defmethod unlock-os-session ((backend lilac-system-backend) id password)
+  (unlock-os-session (%sys-require-host backend :session-unlock) id password))
+
+;;; ---------------------------------------------------------------------------
 ;;; Object inspection routing
 ;;; ---------------------------------------------------------------------------
 
@@ -442,4 +470,8 @@ is supplied."
      (let ((host (system-host-backend backend)))
        (when host
          (get-os-audio-status host))))
+    (:session
+     (let ((host (system-host-backend backend)))
+       (when host
+         (inspect-os-object host :session name))))
     (otherwise nil)))
