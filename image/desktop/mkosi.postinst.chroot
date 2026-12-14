@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+# Ensure sysusers.d accounts exist before setting the live/dev password.
+# Note: Installed systems use install-spec.sexp :users instead of this dev default.
+if ! id -u lilac >/dev/null 2>&1; then
+    systemd-sysusers
+fi
+
+echo "lilac:lilac" | chpasswd
+mkdir -p /home/lilac/.cache /home/lilac/.config/lilac/services.d /home/lilac/.config/generix/plugins /home/lilac/.local/state
+
+if [ -f /etc/doas.conf ]; then
+    chmod 0400 /etc/doas.conf
+    doas -C /etc/doas.conf
+fi

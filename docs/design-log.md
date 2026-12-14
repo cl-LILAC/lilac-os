@@ -83,6 +83,15 @@ Records settled decisions, active proposals with explicit trade-offs, known trap
   - Keep the host OS surface tiny (~8–12 native core services) and push user/app workloads into Pillar 4 guests.
   - For upstream Arch host daemons installed via `pacman`, provide an explicit **import-time** translator in `lilac-os` (`lilac-ctl import-unit <unit> [--enable] [--write] [--reload]`) that translates the common `.service` subset into auditable `/etc/lilac/services.d/<name>.lisp` files while loudly reporting unsupported directives (never failing silently).
 
+### ADR-011: Default User Split, `opendoas`, Zero-Setuid `SO_PEERCRED` Policy (`lilac-auth`), and CL Session Manager
+- **Status:** Agreed (2026-12-14); implementing in 3 worktree slices.
+- **Decision:**
+  1. **Default user split:** Live/QEMU dev images ship `lilac` (UID 1000, `wheel` + `seat`/`video`/`input`, `/bin/bash`, dev password `lilac`); persistent installs (`lilac-install`) never hardcode default users/passwords and require explicit `:users` in `install-spec.sexp`.
+  2. **Privilege escalation (two complementary layers, never setuid SBCL):**
+     - Ship audited `opendoas` (`/etc/doas.conf`: `permit persist :wheel`) for immediate standard POSIX CLI elevation (`doas pacman -S ...`).
+     - Lock down `/run/cl-init/control.sock` and `/run/lilac/hostd.sock` with kernel-verified **`SO_PEERCRED`** credentials. Keep PID 1 (`lilac-init`) minimal (read-only ops open to all; mutations require `uid == 0` or own `euid` in `--serve` mode). Host the pure-data `/etc/lilac/policy.sexp` authorization engine, short-lived monotonic auth tickets, structured `lilac-logd` audit logging, and zero-setuid privileged execution (`lilac-ctl do`, spawned cleanly via `lilac-spawn`) inside `lilac-hostd`, delegating PAM password verification to a tiny ~100-line C11 `lilac-auth` helper (never pulling `libpam` into SBCL or making SBCL setuid).
+  3. **CL Session / Login Manager:** Keep `seatd` for DRM/input/VT handoff. Add a pluggable `session-provider` inside `lilac-hostd` (per ADR-007) driven by `/etc/lilac/session.sexp` (`:autologin` and `:greeter` modes), exposing `os-session` CLOS objects over `os-protocol`, managing `/run/user/<uid>` lifecycle, per-user `cl-init --serve` + desktop compositor spawn via `lilac-spawn`, clean logout teardown, and a minimal CL TUI greeter (extensible to a future Generix Wayland greeter on the same protocol).
+
 ---
 
 ## Active Proposals & Open Design Topics

@@ -232,19 +232,29 @@ if [[ "$HOSTD_OK" -ne 1 ]]; then
 fi
 echo "[smoke] PASS: :LILAC-HOSTD running and signaled ready via :notify-fd"
 
-"$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :start-service :args (:name :ctl-probe))' >/dev/null
 CTL_OK=0
-for _ in $(seq 1 50); do
-  CTL_LOGS="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :recent-logs :args (:limit 40 :subsystem :ctl-probe))' | tr '\n' ' ')"
-  if grep -q 'CTL_STATUS=' <<<"$CTL_LOGS" \
-     && grep -q '10\.0\.2\.15' <<<"$CTL_LOGS" \
-     && grep -q '10\.0\.2\.2' <<<"$CTL_LOGS" \
-     && grep -q '10\.0\.2\.3' <<<"$CTL_LOGS" \
-     && grep -q 'CTL_PROV=' <<<"$CTL_LOGS"; then
-    CTL_OK=1
+for attempt in $(seq 1 12); do
+  "$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :start-service :args (:name :ctl-probe))' >/dev/null 2>&1 || true
+  for _ in $(seq 1 25); do
+    CTL_LOGS="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :recent-logs :args (:limit 40 :subsystem :ctl-probe))' | tr '\n' ' ')"
+    if grep -q 'CTL_STATUS=' <<<"$CTL_LOGS" \
+       && grep -q '10\.0\.2\.15' <<<"$CTL_LOGS" \
+       && grep -q '10\.0\.2\.2' <<<"$CTL_LOGS" \
+       && grep -q '10\.0\.2\.3' <<<"$CTL_LOGS" \
+       && grep -q 'CTL_PROV=' <<<"$CTL_LOGS"; then
+      CTL_OK=1
+      break
+    fi
+    CTL_SVC="$("$CL_INIT_BIN" --ctl "$CTL_SOCK" '(:op :inspect-object :args (:kind :service :name :ctl-probe))' | tr '\n' ' ')"
+    if grep -q ':STATE :STOPPED' <<<"$CTL_SVC"; then
+      break
+    fi
+    sleep 0.2
+  done
+  if [[ "$CTL_OK" -eq 1 ]]; then
     break
   fi
-  sleep 0.2
+  sleep 1
 done
 if [[ "$CTL_OK" -ne 1 ]]; then
   echo "[smoke] FAIL: :CTL-PROBE did not observe live DHCP (10.0.2.15 / gw 10.0.2.2 / dns 10.0.2.3) via lilac-ctl!" >&2

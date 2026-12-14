@@ -1,5 +1,5 @@
 SBCL         ?= sbcl
-SBCL_HEAP_MB ?= 64
+SBCL_HEAP_MB ?= 128
 LILAC_INIT   ?= ../lilac-init
 GENERIX_DIR  ?= ../generix
 LOGD_BIN     := build/lilac-logd
@@ -66,7 +66,7 @@ build-bins: build-logd build-hostd build-ctl build-install
 build-generix-core:
 	mkdir -p build
 	GENERIX_DIR="$(GENERIX_DIR)" GENERIX_CORE_OUT="$(GENERIX_CORE).tmp" \
-		$(SBCL) --dynamic-space-size 256 --noinform --non-interactive \
+		$(SBCL) --dynamic-space-size 512 --noinform --non-interactive \
 		--load scripts/build-generix-core.lisp
 	mv -f "$(GENERIX_CORE).tmp" "$(GENERIX_CORE)"
 
