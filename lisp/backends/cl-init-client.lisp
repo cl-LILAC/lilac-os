@@ -345,14 +345,29 @@ takes ownership only after validating its acknowledgement."
 (defun %control-service (backend operation name)
   (%request backend operation (list :name (%wire-name name)) #'%service))
 
+(defun %await-service-settled (backend name svc)
+  "When cl-init initiates an asynchronous stop/restart (:STOPPING) without blocking
+PID 1, wait briefly on the client side until the service transitions out of :STOPPING."
+  (if (not (eq :stopping (os-service-state svc)))
+      svc
+      (let* ((timeout (min (or (cl-init-timeout-seconds backend) 3.0) 5.0))
+             (deadline (+ (get-internal-real-time)
+                          (round (* timeout internal-time-units-per-second))))
+             (current svc))
+        (loop while (and (eq :stopping (os-service-state current))
+                         (< (get-internal-real-time) deadline))
+              do (sleep 0.015)
+                 (setf current (inspect-os-object backend :service name)))
+        current)))
+
 (defmethod start-os-service ((backend cl-init-backend) name)
   (%control-service backend :start-service name))
 
 (defmethod stop-os-service ((backend cl-init-backend) name)
-  (%control-service backend :stop-service name))
+  (%await-service-settled backend name (%control-service backend :stop-service name)))
 
 (defmethod restart-os-service ((backend cl-init-backend) name)
-  (%control-service backend :restart-service name))
+  (%await-service-settled backend name (%control-service backend :restart-service name)))
 
 (defmethod reload-os-manifests ((backend cl-init-backend) &key path dir)
   (check-type path (or null string pathname))

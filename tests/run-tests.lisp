@@ -1925,7 +1925,7 @@ WantedBy=multi-user.target
 (defun test-perf-regressions (directory)
   ;; 1. log-store: hot ring serves tail queries without touching disk + streaming disk fallback + rotation-only pruning
   (let* ((store-dir (format nil "~A/perf-logstore" directory))
-         (store (make-log-store :dir store-dir :max-segment-bytes 512 :max-segments 8 :memory-capacity 16)))
+         (store (make-log-store :dir store-dir :max-segment-bytes 512 :max-segments 16 :memory-capacity 16)))
     (unwind-protect
          (progn
            (dotimes (i 48)
