@@ -16,6 +16,59 @@
 (defparameter *max-logd-line-bytes* 65536)
 (defparameter *max-logd-clients* 64)
 
+;;; ---------------------------------------------------------------------------
+;;; Shared Linux poll(2) Multiplexer (used by lilac-logd & lilac-hostd)
+;;; Stack-allocated for <= 128 FDs: thread-safe, zero malloc, save-lisp-and-die safe.
+;;; ---------------------------------------------------------------------------
+
+(defconstant +daemon-pollin+ 1)
+
+(sb-alien:define-alien-type %daemon-pollfd
+    (sb-alien:struct %daemon-pollfd
+      (fd      sb-alien:int)
+      (events  sb-alien:short)
+      (revents sb-alien:short)))
+
+(sb-alien:define-alien-routine ("poll" %c-daemon-poll) sb-alien:int
+  (fds        (* %daemon-pollfd))
+  (nfds       sb-alien:unsigned-long)
+  (timeout-ms sb-alien:int))
+
+(defun %daemon-poll-fds (fds timeout-ms)
+  "Wait up to TIMEOUT-MS milliseconds for POLLIN on integer file descriptors FDS.
+Returns number of ready fds, or 0 on timeout/EINTR."
+  (let* ((valid-fds (remove-if-not (lambda (fd) (and (integerp fd) (>= fd 0))) fds))
+         (n (length valid-fds))
+         (ms (max 0 (truncate timeout-ms))))
+    (cond
+      ((zerop n)
+       (when (> ms 0)
+         (sleep (/ ms 1000.0d0)))
+       0)
+      ((<= n 128)
+       (sb-alien:with-alien ((arr (sb-alien:array %daemon-pollfd 128)))
+         (loop for fd in valid-fds
+               for idx from 0
+               do (let ((slot (sb-alien:deref arr idx)))
+                    (setf (sb-alien:slot slot 'fd) fd
+                          (sb-alien:slot slot 'events) +daemon-pollin+
+                          (sb-alien:slot slot 'revents) 0)))
+         (let ((rc (%c-daemon-poll (sb-alien:cast arr (* %daemon-pollfd)) n ms)))
+           (if (< rc 0) 0 rc))))
+      (t
+       (let ((arr (sb-alien:make-alien %daemon-pollfd n)))
+         (unwind-protect
+              (progn
+                (loop for fd in valid-fds
+                      for idx from 0
+                      do (let ((slot (sb-alien:deref arr idx)))
+                           (setf (sb-alien:slot slot 'fd) fd
+                                 (sb-alien:slot slot 'events) +daemon-pollin+
+                                 (sb-alien:slot slot 'revents) 0)))
+                (let ((rc (%c-daemon-poll arr n ms)))
+                  (if (< rc 0) 0 rc)))
+           (sb-alien:free-alien arr)))))))
+
 (defclass %logd-client ()
   ((socket   :initarg :socket   :reader   %logd-client-socket)
    (buffer   :initarg :buffer   :accessor %logd-client-buffer
@@ -310,16 +363,18 @@
         (list :id id :ok nil
               :error (list :type :internal-error :message (princ-to-string c)))))))
 
-(defun %process-logd-client-buf (srv conn)
-  (let ((buf (%logd-client-buffer conn)))
+(defun %process-logd-client-buf (srv conn &optional (scan-start 0))
+  (let ((buf (%logd-client-buffer conn))
+        (start scan-start))
     (loop
-      (let ((nl (position 10 buf)))
+      (let ((nl (position 10 buf :start start)))
         (unless nl (return))
         (let* ((line-oct (subseq buf 0 nl))
                (rest-len (- (fill-pointer buf) (1+ nl))))
           (when (> rest-len 0)
             (replace buf buf :start1 0 :start2 (1+ nl) :end2 (fill-pointer buf)))
-          (setf (fill-pointer buf) rest-len)
+          (setf (fill-pointer buf) rest-len
+                start 0)
           (let ((line (string-trim '(#\Space #\Tab #\Return)
                                    (sb-ext:octets-to-string line-oct :external-format :utf-8))))
             (when (> (length line) 0)
@@ -380,9 +435,10 @@
                      (setf (%logd-client-closed-p conn) t)
                      (ignore-errors (sb-bsd-sockets:socket-close (%logd-client-socket conn)))
                      (return))
-                   (dotimes (i len)
-                     (vector-push-extend (aref scratch i) buf))
-                   (%process-logd-client-buf srv conn)))))
+                   (let ((prev-len (fill-pointer buf)))
+                     (dotimes (i len)
+                       (vector-push-extend (aref scratch i) buf))
+                     (%process-logd-client-buf srv conn prev-len))))))
           (error ()
             (setf (%logd-client-closed-p conn) t)
             (ignore-errors (sb-bsd-sockets:socket-close (%logd-client-socket conn)))
@@ -430,24 +486,72 @@
     (when (%logd-listen-socket srv)
       (ignore-errors (sb-bsd-sockets:socket-close (%logd-listen-socket srv)))
       (setf (%logd-listen-socket srv) nil))
+    (ignore-errors (close-log-store (logd-server-store srv)))
     (let ((path (logd-server-socket-path srv)))
       (when (and path (probe-file path))
         (ignore-errors (delete-file path))))))
+
+(defun %logd-init-stream-fd (srv)
+  (let ((stream (%logd-init-stream srv)))
+    (when (typep stream 'cl-init-event-stream)
+      (let* ((ch (event-channel stream))
+             (sock (and ch (channel-socket ch))))
+        (when sock
+          (ignore-errors (sb-bsd-sockets:socket-file-descriptor sock)))))))
+
+(defun %logd-init-stream-buffered-p (srv)
+  (let ((stream (%logd-init-stream srv)))
+    (when (typep stream 'cl-init-event-stream)
+      (let ((ch (event-channel stream)))
+        (and ch (< (channel-start ch) (channel-end ch)))))))
+
+(defun %logd-poll-fds (srv)
+  (let ((fds nil)
+        (lsock (%logd-listen-socket srv))
+        (kmsg (%logd-kmsg-fd srv))
+        (init-fd (%logd-init-stream-fd srv)))
+    (when lsock
+      (let ((fd (ignore-errors (sb-bsd-sockets:socket-file-descriptor lsock))))
+        (when (and (integerp fd) (>= fd 0))
+          (push fd fds))))
+    (dolist (conn (%logd-clients srv))
+      (unless (%logd-client-closed-p conn)
+        (let ((fd (ignore-errors (sb-bsd-sockets:socket-file-descriptor (%logd-client-socket conn)))))
+          (when (and (integerp fd) (>= fd 0))
+            (push fd fds)))))
+    (when (and (integerp kmsg) (>= kmsg 0))
+      (push kmsg fds))
+    (when (and (integerp init-fd) (>= init-fd 0))
+      (push init-fd fds))
+    fds))
 
 (defun logd-step (srv)
   (%poll-logd-clients srv)
   (%poll-kmsg srv)
   (%poll-init-stream srv))
 
-(defun run-logd (srv &key (tick-seconds 0.02))
+(defun run-logd (srv &key (tick-seconds 0.15))
   (setf (logd-server-running-p srv) t
         (%logd-shutdown-requested srv) nil)
-  (unwind-protect
-       (loop while (and (logd-server-running-p srv)
-                        (null (%logd-shutdown-requested srv)))
-             do (logd-step srv)
-                (sleep tick-seconds))
-    (stop-logd-server srv)))
+  (let ((max-timeout-ms (max 1 (round (* (max 0.001 tick-seconds) 1000)))))
+    (unwind-protect
+         (loop while (and (logd-server-running-p srv)
+                          (null (%logd-shutdown-requested srv)))
+               do (logd-step srv)
+                  (when (and (logd-server-running-p srv)
+                             (null (%logd-shutdown-requested srv))
+                             (not (%logd-init-stream-buffered-p srv)))
+                    (let ((timeout-ms max-timeout-ms))
+                      (when (and (logd-server-enable-init-p srv)
+                                 (null (%logd-init-stream srv)))
+                        (let ((rem (- (%logd-next-init-retry srv) (%logd-monotonic))))
+                          (setf timeout-ms
+                                (if (<= rem 0.0d0)
+                                    0
+                                    (min timeout-ms (max 1 (ceiling (* rem 1000.0d0))))))))
+                      (when (> timeout-ms 0)
+                        (%daemon-poll-fds (%logd-poll-fds srv) timeout-ms)))))
+      (stop-logd-server srv))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Standalone CLI entrypoint (build/lilac-logd)

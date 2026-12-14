@@ -1922,6 +1922,181 @@ WantedBy=multi-user.target
       (when (probe-file gfile) (delete-file gfile))
       (ignore-errors (sb-posix:rmdir gdir)))))
 
+(defun test-perf-regressions (directory)
+  ;; 1. log-store: hot ring serves tail queries without touching disk + streaming disk fallback + rotation-only pruning
+  (let* ((store-dir (format nil "~A/perf-logstore" directory))
+         (store (make-log-store :dir store-dir :max-segment-bytes 512 :max-segments 8 :memory-capacity 16)))
+    (unwind-protect
+         (progn
+           (dotimes (i 48)
+             (append-log-entry store
+                               :source (if (evenp i) :cl-init :app)
+                               :level (if (= i 3) :error :info)
+                               :subsystem :perf
+                               :message (format nil "perf-entry-~2,'0D" i)
+                               :data (list :idx i)
+                               :timestamp (+ 1000 i)))
+           (check "append-log-entry keeps active segment stream open and prunes only on rotation"
+                  (let ((stream (cl-lblm::%log-store-current-seg-stream store)))
+                    (and stream
+                         (open-stream-p stream)
+                         (< (cl-lblm::%log-store-prune-count store) 48)
+                         (= (log-store-total-entries store) 48))))
+           ;; Hot-ring tail queries must NOT touch disk even though total-entries (48) > memory-capacity (16)
+           (let ((r-tail (query-log-store store :limit 10))
+                 (r-full (query-log-store store :limit 16))
+                 (r-aseq (query-log-store store :after-seq 40 :limit 100))
+                 (r-since (query-log-store store :since 1040 :limit 100)))
+             (check "query-log-store serves tail/after-seq/since queries from hot ring with zero disk reads"
+                    (and (zerop (cl-lblm::%log-store-disk-query-reads store))
+                         (= (length r-tail) 10)
+                         (= (getf (first r-tail) :seq) 39)
+                         (= (getf (car (last r-tail)) :seq) 48)
+                         (= (length r-full) 16)
+                         (= (getf (first r-full) :seq) 33)
+                         (= (getf (car (last r-full)) :seq) 48)
+                         (= (length r-aseq) 8)
+                         (= (getf (first r-aseq) :seq) 41)
+                         (= (length r-since) 8)
+                         (= (getf (first r-since) :timestamp) 1040))))
+           ;; Disk fallback when genuinely needed (larger than hot ring or older match on disk)
+           (let ((r-wide (query-log-store store :limit 25))
+                 (r-err  (query-log-store store :min-level :error :limit 5))
+                 (r-old-aseq (query-log-store store :after-seq 10 :limit 50)))
+             (check "query-log-store streams older disk segments accurately in chronological order without duplicates"
+                    (and (> (cl-lblm::%log-store-disk-query-reads store) 0)
+                         (= (length r-wide) 25)
+                         (equal (loop for s from 24 to 48 collect s)
+                                (mapcar (lambda (e) (getf e :seq)) r-wide))
+                         (= (length r-err) 1)
+                         (= (getf (first r-err) :seq) 4)
+                         (string= "perf-entry-03" (getf (first r-err) :message))
+                         (= (length r-old-aseq) 38)
+                         (equal (loop for s from 11 to 48 collect s)
+                                (mapcar (lambda (e) (getf e :seq)) r-old-aseq)))))
+           ;; close-log-store closes persistent stream and subsequent append reopens cleanly
+           (close-log-store store)
+           (let ((closed-ok (null (cl-lblm::%log-store-current-seg-stream store)))
+                 (next-entry (append-log-entry store :message "after-close" :timestamp 1048)))
+             (check "close-log-store releases stream and subsequent append transparently reopens"
+                    (and closed-ok
+                         (= (getf next-entry :seq) 49)
+                         (let ((s (cl-lblm::%log-store-current-seg-stream store)))
+                           (and s (open-stream-p s)))))))
+      (ignore-errors (close-log-store store))
+      (when (probe-file store-dir)
+        (ignore-errors (sb-ext:delete-directory (format nil "~A/" store-dir) :recursive t)))))
+
+  ;; 2. Chunked multi-KB responses through %logd-read-line and %hostd-read-line
+  (let* ((chunk-sock (format nil "~A/chunk-peer.sock" directory))
+         (listener (make-instance 'sb-bsd-sockets:local-socket :type :stream)))
+    (unwind-protect
+         (progn
+           (sb-bsd-sockets:socket-bind listener chunk-sock)
+           (sb-bsd-sockets:socket-listen listener 4)
+           (flet ((serve-chunked (payload-str)
+                    (sb-thread:make-thread
+                     (lambda ()
+                       (handler-case
+                           (when (sb-sys:wait-until-fd-usable
+                                  (sb-bsd-sockets:socket-file-descriptor listener) :input 3 nil)
+                             (let ((peer (sb-bsd-sockets:socket-accept listener)))
+                               (unwind-protect
+                                    (let ((io (sb-bsd-sockets:socket-make-stream
+                                               peer :input t :output t :element-type '(unsigned-byte 8))))
+                                      ;; Consume request line
+                                      (loop for b = (read-byte io nil nil)
+                                            while (and b (/= b 10)))
+                                      ;; Send reply in 512-byte chunks
+                                      (let* ((octets (sb-ext:string-to-octets payload-str :external-format :utf-8))
+                                             (len (length octets)))
+                                        (loop for pos from 0 below len by 512 do
+                                          (write-sequence octets io :start pos :end (min len (+ pos 512)))
+                                          (finish-output io))))
+                                 (ignore-errors (sb-bsd-sockets:socket-close peer)))))
+                         (error () nil)))
+                     :name "test-chunked-responder")))
+             (let* ((pad-x (make-string 24000 :initial-element #\x))
+                    (logd-reply (format nil "(:id 1 :ok t :result (:pong t :pad ~S))~%" pad-x))
+                    (th1 (serve-chunked logd-reply))
+                    (lb (make-logd-backend :socket-path chunk-sock :timeout-seconds 3.0))
+                    (res1 (ping-os-backend lb)))
+               (ignore-errors (sb-thread:join-thread th1))
+               (check "logd-client %logd-read-line handles chunked 24 KiB replies cleanly"
+                      (and (getf res1 :pong)
+                           (stringp (getf res1 :pad))
+                           (= 24000 (length (getf res1 :pad)))
+                           (string= pad-x (getf res1 :pad)))))
+             (let* ((pad-y (make-string 24000 :initial-element #\y))
+                    (hostd-reply (format nil "(:id 1 :ok t :result (:pong t :protocol-version 0 :pid 77 :uptime-seconds 3 :providers nil :pad ~S))~%" pad-y))
+                    (th2 (serve-chunked hostd-reply))
+                    (hb (make-hostd-backend :socket-path chunk-sock :timeout-seconds 3.0))
+                    (res2 (ping-os-backend hb)))
+               (ignore-errors (sb-thread:join-thread th2))
+               (check "hostd-client %hostd-read-line handles chunked 24 KiB replies cleanly"
+                      (and (getf res2 :pong)
+                           (stringp (getf res2 :pad))
+                           (= 24000 (length (getf res2 :pad)))
+                           (string= pad-y (getf res2 :pad)))))))
+      (ignore-errors (sb-bsd-sockets:socket-close listener))
+      (when (probe-file chunk-sock) (ignore-errors (delete-file chunk-sock)))))
+
+  ;; 3. hostd poll(2) loop stays responsive with an idle connected client + async provider-start + btrfs mount reuse
+  (let* ((poll-sock (format nil "~A/hostd-poll.sock" directory))
+         (empty-net-dir (format nil "~A/empty-sys-net" directory))
+         (net-prov (make-linux-network-provider :sys-net-dir empty-net-dir
+                                                :resolv-conf-path (format nil "~A/empty-resolv" directory)
+                                                :config-path (format nil "~A/missing-net.sexp" directory)
+                                                :auto-dhcp t))
+         (srv (make-hostd-server :socket-path poll-sock :providers (list net-prov)))
+         (srv-thread nil)
+         (idle-sock nil))
+    (ensure-directories-exist (format nil "~A/" empty-net-dir))
+    (unwind-protect
+         (progn
+           (let ((t0 (get-internal-real-time)))
+             (start-hostd-server srv)
+             (let ((elapsed (/ (- (get-internal-real-time) t0)
+                               (float internal-time-units-per-second 1.0d0))))
+               (check "start-hostd-server with auto-dhcp returns immediately without blocking readiness"
+                      (< elapsed 1.0d0))))
+           (setf srv-thread (sb-thread:make-thread (lambda () (run-hostd srv :tick-seconds 0.05))
+                                                   :name "test-hostd-poll"))
+           ;; Keep one idle client connected while a second client sends an RPC, then send on the idle client
+           (setf idle-sock (make-instance 'sb-bsd-sockets:local-socket :type :stream))
+           (sb-bsd-sockets:socket-connect idle-sock poll-sock)
+           (let* ((hc (make-hostd-backend :socket-path poll-sock :timeout-seconds 3.0))
+                  (p1 (ping-os-backend hc))
+                  (io (sb-bsd-sockets:socket-make-stream
+                       idle-sock :input t :output t :element-type 'character :external-format :utf-8)))
+             (format io "(:id 9 :op :ping :args nil)~%")
+             (finish-output io)
+             (let* ((line (read-line io nil nil))
+                    (form (and line (let ((*read-eval* nil) (*package* (find-package :cl-lblm)))
+                                      (read-from-string line)))))
+               (check "run-hostd poll(2) serves both new and previously idle connected clients cleanly"
+                      (and (getf p1 :pong)
+                           (eql 9 (getf form :id))
+                           (eq t (getf form :ok))
+                           (getf (getf form :result) :pong))))))
+      (when idle-sock (ignore-errors (sb-bsd-sockets:socket-close idle-sock)))
+      (when (hostd-server-running-p srv)
+        (setf (hostd-server-running-p srv) nil))
+      (when (and srv-thread (sb-thread:thread-alive-p srv-thread))
+        (ignore-errors (sb-thread:join-thread srv-thread)))
+      (ignore-errors (stop-hostd-server srv))
+      (when (probe-file poll-sock) (ignore-errors (delete-file poll-sock)))
+      (when (probe-file empty-net-dir)
+        (ignore-errors (sb-ext:delete-directory (format nil "~A/" empty-net-dir) :recursive t)))))
+
+  ;; 4. btrfs-snapshot-provider %with-btrfs-top reuses an active mount during batch pruning
+  (let* ((bp (make-btrfs-snapshot-provider :generations-dir (format nil "~A/unused-gens" directory)
+                                           :root-device nil))
+         (cl-lblm::*btrfs-active-top-mount* (cons bp "/fake/btrfs-top")))
+    (check "btrfs %with-btrfs-top reuses active batch mount without remounting"
+           (string= "/fake/btrfs-top"
+                    (cl-lblm::%with-btrfs-top bp (lambda (top) top))))))
+
 ;; Unwind through all cleanup forms even under SBCL --non-interactive.
 (handler-case
     (let* ((directory (sb-posix:mkdtemp "cl-lblm-test-XXXXXX"))
@@ -1941,7 +2116,8 @@ WantedBy=multi-user.target
              (test-hostd-system-and-ctl directory)
              (test-install-spec-and-planner)
              (test-unit-import-and-reload directory)
-             (test-ctl-power-audio-guest-and-user directory))
+             (test-ctl-power-audio-guest-and-user directory)
+             (test-perf-regressions directory))
         (when (probe-file path) (delete-file path))
         (when (probe-file peer) (delete-file peer))
         (when (probe-file wire) (delete-file wire))

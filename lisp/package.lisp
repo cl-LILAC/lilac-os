@@ -181,6 +181,7 @@
    #:*default-log-store-dir*
    #:log-store
    #:make-log-store
+   #:close-log-store
    #:log-store-dir
    #:log-store-total-entries
    #:log-store-stats

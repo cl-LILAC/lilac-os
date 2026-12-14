@@ -50,6 +50,7 @@
    #:lilac-os-desk-app
    #:open-lilac-os-desk
    #:refresh-lilac-os-desk
+   #:apply-pending-desk-refresh
    #:desk-backend
    #:desk-scope
    #:desk-toggle-scope
@@ -81,6 +82,7 @@
    #:confirm-selected-generation-or-snapshot
    #:rollback-selected-generation-or-snapshot
    ;; Front Panel status instrument
+   #:*lilac-bar-poll-mode*
    #:lilac-os-bar-widget
    #:compute-lilac-os-badge
    #:lilac-bar-badge
@@ -115,6 +117,29 @@ with automatic user-session cl-init discovery when XDG_RUNTIME_DIR is set."
 (defun reset-lilac-os-backend ()
   "Discard any lazily constructed default backend instance."
   (setf *default-lilac-os-backend* nil))
+
+(defun %blocking-backend-p (backend)
+  "Return T if BACKEND (or any sub-backend of a LILAC-SYSTEM-BACKEND) performs blocking socket/OS I/O."
+  (cond
+    ((null backend) nil)
+    ((typep backend 'cl-lblm:lilac-system-backend)
+     (or (%blocking-backend-p (cl-lblm:system-init-backend backend))
+         (%blocking-backend-p (cl-lblm:system-user-init-backend backend))
+         (%blocking-backend-p (cl-lblm:system-logd-backend backend))
+         (%blocking-backend-p (cl-lblm:system-host-backend backend))
+         (%blocking-backend-p (cl-lblm:system-fallback-host-backend backend))))
+    ((or (typep backend 'cl-lblm:cl-init-backend)
+         (typep backend 'cl-lblm:logd-backend)
+         (typep backend 'cl-lblm:hostd-backend)
+         (typep backend 'cl-lblm:linux-host-backend))
+     t)
+    (t nil)))
+
+(defun %live-session-p ()
+  "Return T when an active Generix desktop session is running."
+  (let* ((pkg (find-package :generix.session))
+         (sym (and pkg (find-symbol "*ACTIVE-SESSION*" pkg))))
+    (and sym (boundp sym) (not (null (symbol-value sym))))))
 
 (defun %safe-accessor (symbol object &optional default)
   "Call SYMBOL on OBJECT when SYMBOL is fboundp; return DEFAULT on error or absence."
@@ -541,8 +566,16 @@ with automatic user-session cl-init discovery when XDG_RUNTIME_DIR is set."
    (net-summary-label  :accessor desk-net-summary-label)
    (power-summary-label :accessor desk-power-summary-label)
    (audio-summary-label :accessor desk-audio-summary-label)
-   (status-label       :initform (make-instance 'ui-label :text "Ready") :reader desk-status-label))
+   (status-label       :initform (make-instance 'ui-label :text "Ready") :reader desk-status-label)
+   (refresh-lock       :initform (sb-thread:make-mutex :name "lilac-desk-refresh")
+                       :reader   %desk-refresh-lock)
+   (refresh-in-flight  :initform nil :accessor %desk-refresh-in-flight)
+   (pending-snapshot   :initform nil :accessor %desk-pending-snapshot)
+   (pending-preserve-status :initform nil :accessor %desk-pending-preserve-status))
   (:default-initargs :title "LILAC OS Desk"))
+
+(defvar *active-desk-apps-lock* (sb-thread:make-mutex :name "lilac-active-desk-apps"))
+(defvar *active-desk-apps* nil)
 
 (defun desk-backend (app)
   "Return the primary CL-LBLM:OS-BACKEND for APP."
@@ -592,7 +625,7 @@ with automatic user-session cl-init discovery when XDG_RUNTIME_DIR is set."
     (setf (ui-label-text btn) (%scope-button-label app)
           (ui-enabled-p btn) has-user)))
 
-(declaim (ftype (function (t &key (:preserve-status t)) t) refresh-lilac-os-desk)
+(declaim (ftype (function (t &key (:preserve-status t) (:sync t)) t) refresh-lilac-os-desk)
          (ftype (function (t &optional t) t) invoke-selected-fault-restart))
 
 (defun desk-toggle-scope (app)
@@ -728,60 +761,120 @@ with automatic user-session cl-init discovery when XDG_RUNTIME_DIR is set."
             up (length links)
             (if ns (%join-strings ns ", ") "none"))))
 
-(defun refresh-lilac-os-desk (app &key preserve-status)
-  "Refresh all 5 tabs of LILAC-OS-DESK-APP from the active backend.
-Degrades gracefully on OS-CONNECTION-ERROR or unsupported operations."
-  (%sync-scope-button app)
-  (let* ((backend (desk-backend app))
-         (svc-backend (%desk-service-backend app))
-         (errors nil)
-         (svc-count 0)
-         (fault-count 0))
+(defun %fetch-desk-snapshot (backend svc-backend log-source log-level scope)
+  "Fetch all 5 tabs' backend data without touching any UI widgets. Safe on a background thread."
+  (let ((services nil) (services-err nil)
+        (faults nil) (faults-err nil)
+        (logs nil) (logs-err nil)
+        (generations nil) (generations-err nil)
+        (snapshots nil) (snapshots-err nil)
+        (links nil) (dns nil) (net-err nil)
+        (power nil) (power-err nil) (power-conn-err nil)
+        (audio nil) (audio-err nil) (audio-conn-err nil)
+        (guests nil))
+    (handler-case
+        (setf services (cl-lblm:list-os-services svc-backend))
+      (cl-lblm:os-backend-error (c)
+        (setf services-err (%format-error-summary c))))
+    (handler-case
+        (setf faults (cl-lblm:list-os-faults svc-backend))
+      (cl-lblm:os-backend-error (c)
+        (setf faults-err (%format-error-summary c))))
+    (handler-case
+        (setf logs (cl-lblm:query-os-logs backend
+                                          :limit 100
+                                          :source log-source
+                                          :min-level log-level))
+      (cl-lblm:os-backend-error (c)
+        (setf logs-err (%format-error-summary c))))
+    (handler-case
+        (setf generations (cl-lblm:list-os-generations svc-backend))
+      (cl-lblm:os-backend-error (c)
+        (setf generations-err (%format-error-summary c))))
+    (handler-case
+        (setf snapshots (cl-lblm:list-os-snapshots backend))
+      (cl-lblm:os-backend-error (c)
+        (setf snapshots-err (%format-error-summary c))))
+    (handler-case
+        (progn
+          (setf links (cl-lblm:list-os-network-links backend))
+          (setf dns (handler-case (cl-lblm:os-network-dns backend)
+                      (cl-lblm:os-backend-error () nil))))
+      (cl-lblm:os-backend-error (c)
+        (setf net-err (%format-error-summary c))))
+    (handler-case
+        (setf power (cl-lblm:get-os-power-status backend))
+      (cl-lblm:os-backend-error (c)
+        (setf power-err (%format-error-summary c)
+              power-conn-err (typep c 'cl-lblm:os-connection-error))))
+    (handler-case
+        (setf audio (cl-lblm:get-os-audio-status backend))
+      (cl-lblm:os-backend-error (c)
+        (setf audio-err (%format-error-summary c)
+              audio-conn-err (typep c 'cl-lblm:os-connection-error))))
+    (setf guests (cl-lblm:list-foreign-guests))
+    (list :scope scope
+          :log-source log-source
+          :log-level log-level
+          :services services :services-err services-err
+          :faults faults :faults-err faults-err
+          :logs logs :logs-err logs-err
+          :generations generations :generations-err generations-err
+          :snapshots snapshots :snapshots-err snapshots-err
+          :links links :dns dns :net-err net-err
+          :power power :power-err power-err :power-conn-err power-conn-err
+          :audio audio :audio-err audio-err :audio-conn-err audio-conn-err
+          :guests guests)))
+
+(defun %apply-desk-snapshot (app snap &key preserve-status)
+  "Apply immutable desk snapshot SNAP onto APP's UI widgets on the UI thread."
+  (let ((errors nil)
+        (svc-count 0)
+        (fault-count 0))
     ;; 1. Services
     (let* ((tbl (desk-services-table app))
            (old-sel (and (typep (ui-value tbl) 'cl-lblm:os-service)
-                         (cl-lblm:os-service-name (ui-value tbl)))))
-      (handler-case
-          (let ((services (cl-lblm:list-os-services svc-backend)))
+                         (cl-lblm:os-service-name (ui-value tbl))))
+           (err (getf snap :services-err)))
+      (if err
+          (progn
+            (setf (ui-rows tbl) nil (ui-value tbl) nil)
+            (push (format nil "services (~A)" err) errors))
+          (let ((services (getf snap :services)))
             (setf svc-count (length services)
                   (ui-rows tbl) (mapcar #'%service-row services))
-            (%restore-table-selection tbl #'cl-lblm:os-service-name old-sel))
-        (cl-lblm:os-backend-error (c)
-          (setf (ui-rows tbl) nil (ui-value tbl) nil)
-          (push (format nil "services (~A)" (%format-error-summary c)) errors))))
+            (%restore-table-selection tbl #'cl-lblm:os-service-name old-sel))))
 
     ;; 2. Faults
     (let* ((tbl (desk-faults-table app))
            (old-sel (and (typep (ui-value tbl) 'cl-lblm:os-fault)
-                         (cl-lblm:os-fault-id (ui-value tbl)))))
-      (handler-case
-          (let ((faults (cl-lblm:list-os-faults svc-backend)))
+                         (cl-lblm:os-fault-id (ui-value tbl))))
+           (err (getf snap :faults-err)))
+      (if err
+          (progn
+            (setf (ui-rows tbl) nil (ui-value tbl) nil)
+            (%rebuild-fault-restart-buttons app)
+            (push (format nil "faults (~A)" err) errors))
+          (let ((faults (getf snap :faults)))
             (setf fault-count (length faults)
                   (ui-rows tbl) (mapcar #'%fault-row faults))
             (%restore-table-selection tbl #'cl-lblm:os-fault-id old-sel)
             (when (and (null (ui-value tbl)) faults)
               (setf (ui-value tbl) (first faults)))
-            (%rebuild-fault-restart-buttons app))
-        (cl-lblm:os-backend-error (c)
-          (setf (ui-rows tbl) nil (ui-value tbl) nil)
-          (%rebuild-fault-restart-buttons app)
-          (push (format nil "faults (~A)" (%format-error-summary c)) errors))))
+            (%rebuild-fault-restart-buttons app))))
 
     ;; 3. Logs
-    (let ((tbl (desk-logs-table app)))
+    (let ((tbl (desk-logs-table app))
+          (err (getf snap :logs-err)))
       (setf (ui-label-text (desk-log-source-button app))
             (%log-source-label (desk-log-source-filter app))
             (ui-label-text (desk-log-level-button app))
             (%log-level-label (desk-log-level-filter app)))
-      (handler-case
-          (let ((records (cl-lblm:query-os-logs backend
-                                                :limit 100
-                                                :source (desk-log-source-filter app)
-                                                :min-level (desk-log-level-filter app))))
-            (setf (ui-rows tbl) (mapcar #'%log-row records)))
-        (cl-lblm:os-backend-error (c)
-          (setf (ui-rows tbl) nil)
-          (push (format nil "logs (~A)" (%format-error-summary c)) errors))))
+      (if err
+          (progn
+            (setf (ui-rows tbl) nil)
+            (push (format nil "logs (~A)" err) errors))
+          (setf (ui-rows tbl) (mapcar #'%log-row (getf snap :logs)))))
 
     ;; 4. Generations (Gear-1) & Snapshots (Gear-2)
     (let* ((gtbl (desk-generations-table app))
@@ -790,34 +883,39 @@ Degrades gracefully on OS-CONNECTION-ERROR or unsupported operations."
                        (list (cl-lblm:os-generation-slot (ui-value gtbl))
                              (cl-lblm:os-generation-id (ui-value gtbl)))))
            (old-s (and (typep (ui-value stbl) 'cl-lblm:os-snapshot)
-                       (cl-lblm:os-snapshot-id (ui-value stbl)))))
-      (handler-case
-          (let ((gens (cl-lblm:list-os-generations svc-backend)))
-            (setf (ui-rows gtbl) (mapcar #'%generation-row gens))
+                       (cl-lblm:os-snapshot-id (ui-value stbl))))
+           (gerr (getf snap :generations-err))
+           (serr (getf snap :snapshots-err)))
+      (if gerr
+          (progn
+            (setf (ui-rows gtbl) nil (ui-value gtbl) nil)
+            (push (format nil "generations (~A)" gerr) errors))
+          (progn
+            (setf (ui-rows gtbl) (mapcar #'%generation-row (getf snap :generations)))
             (%restore-table-selection gtbl
                                       (lambda (g) (list (cl-lblm:os-generation-slot g)
                                                         (cl-lblm:os-generation-id g)))
-                                      old-g))
-        (cl-lblm:os-backend-error (c)
-          (setf (ui-rows gtbl) nil (ui-value gtbl) nil)
-          (push (format nil "generations (~A)" (%format-error-summary c)) errors)))
-      (handler-case
-          (let ((snaps (cl-lblm:list-os-snapshots backend)))
-            (setf (ui-rows stbl) (mapcar #'%snapshot-row snaps))
-            (%restore-table-selection stbl #'cl-lblm:os-snapshot-id old-s))
-        (cl-lblm:os-backend-error (c)
-          (setf (ui-rows stbl) nil (ui-value stbl) nil)
-          (push (format nil "snapshots (~A)" (%format-error-summary c)) errors))))
+                                      old-g)))
+      (if serr
+          (progn
+            (setf (ui-rows stbl) nil (ui-value stbl) nil)
+            (push (format nil "snapshots (~A)" serr) errors))
+          (progn
+            (setf (ui-rows stbl) (mapcar #'%snapshot-row (getf snap :snapshots)))
+            (%restore-table-selection stbl #'cl-lblm:os-snapshot-id old-s))))
 
     ;; 5. System (Network, Power, Audio, Foreign Guests)
     (let ((sys-rows nil)
-          (links nil)
-          (dns nil))
-      (handler-case
+          (net-err (getf snap :net-err))
+          (power-err (getf snap :power-err))
+          (audio-err (getf snap :audio-err)))
+      (if net-err
           (progn
-            (setf links (cl-lblm:list-os-network-links backend))
-            (setf dns (handler-case (cl-lblm:os-network-dns backend)
-                        (cl-lblm:os-backend-error () nil)))
+            (setf (ui-label-text (desk-net-summary-label app))
+                  (format nil "Network: offline (~A)" net-err))
+            (push (format nil "network (~A)" net-err) errors))
+          (let ((links (getf snap :links))
+                (dns (getf snap :dns)))
             (setf (ui-label-text (desk-net-summary-label app)) (%format-net-summary links dns))
             (dolist (lnk links)
               (push (list lnk "Network" (cl-lblm:os-network-link-name lnk)
@@ -825,29 +923,30 @@ Degrades gracefully on OS-CONNECTION-ERROR or unsupported operations."
                           (let ((ips (cl-lblm:os-network-link-ipv4-addresses lnk)))
                             (if ips (%join-strings ips ", ")
                                 (or (cl-lblm:os-network-link-mac lnk) "-"))))
-                    sys-rows)))
-        (cl-lblm:os-backend-error (c)
-          (setf (ui-label-text (desk-net-summary-label app))
-                (format nil "Network: offline (~A)" (%format-error-summary c)))
-          (push (format nil "network (~A)" (%format-error-summary c)) errors)))
+                    sys-rows))))
 
-      (handler-case
-          (let ((power (cl-lblm:get-os-power-status backend)))
+      (if power-err
+          (progn
+            (setf (ui-label-text (desk-power-summary-label app))
+                  (format nil "Power: unavailable (~A)" power-err))
+            (when (getf snap :power-conn-err)
+              (push (format nil "power (~A)" power-err) errors)))
+          (let ((power (getf snap :power)))
             (setf (ui-label-text (desk-power-summary-label app)) (%format-power-summary power))
             (push (list power "Power" (%format-keyword-name (cl-lblm:os-power-profile power))
                         (if (eq (cl-lblm:os-power-ac-online-p power) t) "ac-online" "battery")
                         (format nil "~D bat, gov=~A"
                                 (length (cl-lblm:os-power-batteries power))
                                 (or (cl-lblm:os-power-cpu-governor power) "-")))
-                  sys-rows))
-        (cl-lblm:os-backend-error (c)
-          (setf (ui-label-text (desk-power-summary-label app))
-                (format nil "Power: unavailable (~A)" (%format-error-summary c)))
-          (when (typep c 'cl-lblm:os-connection-error)
-            (push (format nil "power (~A)" (%format-error-summary c)) errors))))
+                  sys-rows)))
 
-      (handler-case
-          (let ((audio (cl-lblm:get-os-audio-status backend)))
+      (if audio-err
+          (progn
+            (setf (ui-label-text (desk-audio-summary-label app))
+                  (format nil "Audio: unavailable (~A)" audio-err))
+            (when (getf snap :audio-conn-err)
+              (push (format nil "audio (~A)" audio-err) errors)))
+          (let ((audio (getf snap :audio)))
             (setf (ui-label-text (desk-audio-summary-label app)) (%format-audio-summary audio))
             (dolist (node (append (cl-lblm:os-audio-sinks audio) (cl-lblm:os-audio-sources audio)))
               (push (list node "Audio" (cl-lblm:os-audio-node-name node)
@@ -857,16 +956,11 @@ Degrades gracefully on OS-CONNECTION-ERROR or unsupported operations."
                                   (when (cl-lblm:os-audio-node-volume node)
                                     (round (* 100 (cl-lblm:os-audio-node-volume node))))
                                   (if (cl-lblm:os-audio-node-muted-p node) " [muted]" "")))
-                    sys-rows)))
-        (cl-lblm:os-backend-error (c)
-          (setf (ui-label-text (desk-audio-summary-label app))
-                (format nil "Audio: unavailable (~A)" (%format-error-summary c)))
-          (when (typep c 'cl-lblm:os-connection-error)
-            (push (format nil "audio (~A)" (%format-error-summary c)) errors))))
+                    sys-rows))))
 
       (setf (ui-rows (desk-system-table app)) (nreverse sys-rows))
       (setf (ui-rows (desk-guests-table app))
-            (mapcar #'%guest-row (cl-lblm:list-foreign-guests))))
+            (mapcar #'%guest-row (getf snap :guests))))
 
     (unless preserve-status
       (if errors
@@ -879,7 +973,89 @@ Degrades gracefully on OS-CONNECTION-ERROR or unsupported operations."
                                     svc-count fault-count
                                     (if (eq (desk-scope app) :user) "user" "system"))
                             (if (plusp fault-count) :err :ok))))
+    (ui-invalidate (ui-app-root app) :layout t)
     app))
+
+(defun apply-pending-desk-refresh (app)
+  "Apply any pending background refresh snapshot for APP on the UI thread.
+Returns T if a snapshot was applied, NIL otherwise."
+  (let ((snap nil)
+        (preserve nil))
+    (sb-thread:with-mutex ((%desk-refresh-lock app))
+      (when (%desk-pending-snapshot app)
+        (setf snap (%desk-pending-snapshot app)
+              preserve (%desk-pending-preserve-status app)
+              (%desk-pending-snapshot app) nil
+              (%desk-pending-preserve-status app) nil)))
+    (when snap
+      (%apply-desk-snapshot app snap :preserve-status preserve)
+      t)))
+
+(defun %pump-active-desk-apps ()
+  "Drain pending background snapshots for any active desk apps on the compositor thread."
+  (unless *active-desk-apps*
+    (return-from %pump-active-desk-apps nil))
+  (let ((apps (sb-thread:with-mutex (*active-desk-apps-lock*)
+                (copy-list *active-desk-apps*)))
+        (any-applied nil))
+    (dolist (app apps)
+      (when (apply-pending-desk-refresh app)
+        (setf any-applied t)))
+    (sb-thread:with-mutex (*active-desk-apps-lock*)
+      (setf *active-desk-apps*
+            (remove-if (lambda (app)
+                         (sb-thread:with-mutex ((%desk-refresh-lock app))
+                           (and (null (%desk-refresh-in-flight app))
+                                (null (%desk-pending-snapshot app)))))
+                       *active-desk-apps*)))
+    any-applied))
+
+(defun refresh-lilac-os-desk (app &key preserve-status (sync :auto))
+  "Refresh all 5 tabs of LILAC-OS-DESK-APP from the active backend.
+Degrades gracefully on OS-CONNECTION-ERROR or unsupported operations.
+When SYNC is :AUTO (default), runs asynchronously in a single-flight background
+thread for blocking I/O backends in live Generix sessions, and synchronously
+for in-memory mocks or headless tests. Pass :SYNC T or :SYNC NIL to override."
+  (%sync-scope-button app)
+  (let* ((backend (desk-backend app))
+         (svc-backend (%desk-service-backend app))
+         (log-source (desk-log-source-filter app))
+         (log-level (desk-log-level-filter app))
+         (scope (desk-scope app))
+         (run-sync-p (cond
+                       ((eq sync t) t)
+                       ((null sync) nil)
+                       (t (or (not (%blocking-backend-p backend))
+                              (not (%live-session-p)))))))
+    (if run-sync-p
+        (let ((snap (%fetch-desk-snapshot backend svc-backend log-source log-level scope)))
+          (%apply-desk-snapshot app snap :preserve-status preserve-status))
+        (let ((should-launch nil))
+          (sb-thread:with-mutex ((%desk-refresh-lock app))
+            (unless (%desk-refresh-in-flight app)
+              (setf (%desk-refresh-in-flight app) t
+                    (%desk-pending-preserve-status app) preserve-status
+                    should-launch t)))
+          (when should-launch
+            (unless preserve-status
+              (%set-desk-status app "Refreshing..." :muted))
+            (sb-thread:with-mutex (*active-desk-apps-lock*)
+              (pushnew app *active-desk-apps* :test #'eq))
+            (handler-case
+                (sb-thread:make-thread
+                 (lambda ()
+                   (unwind-protect
+                        (let ((snap (%fetch-desk-snapshot backend svc-backend
+                                                          log-source log-level scope)))
+                          (sb-thread:with-mutex ((%desk-refresh-lock app))
+                            (setf (%desk-pending-snapshot app) snap)))
+                     (sb-thread:with-mutex ((%desk-refresh-lock app))
+                       (setf (%desk-refresh-in-flight app) nil))))
+                 :name "lilac-desk-refresh")
+              (error ()
+                (sb-thread:with-mutex ((%desk-refresh-lock app))
+                  (setf (%desk-refresh-in-flight app) nil)))))
+          app))))
 
 ;;; Interactive desk actions
 
@@ -1238,25 +1414,107 @@ STATE-KEYWORD is one of :OK, :WARN, :FAULT, or :OFFLINE. Never throws."
     (error ()
       (values "LILAC offline" :offline))))
 
-(defclass lilac-os-bar-widget (bw:bar-widget)
-  ((badge    :initform "LILAC ..." :accessor lilac-bar-badge)
-   (state    :initform :offline    :accessor lilac-bar-state)
-   (deadline :initform -1          :accessor %lilac-bar-deadline)))
+(defstruct (lilac-badge-snapshot
+             (:constructor make-lilac-badge-snapshot (badge state)))
+  (badge "LILAC ..." :type string :read-only t)
+  (state :offline    :type keyword :read-only t))
 
-(defun lilac-bar-refresh (widget &optional (backend (current-lilac-os-backend)))
-  "Refresh WIDGET's cached badge and state from BACKEND. Returns T if display changed."
-  (multiple-value-bind (new-badge new-state) (compute-lilac-os-badge backend)
-    (let ((changed (or (not (string= new-badge (lilac-bar-badge widget)))
-                       (not (eq new-state (lilac-bar-state widget))))))
-      (setf (lilac-bar-badge widget) new-badge
-            (lilac-bar-state widget) new-state)
-      changed)))
+(defvar *lilac-bar-poll-mode* :auto
+  "Polling mode for LILAC-OS-BAR-WIDGET: :AUTO (async background thread for blocking
+I/O backends, sync fast path for in-memory mocks), :ASYNC, or :SYNC.")
+
+(defclass lilac-os-bar-widget (bw:bar-widget)
+  ((badge       :initform "LILAC ..." :accessor lilac-bar-badge)
+   (state       :initform :offline    :accessor lilac-bar-state)
+   (deadline    :initform -1          :accessor %lilac-bar-deadline)
+   (lock        :initform (sb-thread:make-mutex :name "lilac-bar-widget")
+                :reader   %lilac-bar-lock)
+   (in-flight-p :initform nil         :accessor %lilac-bar-in-flight-p)
+   (published   :initform nil         :accessor %lilac-bar-published)
+   (applied     :initform nil         :accessor %lilac-bar-applied)))
+
+(defun %lilac-bar-apply-published (widget)
+  "Apply any newly published immutable badge snapshot on the compositor thread.
+Zero blocking and zero steady-state allocation. Returns T iff display changed."
+  (let ((snap (%lilac-bar-published widget)))
+    (if (and snap (not (eq snap (%lilac-bar-applied widget))))
+        (let* ((new-badge (lilac-badge-snapshot-badge snap))
+               (new-state (lilac-badge-snapshot-state snap))
+               (changed (or (not (string= new-badge (lilac-bar-badge widget)))
+                            (not (eq new-state (lilac-bar-state widget))))))
+          (setf (%lilac-bar-applied widget) snap
+                (lilac-bar-badge widget) new-badge
+                (lilac-bar-state widget) new-state)
+          changed)
+        nil)))
+
+(defun %lilac-bar-launch-async (widget backend)
+  "Launch at most one background refresh thread (single-flight) for WIDGET.
+Returns T if a worker thread was started, NIL if one is already in flight."
+  (let ((should-launch nil))
+    (sb-thread:with-mutex ((%lilac-bar-lock widget))
+      (unless (%lilac-bar-in-flight-p widget)
+        (setf (%lilac-bar-in-flight-p widget) t
+              should-launch t)))
+    (when should-launch
+      (handler-case
+          (sb-thread:make-thread
+           (lambda ()
+             (unwind-protect
+                  (multiple-value-bind (new-badge new-state)
+                      (compute-lilac-os-badge backend)
+                    (let* ((prev (%lilac-bar-published widget))
+                           (snap (if (and prev
+                                          (string= new-badge (lilac-badge-snapshot-badge prev))
+                                          (eq new-state (lilac-badge-snapshot-state prev)))
+                                     prev
+                                     (make-lilac-badge-snapshot new-badge new-state))))
+                      (sb-thread:with-mutex ((%lilac-bar-lock widget))
+                        (setf (%lilac-bar-published widget) snap))))
+               (sb-thread:with-mutex ((%lilac-bar-lock widget))
+                 (setf (%lilac-bar-in-flight-p widget) nil))))
+           :name "lilac-bar-poll")
+        (error ()
+          (sb-thread:with-mutex ((%lilac-bar-lock widget))
+            (setf (%lilac-bar-in-flight-p widget) nil))
+          (setf should-launch nil))))
+    should-launch))
+
+(defun lilac-bar-refresh (widget &optional (backend (current-lilac-os-backend)) (sync t))
+  "Refresh WIDGET's cached badge and state from BACKEND.
+When SYNC is true (default), computes and applies synchronously and returns T if display changed.
+When SYNC is NIL, triggers a non-blocking single-flight background refresh and returns T iff a
+previously published snapshot changed the display."
+  (if sync
+      (multiple-value-bind (new-badge new-state) (compute-lilac-os-badge backend)
+        (let* ((snap (make-lilac-badge-snapshot new-badge new-state))
+               (changed (or (not (string= new-badge (lilac-bar-badge widget)))
+                            (not (eq new-state (lilac-bar-state widget))))))
+          (sb-thread:with-mutex ((%lilac-bar-lock widget))
+            (setf (%lilac-bar-published widget) snap))
+          (setf (%lilac-bar-applied widget) snap
+                (lilac-bar-badge widget) new-badge
+                (lilac-bar-state widget) new-state)
+          changed))
+      (let ((changed (%lilac-bar-apply-published widget)))
+        (%lilac-bar-launch-async widget backend)
+        changed)))
 
 (defmethod bw:bar-widget-poll ((w lilac-os-bar-widget) now-ms context)
   (declare (ignore context))
-  (when (>= now-ms (%lilac-bar-deadline w))
-    (setf (%lilac-bar-deadline w) (+ now-ms 2000))
-    (lilac-bar-refresh w)))
+  (when *active-desk-apps*
+    (%pump-active-desk-apps))
+  (let ((changed (%lilac-bar-apply-published w)))
+    (when (>= now-ms (%lilac-bar-deadline w))
+      (setf (%lilac-bar-deadline w) (+ now-ms 2000))
+      (let* ((backend (current-lilac-os-backend))
+             (sync-p (ecase *lilac-bar-poll-mode*
+                       (:sync t)
+                       (:async nil)
+                       (:auto (not (%blocking-backend-p backend))))))
+        (when (lilac-bar-refresh w backend sync-p)
+          (setf changed t))))
+    changed))
 
 (defmethod bw:bar-widget-render ((w lilac-os-bar-widget) c x y width height th context)
   (declare (ignore context))
@@ -1305,6 +1563,8 @@ STATE-KEYWORD is one of :OK, :WARN, :FAULT, or :OFFLINE. Never throws."
 (defun %unregister-bridge-entries ()
   (remhash 'lilac-os-desk generix.protocol::*applications*)
   (remhash 'open-lilac-os-desk generix.protocol::*commands*)
+  (sb-thread:with-mutex (*active-desk-apps-lock*)
+    (setf *active-desk-apps* nil))
   (reset-lilac-os-backend)
   t)
 

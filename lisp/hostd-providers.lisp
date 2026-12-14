@@ -491,6 +491,10 @@ daemonizing tools (like dhcpcd) never hold a Lisp pipe open after forking."
 ;;; Concrete Linux Network Provider
 ;;; ---------------------------------------------------------------------------
 
+(defun %hostd-monotonic-seconds ()
+  (/ (get-internal-real-time)
+     (float internal-time-units-per-second 1.0d0)))
+
 (defclass linux-network-provider (network-provider)
   ((sys-net-dir       :initarg :sys-net-dir       :reader linux-net-sys-dir
                       :initform "/sys/class/net")
@@ -502,6 +506,18 @@ daemonizing tools (like dhcpcd) never hold a Lisp pipe open after forking."
                       :initform t)
    (dhcp-timeout      :initarg :dhcp-timeout      :reader linux-net-dhcp-timeout
                       :initform 15)
+   (cache-ttl-seconds :initarg :cache-ttl-seconds :reader linux-net-cache-ttl-seconds
+                      :initform 1.5d0)
+   (cache-lock        :reader   %linux-net-cache-lock
+                      :initform (sb-thread:make-mutex :name "linux-net-cache"))
+   (links-cache       :accessor %linux-net-links-cache    :initform nil)
+   (links-cache-at    :accessor %linux-net-links-cache-at :initform nil)
+   (routes-cache      :accessor %linux-net-routes-cache   :initform nil)
+   (routes-cache-at   :accessor %linux-net-routes-cache-at :initform nil)
+   (dhcp-lock         :reader   %linux-net-dhcp-lock
+                      :initform (sb-thread:make-mutex :name "linux-net-dhcp"))
+   (dhcp-thread       :accessor %linux-net-dhcp-thread    :initform nil)
+   (dhcp-stop-p       :accessor %linux-net-dhcp-stop-p    :initform nil)
    (last-dhcp-results :accessor %linux-net-last-dhcp-results :initform nil))
   (:default-initargs :name :linux-network :domain :network)
   (:documentation "Privileged Linux networking provider backed by /sys/class/net, iproute2, and dhcpcd."))
@@ -510,17 +526,28 @@ daemonizing tools (like dhcpcd) never hold a Lisp pipe open after forking."
                                       (resolv-conf-path "/etc/resolv.conf")
                                       (config-path "/etc/lilac/network.sexp")
                                       (auto-dhcp t)
-                                      (dhcp-timeout 15))
+                                      (dhcp-timeout 15)
+                                      (cache-ttl-seconds 1.5d0))
   (check-type sys-net-dir string)
   (check-type resolv-conf-path string)
   (check-type config-path (or null string))
   (check-type dhcp-timeout (integer 1 300))
+  (check-type cache-ttl-seconds (real 0 *))
   (make-instance 'linux-network-provider
                  :sys-net-dir sys-net-dir
                  :resolv-conf-path resolv-conf-path
                  :config-path config-path
                  :auto-dhcp-p (and auto-dhcp t)
-                 :dhcp-timeout dhcp-timeout))
+                 :dhcp-timeout dhcp-timeout
+                 :cache-ttl-seconds (float cache-ttl-seconds 1.0d0)))
+
+(defun %invalidate-network-cache (provider)
+  (sb-thread:with-mutex ((%linux-net-cache-lock provider))
+    (setf (%linux-net-links-cache provider) nil
+          (%linux-net-links-cache-at provider) nil
+          (%linux-net-routes-cache provider) nil
+          (%linux-net-routes-cache-at provider) nil))
+  provider)
 
 (defun %read-network-config (path)
   "Pure reader for persistent network.sexp (*READ-EVAL* strictly NIL, no # reader macros).
@@ -550,7 +577,9 @@ Returns a plist when PATH exists and contains a valid plist, or NIL otherwise."
 (defmethod provider-health ((provider linux-network-provider))
   (let ((sys-ok (not (null (probe-file (linux-net-sys-dir provider)))))
         (ip-bin (%find-executable '("ip")))
-        (dhcp-bin (%find-executable '("dhcpcd" "dhclient" "udhcpc"))))
+        (dhcp-bin (%find-executable '("dhcpcd" "dhclient" "udhcpc")))
+        (dhcp-results (sb-thread:with-mutex ((%linux-net-dhcp-lock provider))
+                        (copy-list (%linux-net-last-dhcp-results provider)))))
     (list :healthy-p (and sys-ok t)
           :details (list :sys-net-dir (linux-net-sys-dir provider)
                          :sys-net-present-p sys-ok
@@ -559,56 +588,82 @@ Returns a plist when PATH exists and contains a valid plist, or NIL otherwise."
                          :resolv-conf (linux-net-resolv-conf-path provider)
                          :config-path (linux-net-config-path provider)
                          :auto-dhcp-p (linux-net-auto-dhcp-p provider)
-                         :auto-dhcp-results (%linux-net-last-dhcp-results provider)))))
+                         :auto-dhcp-results dhcp-results))))
 
 (defmethod provider-list-links ((provider linux-network-provider))
-  (let* ((sys-dir (string-right-trim "/" (linux-net-sys-dir provider)))
-         (ifnames (%list-sys-net-interfaces sys-dir))
-         (ip-bin (%find-executable '("ip")))
-         (addr-map (if ip-bin
-                       (handler-case
-                           (multiple-value-bind (code out)
-                               (%run-program-capture ip-bin '("-o" "addr" "show"))
-                             (if (zerop code)
-                                 (parse-ip-addr-output out)
-                                 (make-hash-table :test #'equal)))
-                         (error () (make-hash-table :test #'equal)))
-                       (make-hash-table :test #'equal)))
-         (links '()))
-    (dolist (ifname ifnames)
-      (let* ((oper (%hostd-read-trimmed-file (format nil "~A/~A/operstate" sys-dir ifname)))
-             (raw-mac (%hostd-read-trimmed-file (format nil "~A/~A/address" sys-dir ifname)))
-             (mac (and raw-mac (> (length raw-mac) 0) raw-mac))
-             (mtu-s (%hostd-read-trimmed-file (format nil "~A/~A/mtu" sys-dir ifname)))
-             (mtu (and mtu-s (ignore-errors (parse-integer mtu-s))))
-             (flags-s (%hostd-read-trimmed-file (format nil "~A/~A/flags" sys-dir ifname)))
-             (flags (%decode-iff-flags flags-s))
-             (addrs (gethash ifname addr-map)))
-        (push (make-instance 'os-network-link
-                             :name ifname
-                             :operstate (if (and oper (> (length oper) 0))
-                                            (intern (string-upcase oper) :keyword)
-                                            :unknown)
-                             :mac mac
-                             :mtu mtu
-                             :ipv4-addresses (getf addrs :ipv4)
-                             :ipv6-addresses (getf addrs :ipv6)
-                             :flags flags)
-              links)))
-    (sort links #'string< :key #'os-network-link-name)))
+  (let ((ttl (linux-net-cache-ttl-seconds provider)))
+    (when (> ttl 0.0d0)
+      (let ((now (%hostd-monotonic-seconds)))
+        (sb-thread:with-mutex ((%linux-net-cache-lock provider))
+          (let ((cached-at (%linux-net-links-cache-at provider)))
+            (when (and cached-at (< (- now cached-at) ttl))
+              (return-from provider-list-links
+                (copy-list (%linux-net-links-cache provider))))))))
+    (let* ((sys-dir (string-right-trim "/" (linux-net-sys-dir provider)))
+           (ifnames (%list-sys-net-interfaces sys-dir))
+           (ip-bin (%find-executable '("ip")))
+           (addr-map (if ip-bin
+                         (handler-case
+                             (multiple-value-bind (code out)
+                                 (%run-program-capture ip-bin '("-o" "addr" "show"))
+                               (if (zerop code)
+                                   (parse-ip-addr-output out)
+                                   (make-hash-table :test #'equal)))
+                           (error () (make-hash-table :test #'equal)))
+                         (make-hash-table :test #'equal)))
+           (links '()))
+      (dolist (ifname ifnames)
+        (let* ((oper (%hostd-read-trimmed-file (format nil "~A/~A/operstate" sys-dir ifname)))
+               (raw-mac (%hostd-read-trimmed-file (format nil "~A/~A/address" sys-dir ifname)))
+               (mac (and raw-mac (> (length raw-mac) 0) raw-mac))
+               (mtu-s (%hostd-read-trimmed-file (format nil "~A/~A/mtu" sys-dir ifname)))
+               (mtu (and mtu-s (ignore-errors (parse-integer mtu-s))))
+               (flags-s (%hostd-read-trimmed-file (format nil "~A/~A/flags" sys-dir ifname)))
+               (flags (%decode-iff-flags flags-s))
+               (addrs (gethash ifname addr-map)))
+          (push (make-instance 'os-network-link
+                               :name ifname
+                               :operstate (if (and oper (> (length oper) 0))
+                                              (intern (string-upcase oper) :keyword)
+                                              :unknown)
+                               :mac mac
+                               :mtu mtu
+                               :ipv4-addresses (getf addrs :ipv4)
+                               :ipv6-addresses (getf addrs :ipv6)
+                               :flags flags)
+                links)))
+      (let ((sorted (sort links #'string< :key #'os-network-link-name)))
+        (when (> ttl 0.0d0)
+          (let ((now (%hostd-monotonic-seconds)))
+            (sb-thread:with-mutex ((%linux-net-cache-lock provider))
+              (setf (%linux-net-links-cache provider) sorted
+                    (%linux-net-links-cache-at provider) now))))
+        (copy-list sorted)))))
 
 (defmethod provider-list-routes ((provider linux-network-provider))
-  (declare (ignore provider))
-  (let ((ip-bin (%find-executable '("ip"))))
-    (unless ip-bin
-      (return-from provider-list-routes nil))
-    (handler-case
-        (multiple-value-bind (code out)
-            (%run-program-capture ip-bin '("-o" "route" "show"))
-          (if (zerop code)
-              (parse-ip-route-output out)
-              nil))
-      (error () nil))))
+  (let ((ttl (linux-net-cache-ttl-seconds provider)))
+    (when (> ttl 0.0d0)
+      (let ((now (%hostd-monotonic-seconds)))
+        (sb-thread:with-mutex ((%linux-net-cache-lock provider))
+          (let ((cached-at (%linux-net-routes-cache-at provider)))
+            (when (and cached-at (< (- now cached-at) ttl))
+              (return-from provider-list-routes
+                (copy-list (%linux-net-routes-cache provider))))))))
+    (let* ((ip-bin (%find-executable '("ip")))
+           (routes (when ip-bin
+                     (handler-case
+                         (multiple-value-bind (code out)
+                             (%run-program-capture ip-bin '("-o" "route" "show"))
+                           (if (zerop code)
+                               (parse-ip-route-output out)
+                               nil))
+                       (error () nil)))))
+      (when (> ttl 0.0d0)
+        (let ((now (%hostd-monotonic-seconds)))
+          (sb-thread:with-mutex ((%linux-net-cache-lock provider))
+            (setf (%linux-net-routes-cache provider) routes
+                  (%linux-net-routes-cache-at provider) now))))
+      (copy-list routes))))
 
 (defmethod provider-get-dns ((provider linux-network-provider))
   (let* ((path (linux-net-resolv-conf-path provider))
@@ -623,6 +678,7 @@ Returns a plist when PATH exists and contains a valid plist, or NIL otherwise."
       (error "Cannot set link ~A ~A: ip binary not found" name state-str))
     (multiple-value-bind (code out)
         (%run-program-capture ip-bin (list "link" "set" "dev" name state-str))
+      (%invalidate-network-cache provider)
       (unless (zerop code)
         (error "ip link set dev ~A ~A failed (exit ~D): ~A"
                name state-str code (string-trim '(#\Space #\Tab #\Newline #\Return) out)))))
@@ -663,6 +719,7 @@ Returns a plist when PATH exists and contains a valid plist, or NIL otherwise."
         (%dhcp-command-for-binary dhcp-bin name (linux-net-dhcp-timeout provider))
       (multiple-value-bind (code out)
           (%run-program-capture bin args :use-temp-file t)
+        (%invalidate-network-cache provider)
         (unless (zerop code)
           (error "~A failed on ~A (exit ~D): ~A"
                  client-name name code
@@ -703,6 +760,7 @@ Returns a plist when PATH exists and contains a valid plist, or NIL otherwise."
            (setf committed t))
       (unless committed
         (ignore-errors (when (probe-file tmp) (delete-file tmp)))))
+    (%invalidate-network-cache provider)
     (provider-get-dns provider)))
 
 (defun %ethernet-link-p (link)
@@ -741,27 +799,19 @@ Returns a plist when PATH exists and contains a valid plist, or NIL otherwise."
           (unless (zerop code)
             (error "ip route replace default via ~A dev ~A failed (exit ~D): ~A"
                    gateway iface code (string-trim '(#\Space #\Tab #\Newline #\Return) out))))))
+    (%invalidate-network-cache provider)
     (when dns
       (provider-set-dns provider dns :search-domains search-domains))
     (list :mode :static :interface iface :address cidr :gateway gateway :ok t)))
 
-(defmethod provider-start ((provider linux-network-provider))
-  (let ((cfg (%read-network-config (linux-net-config-path provider))))
-    (cond
-      ((and cfg (eq (getf cfg :mode) :static))
-       (handler-case
-           (setf (%linux-net-last-dhcp-results provider)
-                 (list (%linux-apply-static-network-config provider cfg)))
-         (error (c)
-           (setf (%linux-net-last-dhcp-results provider)
-                 (list (list :mode :static
-                             :interface (getf cfg :interface)
-                             :ok nil
-                             :error (princ-to-string c)))))))
-      ((linux-net-auto-dhcp-p provider)
+(defun %linux-run-auto-dhcp (provider)
+  "Run best-effort DHCP bring-up on ethernet interfaces in a background thread."
+  (unwind-protect
        (let ((results '()))
          (handler-case
              (dolist (link (provider-list-links provider))
+               (when (%linux-net-dhcp-stop-p provider)
+                 (return))
                (when (%ethernet-link-p link)
                  (let ((ifname (os-network-link-name link)))
                    (handler-case
@@ -774,11 +824,48 @@ Returns a plist when PATH exists and contains a valid plist, or NIL otherwise."
                              results))))))
            (error (c)
              (push (list :ok nil :error (princ-to-string c)) results)))
-         (setf (%linux-net-last-dhcp-results provider) (nreverse results))))))
+         (sb-thread:with-mutex ((%linux-net-dhcp-lock provider))
+           (setf (%linux-net-last-dhcp-results provider) (nreverse results))))
+    (sb-thread:with-mutex ((%linux-net-dhcp-lock provider))
+      (setf (%linux-net-dhcp-thread provider) nil))))
+
+(defmethod provider-start ((provider linux-network-provider))
+  (let ((cfg (%read-network-config (linux-net-config-path provider))))
+    (cond
+      ((and cfg (eq (getf cfg :mode) :static))
+       (handler-case
+           (let ((res (%linux-apply-static-network-config provider cfg)))
+             (sb-thread:with-mutex ((%linux-net-dhcp-lock provider))
+               (setf (%linux-net-last-dhcp-results provider) (list res))))
+         (error (c)
+           (sb-thread:with-mutex ((%linux-net-dhcp-lock provider))
+             (setf (%linux-net-last-dhcp-results provider)
+                   (list (list :mode :static
+                               :interface (getf cfg :interface)
+                               :ok nil
+                               :error (princ-to-string c))))))))
+      ((linux-net-auto-dhcp-p provider)
+       ;; Spawn DHCP bring-up asynchronously so LILAC_NOTIFY_FD readiness never
+       ;; blocks on dhcpcd -t 15 per interface past lilac-init's startup timeout.
+       (sb-thread:with-mutex ((%linux-net-dhcp-lock provider))
+         (unless (%linux-net-dhcp-thread provider)
+           (setf (%linux-net-dhcp-stop-p provider) nil
+                 (%linux-net-last-dhcp-results provider)
+                 (list (list :mode :dhcp :status :pending))
+                 (%linux-net-dhcp-thread provider)
+                 (handler-case
+                     (sb-thread:make-thread
+                      (lambda () (%linux-run-auto-dhcp provider))
+                      :name "hostd-auto-dhcp")
+                   (error (c)
+                     (setf (%linux-net-last-dhcp-results provider)
+                           (list (list :mode :dhcp :ok nil :error (princ-to-string c))))
+                     nil))))))))
   t)
 
 (defmethod provider-stop ((provider linux-network-provider))
-  (declare (ignore provider))
+  (sb-thread:with-mutex ((%linux-net-dhcp-lock provider))
+    (setf (%linux-net-dhcp-stop-p provider) t))
   t)
 
 ;;; ---------------------------------------------------------------------------
@@ -904,9 +991,16 @@ and atomic pure-data generation descriptors under /var/lib/lilac/os-generations.
   (let ((trimmed (string-right-trim "/" path)))
     (if (zerop (length trimmed)) "/" trimmed)))
 
+(defvar *btrfs-active-top-mount* nil
+  "When non-NIL, a cons (PROVIDER . TOP-PATH) indicating subvolid=5 is already mounted for PROVIDER.")
+
 (defun %with-btrfs-top (provider fn)
   "Temporarily mount PROVIDER's btrfs root device (subvolid=5) at btrfs-top-mount,
-call (FUNCALL FN top-mount), and ALWAYS unmount in UNWIND-PROTECT."
+call (FUNCALL FN top-mount), and ALWAYS unmount in UNWIND-PROTECT.
+Reuses an enclosing mount when already active for PROVIDER (e.g. batch pruning)."
+  (when (and *btrfs-active-top-mount*
+             (eq (car *btrfs-active-top-mount*) provider))
+    (return-from %with-btrfs-top (funcall fn (cdr *btrfs-active-top-mount*))))
   (let ((root-dev (%btrfs-effective-root-device provider)))
     (unless root-dev
       (error "Btrfs root filesystem not detected (is / mounted on btrfs?)"))
@@ -925,7 +1019,8 @@ call (FUNCALL FN top-mount), and ALWAYS unmount in UNWIND-PROTECT."
                  (error "Failed to mount btrfs top-level ~A on ~A (exit ~D): ~A"
                         root-dev top code (string-trim '(#\Space #\Tab #\Newline #\Return) out)))
                (setf mounted t))
-             (funcall fn top))
+             (let ((*btrfs-active-top-mount* (cons provider top)))
+               (funcall fn top)))
         (when mounted
           (ignore-errors (%run-program-capture umount-bin (list top))))))))
 
@@ -1246,8 +1341,15 @@ Returns (VALUES form T) if PATH exists, or (VALUES NIL NIL) if missing."
          (candidates (remove-if #'%snapshot-protected-p all))
          (to-delete (reverse (nthcdr keep (sort candidates #'%snapshot-newer-p))))
          (deleted nil))
-    (dolist (snap to-delete)
-      (let ((id (os-snapshot-id snap)))
-        (provider-delete-snapshot provider id)
-        (push id deleted)))
+    (when to-delete
+      (unless (%find-executable '("btrfs"))
+        (error "Cannot prune OS snapshots: btrfs binary not found"))
+      (%with-btrfs-top
+       provider
+       (lambda (top)
+         (declare (ignore top))
+         (dolist (snap to-delete)
+           (let ((id (os-snapshot-id snap)))
+             (provider-delete-snapshot provider id)
+             (push id deleted))))))
     (nreverse deleted)))

@@ -236,7 +236,13 @@ Returns plist (:ACCEPTED T :STATE kw).")
    (cpufreq-dir           :initarg :cpufreq-dir           :reader linux-power-cpufreq-dir
                           :initform "/sys/devices/system/cpu/cpu0/cpufreq")
    (command-runner        :initarg :command-runner        :reader linux-power-command-runner
-                          :initform nil))
+                          :initform nil)
+   (cache-ttl-seconds     :initarg :cache-ttl-seconds     :reader linux-power-cache-ttl-seconds
+                          :initform 1.5d0)
+   (cache-lock            :reader   %linux-power-cache-lock
+                          :initform (sb-thread:make-mutex :name "linux-power-cache"))
+   (status-cache          :accessor %linux-power-status-cache    :initform nil)
+   (status-cache-at       :accessor %linux-power-status-cache-at :initform nil))
   (:default-initargs :name :linux-power :domain :power)
   (:documentation "Linux sysfs-backed power, battery, backlight, sleep, and CPU profile provider."))
 
@@ -246,7 +252,8 @@ Returns plist (:ACCEPTED T :STATE kw).")
           (sys-power-dir "/sys/power")
           (platform-profile-path "/sys/firmware/acpi/platform_profile")
           (cpufreq-dir "/sys/devices/system/cpu/cpu0/cpufreq")
-          (command-runner nil))
+          (command-runner nil)
+          (cache-ttl-seconds 1.5d0))
   "Construct a LINUX-POWER-PROVIDER with injectable sysfs paths for hermetic testing."
   (check-type power-supply-dir string)
   (check-type backlight-dir string)
@@ -254,13 +261,21 @@ Returns plist (:ACCEPTED T :STATE kw).")
   (check-type platform-profile-path string)
   (check-type cpufreq-dir string)
   (check-type command-runner (or null function))
+  (check-type cache-ttl-seconds (real 0 *))
   (make-instance 'linux-power-provider
                  :power-supply-dir power-supply-dir
                  :backlight-dir backlight-dir
                  :sys-power-dir sys-power-dir
                  :platform-profile-path platform-profile-path
                  :cpufreq-dir cpufreq-dir
-                 :command-runner command-runner))
+                 :command-runner command-runner
+                 :cache-ttl-seconds (float cache-ttl-seconds 1.0d0)))
+
+(defun %invalidate-power-cache (provider)
+  (sb-thread:with-mutex ((%linux-power-cache-lock provider))
+    (setf (%linux-power-status-cache provider) nil
+          (%linux-power-status-cache-at provider) nil))
+  provider)
 
 (defmethod provider-capabilities ((provider linux-power-provider))
   '(:power-status :backlight :power-profile :suspend))
@@ -393,23 +408,37 @@ Returns plist (:ACCEPTED T :STATE kw).")
       raw)))
 
 (defmethod provider-power-status ((provider linux-power-provider))
-  (multiple-value-bind (ac-online batteries)
-      (%read-power-supplies (linux-power-supply-dir provider))
-    (let* ((sleep-states (%read-sleep-states (linux-power-sys-power-dir provider)))
-           (sleep-mode (%read-sleep-mode (linux-power-sys-power-dir provider)))
-           (backlights (%read-backlights (linux-power-backlight-dir provider)))
-           (governor (%read-cpu-governor (linux-power-cpufreq-dir provider)))
-           (plat-raw (%pa-read-trimmed-file (linux-power-platform-profile-path provider)))
-           (profile (or (%platform-profile-string->keyword plat-raw)
-                        (%governor-string->profile governor))))
-      (make-instance 'os-power-status
-                     :ac-online-p ac-online
-                     :batteries batteries
-                     :sleep-states sleep-states
-                     :sleep-mode sleep-mode
-                     :backlights backlights
-                     :cpu-governor governor
-                     :profile profile))))
+  (let ((ttl (linux-power-cache-ttl-seconds provider)))
+    (when (> ttl 0.0d0)
+      (let ((now (%hostd-monotonic-seconds)))
+        (sb-thread:with-mutex ((%linux-power-cache-lock provider))
+          (let ((cached-at (%linux-power-status-cache-at provider)))
+            (when (and cached-at (< (- now cached-at) ttl))
+              (return-from provider-power-status
+                (%linux-power-status-cache provider)))))))
+    (multiple-value-bind (ac-online batteries)
+        (%read-power-supplies (linux-power-supply-dir provider))
+      (let* ((sleep-states (%read-sleep-states (linux-power-sys-power-dir provider)))
+             (sleep-mode (%read-sleep-mode (linux-power-sys-power-dir provider)))
+             (backlights (%read-backlights (linux-power-backlight-dir provider)))
+             (governor (%read-cpu-governor (linux-power-cpufreq-dir provider)))
+             (plat-raw (%pa-read-trimmed-file (linux-power-platform-profile-path provider)))
+             (profile (or (%platform-profile-string->keyword plat-raw)
+                          (%governor-string->profile governor)))
+             (status (make-instance 'os-power-status
+                                    :ac-online-p ac-online
+                                    :batteries batteries
+                                    :sleep-states sleep-states
+                                    :sleep-mode sleep-mode
+                                    :backlights backlights
+                                    :cpu-governor governor
+                                    :profile profile)))
+        (when (> ttl 0.0d0)
+          (let ((now (%hostd-monotonic-seconds)))
+            (sb-thread:with-mutex ((%linux-power-cache-lock provider))
+              (setf (%linux-power-status-cache provider) status
+                    (%linux-power-status-cache-at provider) now))))
+        status))))
 
 (defmethod provider-set-backlight ((provider linux-power-provider) brightness-percent &key device)
   (unless (%valid-backlight-percent-p brightness-percent)
@@ -432,6 +461,7 @@ Returns plist (:ACCEPTED T :STATE kw).")
            (raw (min max-b (max 0 (round (* max-b brightness-percent) 100))))
            (brightness-path (format nil "~A/~A/brightness" base name)))
       (%pa-write-sysfs-value brightness-path (format nil "~D~%" raw))
+      (%invalidate-power-cache provider)
       (list :device name
             :brightness raw
             :max-brightness max-b
@@ -449,6 +479,7 @@ Returns plist (:ACCEPTED T :STATE kw).")
                     (:balanced "balanced")
                     (:performance "performance"))))
          (%pa-write-sysfs-value plat-path (format nil "~A~%" val))
+         (%invalidate-power-cache provider)
          (list :profile profile
                :mechanism :platform-profile
                :governor (%read-cpu-governor (linux-power-cpufreq-dir provider)))))
@@ -458,6 +489,7 @@ Returns plist (:ACCEPTED T :STATE kw).")
                     (:balanced "schedutil")
                     (:performance "performance"))))
          (%pa-write-sysfs-value gov-path (format nil "~A~%" gov))
+         (%invalidate-power-cache provider)
          (list :profile profile
                :mechanism :cpufreq
                :governor gov)))
@@ -475,6 +507,7 @@ Returns plist (:ACCEPTED T :STATE kw).")
       (unless (member target available :test #'eq)
         (error "Sleep state ~S is not supported (available: ~S)" target available))
       (%pa-write-sysfs-value state-path (format nil "~A~%" (string-downcase (symbol-name target))))
+      (%invalidate-power-cache provider)
       (list :accepted t :state target))))
 
 ;;; ---------------------------------------------------------------------------
@@ -693,7 +726,13 @@ Returns (VALUES index id name) or (VALUES NIL NIL NIL)."
    (default-runtime-dir :initarg :default-runtime-dir :reader linux-audio-default-runtime-dir
                         :initform nil)
    (command-runner      :initarg :command-runner      :reader linux-audio-command-runner
-                        :initform nil))
+                        :initform nil)
+   (cache-ttl-seconds   :initarg :cache-ttl-seconds   :reader linux-audio-cache-ttl-seconds
+                        :initform 1.5d0)
+   (cache-lock          :reader   %linux-audio-cache-lock
+                        :initform (sb-thread:make-mutex :name "linux-audio-cache"))
+   (status-cache        :reader   %linux-audio-status-cache
+                        :initform (make-hash-table :test #'equal)))
   (:default-initargs :name :linux-audio :domain :audio)
   (:documentation "Linux PipeWire/WirePlumber (wpctl) + /proc/asound/cards audio provider."))
 
@@ -701,18 +740,26 @@ Returns (VALUES index id name) or (VALUES NIL NIL NIL)."
     (&key (wpctl-path "/usr/bin/wpctl")
           (asound-cards-path "/proc/asound/cards")
           (default-runtime-dir nil)
-          (command-runner nil))
+          (command-runner nil)
+          (cache-ttl-seconds 1.5d0))
   "Construct a LINUX-AUDIO-PROVIDER with injectable paths and command runner."
   (check-type wpctl-path string)
   (check-type asound-cards-path string)
   (unless (%valid-runtime-dir-p default-runtime-dir)
     (error "Invalid :default-runtime-dir ~S (must be NIL or safe absolute path)" default-runtime-dir))
   (check-type command-runner (or null function))
+  (check-type cache-ttl-seconds (real 0 *))
   (make-instance 'linux-audio-provider
                  :wpctl-path wpctl-path
                  :asound-cards-path asound-cards-path
                  :default-runtime-dir default-runtime-dir
-                 :command-runner command-runner))
+                 :command-runner command-runner
+                 :cache-ttl-seconds (float cache-ttl-seconds 1.0d0)))
+
+(defun %invalidate-audio-cache (provider)
+  (sb-thread:with-mutex ((%linux-audio-cache-lock provider))
+    (clrhash (%linux-audio-status-cache provider)))
+  provider)
 
 (defmethod provider-capabilities ((provider linux-audio-provider))
   '(:audio-status :audio-volume :audio-mute :audio-default))
@@ -778,28 +825,43 @@ Returns (VALUES exit-code-or-nil output-string)."
 
 (defmethod provider-audio-status ((provider linux-audio-provider) &key runtime-dir)
   (let* ((eff-dir (%audio-resolve-runtime-dir provider runtime-dir))
-         (cards-text (%pa-read-whole-file (linux-audio-asound-cards-path provider)))
-         (cards (if cards-text (parse-proc-asound-cards cards-text) nil)))
-    (multiple-value-bind (code output)
-        (%audio-run-wpctl provider '("status") eff-dir)
-      (if (eql code 0)
-          (multiple-value-bind (sinks sources) (parse-wpctl-status (or output ""))
-            (let ((def-sink (find-if #'os-audio-node-default-p sinks))
-                  (def-source (find-if #'os-audio-node-default-p sources)))
-              (make-instance 'os-audio-status
-                             :backend-kind :pipewire
-                             :sinks sinks
-                             :sources sources
-                             :cards cards
-                             :default-sink (and def-sink (os-audio-node-id def-sink))
-                             :default-source (and def-source (os-audio-node-id def-source)))))
-          (make-instance 'os-audio-status
-                         :backend-kind (if cards :alsa-readonly :none)
-                         :sinks nil
-                         :sources nil
-                         :cards cards
-                         :default-sink nil
-                         :default-source nil)))))
+         (cache-key (or eff-dir :default))
+         (ttl (linux-audio-cache-ttl-seconds provider)))
+    (when (> ttl 0.0d0)
+      (let ((now (%hostd-monotonic-seconds)))
+        (sb-thread:with-mutex ((%linux-audio-cache-lock provider))
+          (let ((entry (gethash cache-key (%linux-audio-status-cache provider))))
+            (when (and entry (< (- now (cdr entry)) ttl))
+              (return-from provider-audio-status (car entry)))))))
+    (let* ((cards-text (%pa-read-whole-file (linux-audio-asound-cards-path provider)))
+           (cards (if cards-text (parse-proc-asound-cards cards-text) nil))
+           (status
+             (multiple-value-bind (code output)
+                 (%audio-run-wpctl provider '("status") eff-dir)
+               (if (eql code 0)
+                   (multiple-value-bind (sinks sources) (parse-wpctl-status (or output ""))
+                     (let ((def-sink (find-if #'os-audio-node-default-p sinks))
+                           (def-source (find-if #'os-audio-node-default-p sources)))
+                       (make-instance 'os-audio-status
+                                      :backend-kind :pipewire
+                                      :sinks sinks
+                                      :sources sources
+                                      :cards cards
+                                      :default-sink (and def-sink (os-audio-node-id def-sink))
+                                      :default-source (and def-source (os-audio-node-id def-source)))))
+                   (make-instance 'os-audio-status
+                                  :backend-kind (if cards :alsa-readonly :none)
+                                  :sinks nil
+                                  :sources nil
+                                  :cards cards
+                                  :default-sink nil
+                                  :default-source nil)))))
+      (when (> ttl 0.0d0)
+        (let ((now (%hostd-monotonic-seconds)))
+          (sb-thread:with-mutex ((%linux-audio-cache-lock provider))
+            (setf (gethash cache-key (%linux-audio-status-cache provider))
+                  (cons status now)))))
+      status)))
 
 (defmethod provider-set-audio-volume ((provider linux-audio-provider) node-id volume &key runtime-dir)
   (unless (%valid-audio-node-id-p node-id :allow-default-alias t)
@@ -813,6 +875,7 @@ Returns (VALUES exit-code-or-nil output-string)."
            (vol-arg (format nil "~,2F" norm)))
       (multiple-value-bind (code output)
           (%audio-run-wpctl provider (list "set-volume" id-arg vol-arg) eff-dir)
+        (%invalidate-audio-cache provider)
         (unless (eql code 0)
           (error "wpctl set-volume ~A ~A failed (exit ~S): ~A"
                  id-arg vol-arg code
@@ -835,6 +898,7 @@ Returns (VALUES exit-code-or-nil output-string)."
                      (t "0"))))
     (multiple-value-bind (code output)
         (%audio-run-wpctl provider (list "set-mute" id-arg mute-arg) eff-dir)
+      (%invalidate-audio-cache provider)
       (unless (eql code 0)
         (error "wpctl set-mute ~A ~A failed (exit ~S): ~A"
                id-arg mute-arg code
@@ -850,6 +914,7 @@ Returns (VALUES exit-code-or-nil output-string)."
          (id-arg (%audio-node-id->arg node-id)))
     (multiple-value-bind (code output)
         (%audio-run-wpctl provider (list "set-default" id-arg) eff-dir)
+      (%invalidate-audio-cache provider)
       (unless (eql code 0)
         (error "wpctl set-default ~A failed (exit ~S): ~A"
                id-arg code

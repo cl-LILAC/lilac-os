@@ -168,7 +168,8 @@
                                             :backlight-dir bl-dir
                                             :sys-power-dir sp-dir
                                             :platform-profile-path pp-path
-                                            :cpufreq-dir cf-dir))
+                                            :cpufreq-dir cf-dir
+                                            :cache-ttl-seconds 0))
            (st (provider-power-status prov)))
       (check "linux-power-provider advertises expected capabilities"
              (equal '(:power-status :backlight :power-profile :suspend)
@@ -262,7 +263,31 @@
       ;; Now state only contains "freeze", so :mem must be rejected while :disk is always rejected
       (check "provider-suspend rejects unsupported or disallowed sleep states"
              (and (signals error (provider-suspend prov :state :mem))
-                  (signals error (provider-suspend prov :state :disk))))))
+                  (signals error (provider-suspend prov :state :disk)))))
+
+    ;; Verify power provider TTL cache hits and mutator invalidation
+    (write-fixture (format nil "~A/AC/online" ps-dir) (format nil "1~%"))
+    (write-fixture (format nil "~A/amdgpu_bl0/brightness" bl-dir) (format nil "128~%"))
+    (let* ((cached-prov (make-linux-power-provider :power-supply-dir ps-dir
+                                                   :backlight-dir bl-dir
+                                                   :sys-power-dir sp-dir
+                                                   :platform-profile-path pp-path
+                                                   :cpufreq-dir cf-dir
+                                                   :cache-ttl-seconds 2.0))
+           (s1 (provider-power-status cached-prov)))
+      ;; External change within TTL returns cached snapshot
+      (write-fixture (format nil "~A/AC/online" ps-dir) (format nil "0~%"))
+      (let ((s2 (provider-power-status cached-prov)))
+        (check "linux-power-provider serves repeated status probes from TTL cache"
+               (and (eq s1 s2)
+                    (eq t (os-power-ac-online-p s2)))))
+      ;; Mutating via provider-set-backlight invalidates the TTL cache immediately
+      (provider-set-backlight cached-prov 40)
+      (let ((s3 (provider-power-status cached-prov)))
+        (check "linux-power-provider invalidates TTL cache on mutating actions"
+               (and (not (eq s1 s3))
+                    (null (os-power-ac-online-p s3))
+                    (eql 40 (getf (first (os-power-backlights s3)) :percent)))))))
 
   ;; Minimal QEMU VM case: all sysfs dirs missing
   (let* ((empty-base (format nil "~A/missing-sysfs" root))
@@ -334,6 +359,12 @@
                (and (search "env" bin)
                     (equal '("XDG_RUNTIME_DIR=/run/user/1000" "/usr/bin/wpctl" "status") argv))))
 
+      ;; TTL cache hit on repeated provider-audio-status without re-running wpctl
+      (let ((st2 (provider-audio-status prov)))
+        (check "linux-audio-provider serves repeated status probes from TTL cache without invoking wpctl"
+               (and (eq st st2)
+                    (= 1 (length calls)))))
+
       ;; Volume normalization: integer percent vs float
       (setf calls nil)
       (let ((v-int (provider-set-audio-volume prov 47 75 :runtime-dir "/run/user/2000"))
@@ -373,6 +404,13 @@
                            (second (second calls)))
                     (equal '("XDG_RUNTIME_DIR=/run/user/1000" "/usr/bin/wpctl" "set-default" "51")
                            (second (first calls))))))
+
+      ;; Verify mutating audio commands invalidated the TTL cache
+      (setf calls nil)
+      (let ((st3 (provider-audio-status prov)))
+        (check "linux-audio-provider invalidates TTL cache after mutating actions"
+               (and (not (eq st st3))
+                    (= 1 (length calls)))))
 
       ;; Input validation rejections
       (check "linux-audio-provider rejects bad node-ids, volumes, mute values, and unsafe runtime-dir"

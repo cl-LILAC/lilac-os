@@ -645,16 +645,18 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
 ;;; Non-blocking Client Event Loop
 ;;; ---------------------------------------------------------------------------
 
-(defun %process-hostd-client-buf (srv conn)
-  (let ((buf (%hostd-client-buffer conn)))
+(defun %process-hostd-client-buf (srv conn &optional (scan-start 0))
+  (let ((buf (%hostd-client-buffer conn))
+        (start scan-start))
     (loop
-      (let ((nl (position 10 buf)))
+      (let ((nl (position 10 buf :start start)))
         (unless nl (return))
         (let* ((line-oct (subseq buf 0 nl))
                (rest-len (- (fill-pointer buf) (1+ nl))))
           (when (> rest-len 0)
             (replace buf buf :start1 0 :start2 (1+ nl) :end2 (fill-pointer buf)))
-          (setf (fill-pointer buf) rest-len)
+          (setf (fill-pointer buf) rest-len
+                start 0)
           (let ((line (handler-case
                           (string-trim '(#\Space #\Tab #\Return)
                                        (sb-ext:octets-to-string line-oct :external-format :utf-8))
@@ -714,9 +716,10 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
                      (setf (%hostd-client-closed-p conn) t)
                      (ignore-errors (sb-bsd-sockets:socket-close (%hostd-client-socket conn)))
                      (return))
-                   (dotimes (i len)
-                     (vector-push-extend (aref scratch i) buf))
-                   (%process-hostd-client-buf srv conn)))))
+                   (let ((prev-len (fill-pointer buf)))
+                     (dotimes (i len)
+                       (vector-push-extend (aref scratch i) buf))
+                     (%process-hostd-client-buf srv conn prev-len))))))
           (error ()
             (setf (%hostd-client-closed-p conn) t)
             (ignore-errors (sb-bsd-sockets:socket-close (%hostd-client-socket conn)))
@@ -765,6 +768,20 @@ LILAC_NOTIFY_FD readiness."
       (when (and path (probe-file path))
         (ignore-errors (delete-file path))))))
 
+(defun %hostd-poll-fds (srv)
+  (let ((fds nil)
+        (lsock (%hostd-listen-socket srv)))
+    (when lsock
+      (let ((fd (ignore-errors (sb-bsd-sockets:socket-file-descriptor lsock))))
+        (when (and (integerp fd) (>= fd 0))
+          (push fd fds))))
+    (dolist (conn (%hostd-clients srv))
+      (unless (%hostd-client-closed-p conn)
+        (let ((fd (ignore-errors (sb-bsd-sockets:socket-file-descriptor (%hostd-client-socket conn)))))
+          (when (and (integerp fd) (>= fd 0))
+            (push fd fds)))))
+    fds))
+
 (defun hostd-step (srv)
   "Perform one non-blocking accept/read/dispatch pass on SRV."
   (%poll-hostd-clients srv))
@@ -773,18 +790,15 @@ LILAC_NOTIFY_FD readiness."
   "Run SRV's main event loop until shutdown is requested or signal arrives."
   (setf (hostd-server-running-p srv) t
         (%hostd-shutdown-requested srv) nil)
-  (unwind-protect
-       (loop while (and (hostd-server-running-p srv)
-                        (null (%hostd-shutdown-requested srv)))
-             do (hostd-step srv)
-                (let ((lsock (%hostd-listen-socket srv)))
-                  (if (and lsock (null (%hostd-clients srv)))
-                      (ignore-errors
-                        (sb-sys:wait-until-fd-usable
-                         (sb-bsd-sockets:socket-file-descriptor lsock)
-                         :input tick-seconds nil))
-                      (sleep (min tick-seconds 0.005)))))
-    (stop-hostd-server srv)))
+  (let ((timeout-ms (max 1 (round (* (max 0.001 tick-seconds) 1000)))))
+    (unwind-protect
+         (loop while (and (hostd-server-running-p srv)
+                          (null (%hostd-shutdown-requested srv)))
+               do (hostd-step srv)
+                  (when (and (hostd-server-running-p srv)
+                             (null (%hostd-shutdown-requested srv)))
+                    (%daemon-poll-fds (%hostd-poll-fds srv) timeout-ms)))
+      (stop-hostd-server srv))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Standalone CLI Entrypoint (build/lilac-hostd)

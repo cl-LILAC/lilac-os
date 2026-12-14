@@ -117,11 +117,13 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
 
 (defun %hostd-read-line (backend op sock deadline max-bytes)
   (let ((buf (make-array 256 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
-        (chunk (make-array 4096 :element-type '(unsigned-byte 8))))
+        (chunk (make-array 4096 :element-type '(unsigned-byte 8)))
+        (prev-len 0))
     (loop
-      (let ((nl (position 10 buf)))
+      (let ((nl (position 10 buf :start prev-len)))
         (when nl
           (return (subseq buf 0 nl))))
+      (setf prev-len (fill-pointer buf))
       (unless (%hostd-wait-ready sock :input deadline)
         (error 'os-connection-error :backend backend :operation op
                                     :type :timeout
@@ -139,7 +141,7 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
            (error 'os-connection-error :backend backend :operation op
                                        :message "lilac-hostd closed socket before newline"))
           (t
-           (when (> (+ (fill-pointer buf) len) max-bytes)
+           (when (> (+ prev-len len) max-bytes)
              (error 'os-protocol-error :backend backend :operation op
                                        :message "lilac-hostd reply exceeded max-response-bytes"))
            (dotimes (i len)

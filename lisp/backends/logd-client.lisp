@@ -40,6 +40,15 @@
   (/ (get-internal-real-time)
      (float internal-time-units-per-second 1.0d0)))
 
+(defun %logd-wait-ready (sock direction deadline)
+  (let ((remaining (- deadline (%logd-monotonic))))
+    (and (> remaining 0.0d0)
+         (sb-sys:wait-until-fd-usable
+          (sb-bsd-sockets:socket-file-descriptor sock)
+          direction
+          remaining
+          nil))))
+
 (defun %logd-send-all (backend op sock octets deadline)
   (let ((total (length octets))
         (sent 0))
@@ -55,18 +64,24 @@
                     (error 'os-connection-error :backend backend :operation op
                                                 :message (princ-to-string c))))))
         (cond
-          ((null n) (sleep 0.005))
+          ((null n)
+           (unless (%logd-wait-ready sock :output deadline)
+             (error 'os-connection-error :backend backend :operation op
+                                         :type :timeout
+                                         :message "Timed out sending request to lilac-logd")))
           ((> n 0) (incf sent n))
           (t (error 'os-connection-error :backend backend :operation op
                                          :message "Short write to lilac-logd")))))))
 
 (defun %logd-read-line (backend op sock deadline max-bytes)
   (let ((buf (make-array 256 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
-        (chunk (make-array 4096 :element-type '(unsigned-byte 8))))
+        (chunk (make-array 4096 :element-type '(unsigned-byte 8)))
+        (prev-len 0))
     (loop
-      (let ((nl (position 10 buf)))
+      (let ((nl (position 10 buf :start prev-len)))
         (when nl
           (return (subseq buf 0 nl))))
+      (setf prev-len (fill-pointer buf))
       (when (>= (%logd-monotonic) deadline)
         (error 'os-connection-error :backend backend :operation op
                                     :type :timeout
@@ -79,12 +94,16 @@
                                           :message (princ-to-string c))))
         (declare (ignore _data))
         (cond
-          ((null len) (sleep 0.005))
+          ((null len)
+           (unless (%logd-wait-ready sock :input deadline)
+             (error 'os-connection-error :backend backend :operation op
+                                         :type :timeout
+                                         :message "Timed out awaiting reply from lilac-logd")))
           ((zerop len)
            (error 'os-connection-error :backend backend :operation op
                                        :message "lilac-logd closed socket before newline"))
           (t
-           (when (> (+ (fill-pointer buf) len) max-bytes)
+           (when (> (+ prev-len len) max-bytes)
              (error 'os-protocol-error :backend backend :operation op
                                        :message "lilac-logd reply exceeded max-response-bytes"))
            (dotimes (i len)

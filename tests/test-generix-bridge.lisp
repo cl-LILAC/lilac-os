@@ -267,6 +267,17 @@
   (%maybe-offline b :audio-status)
   (mock-audio b))
 
+(defclass slow-mock-lilac-backend (mock-lilac-backend)
+  ((delay-seconds      :initarg :delay-seconds :initform 0.25 :accessor slow-delay-seconds)
+   (service-poll-count :initform 0 :accessor slow-service-poll-count)
+   (count-lock         :initform (sb-thread:make-mutex :name "slow-mock-count")
+                       :reader slow-count-lock)))
+
+(defmethod list-os-services :before ((b slow-mock-lilac-backend))
+  (sb-thread:with-mutex ((slow-count-lock b))
+    (incf (slow-service-poll-count b)))
+  (sleep (slow-delay-seconds b)))
+
 (defun make-sample-mock-backend ()
   (let* ((svc-logd (make-instance 'os-service
                                   :name :lilac-logd :state :running :pid 101
@@ -609,7 +620,98 @@
            (lilac.generix-bridge:desk-toggle-scope scoped-app)
            (check "desk-toggle-scope switches back to :SYSTEM"
                   (and (eq :system (lilac.generix-bridge:desk-scope scoped-app))
-                       (= 4 (length (ui-rows (lilac.generix-bridge:desk-services-table scoped-app))))))))
+                       (= 4 (length (ui-rows (lilac.generix-bridge:desk-services-table scoped-app)))))))
+
+         ;; 3k. Non-blocking async bar widget polling (single-flight) & async desk refresh
+         (let* ((s1 (make-instance 'os-service :name :lilac-logd :state :running :pid 101))
+                (s2 (make-instance 'os-service :name :lilac-hostd :state :running :pid 102))
+                (slow (make-instance 'slow-mock-lilac-backend
+                                     :delay-seconds 0.25
+                                     :services (list s1 s2)
+                                     :faults nil
+                                     :logs nil
+                                     :generations nil
+                                     :snapshots nil
+                                     :links nil
+                                     :dns (make-instance 'os-dns-config :nameservers nil :source :mock)
+                                     :power (make-instance 'os-power-status :ac-online-p t :profile :balanced)
+                                     :audio (make-instance 'os-audio-status :backend-kind :none)))
+                (widget (make-instance 'lilac.generix-bridge:lilac-os-bar-widget
+                                       :id :lilac-os-test-async :label "LILAC Test")))
+           (let ((lilac.generix-bridge:*lilac-os-backend* slow)
+                 (lilac.generix-bridge:*lilac-bar-poll-mode* :async))
+             (let ((t0 (get-internal-real-time)))
+               (bw:bar-widget-poll widget 1000 nil)
+               ;; Second poll past deadline while first worker is still in flight must NOT spawn a 2nd thread
+               (bw:bar-widget-poll widget 5000 nil)
+               (let ((elapsed (/ (- (get-internal-real-time) t0)
+                                 (float internal-time-units-per-second 1.0d0))))
+                 (check "bar-widget-poll returns immediately without blocking on slow backend"
+                        (< elapsed 0.12d0))))
+             ;; Wait for single background worker to publish immutable snapshot
+             (let ((applied nil)
+                   (deadline (+ (get-internal-real-time)
+                                (* 3 internal-time-units-per-second))))
+               (loop until (or applied (>= (get-internal-real-time) deadline))
+                     do (if (bw:bar-widget-poll widget 5100 nil)
+                            (setf applied t)
+                            (sleep 0.02)))
+               (check "bar-widget-poll applies published immutable snapshot with single-flight guarantee"
+                      (and applied
+                           (string= "LILAC 2/2" (lilac.generix-bridge:lilac-bar-badge widget))
+                           (eq :ok (lilac.generix-bridge:lilac-bar-state widget))
+                           (= 1 (slow-service-poll-count slow))))
+               (check "steady-state bar-widget-poll returns NIL when snapshot unchanged"
+                      (null (bw:bar-widget-poll widget 5200 nil)))))
+
+           ;; Default :auto mode detects real I/O backend as blocking and runs async
+           (let* ((io-backend (make-cl-init-backend :socket-path "/tmp/lilac-nonexistent-bar-test.sock"
+                                                    :timeout-seconds 5.0))
+                  (w2 (make-instance 'lilac.generix-bridge:lilac-os-bar-widget
+                                     :id :lilac-os-test-auto :label "LILAC Auto"))
+                  (lilac.generix-bridge:*lilac-os-backend* io-backend)
+                  (lilac.generix-bridge:*lilac-bar-poll-mode* :auto))
+             (let ((t0 (get-internal-real-time)))
+               (bw:bar-widget-poll w2 1000 nil)
+               (let ((elapsed (/ (- (get-internal-real-time) t0)
+                                 (float internal-time-units-per-second 1.0d0))))
+                 (check "bar-widget-poll :auto mode runs real cl-init-backend asynchronously without blocking"
+                        (and (lilac.generix-bridge::%blocking-backend-p io-backend)
+                             (not (lilac.generix-bridge::%blocking-backend-p mock))
+                             (< elapsed 0.12d0)))))
+             (let ((deadline (+ (get-internal-real-time)
+                                (* 3 internal-time-units-per-second))))
+               (loop until (or (string= "LILAC offline" (lilac.generix-bridge:lilac-bar-badge w2))
+                               (>= (get-internal-real-time) deadline))
+                     do (bw:bar-widget-poll w2 1100 nil)
+                        (sleep 0.02))
+               (check "async bar-widget-poll against offline cl-init-backend publishes LILAC offline"
+                      (and (string= "LILAC offline" (lilac.generix-bridge:lilac-bar-badge w2))
+                           (eq :offline (lilac.generix-bridge:lilac-bar-state w2))))))
+
+           ;; Non-blocking async desk refresh (:sync nil)
+           (let ((desk (make-instance 'lilac.generix-bridge:lilac-os-desk-app
+                                      :backend slow :auto-refresh nil)))
+             (let ((t0 (get-internal-real-time)))
+               (lilac.generix-bridge:refresh-lilac-os-desk desk :sync nil)
+               (let ((elapsed (/ (- (get-internal-real-time) t0)
+                                 (float internal-time-units-per-second 1.0d0))))
+                 (check "refresh-lilac-os-desk :sync nil returns immediately without blocking"
+                        (and (< elapsed 0.12d0)
+                             (string= "Refreshing..."
+                                      (ui-label-text (lilac.generix-bridge:desk-status-label desk)))))))
+             (let ((applied nil)
+                   (deadline (+ (get-internal-real-time)
+                                (* 3 internal-time-units-per-second))))
+               (loop until (or applied (>= (get-internal-real-time) deadline))
+                     do (if (lilac.generix-bridge:apply-pending-desk-refresh desk)
+                            (setf applied t)
+                            (sleep 0.02)))
+               (check "apply-pending-desk-refresh populates desk tables after async worker finishes"
+                      (and applied
+                           (= 2 (length (ui-rows (lilac.generix-bridge:desk-services-table desk))))
+                           (search "Synced 2 services"
+                                   (ui-label-text (lilac.generix-bridge:desk-status-label desk)))))))))
     ;; Restore foreign guest registry
     (clear-foreign-guests)
     (dolist (g prev-guests)
