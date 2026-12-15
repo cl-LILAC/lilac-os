@@ -1,0 +1,230 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Sync installed Arch Linux kernel, microcode, and bare-metal kernel-modules.initrd
+# onto the LILAC ESP (/efi) and update systemd-boot entries atomically.
+#
+# Triggered automatically by /etc/pacman.d/hooks/90-lilac-kernel-sync.hook on
+# linux / amd-ucode / intel-ucode upgrades, or run manually after kernel changes.
+
+EFI_DIR="/efi"
+MODULES_ROOT="/usr/lib/modules"
+BOOT_DIR="/boot"
+KVER=""
+DRY_RUN=0
+
+usage() {
+  cat <<'EOF'
+Usage: lilac-sync-kernel [options]
+
+Options:
+  --efi-dir DIR        ESP mountpoint (default: /efi)
+  --modules-root DIR   Kernel modules directory (default: /usr/lib/modules)
+  --boot-dir DIR       Directory containing microcode images (default: /boot)
+  --kver VERSION       Explicit kernel version (default: newest under modules-root)
+  --dry-run            Print actions without modifying EFI files
+  -h, --help           Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --efi-dir)      EFI_DIR="$2"; shift 2 ;;
+    --modules-root) MODULES_ROOT="$2"; shift 2 ;;
+    --boot-dir)     BOOT_DIR="$2"; shift 2 ;;
+    --kver)         KVER="$2"; shift 2 ;;
+    --dry-run)      DRY_RUN=1; shift ;;
+    -h|--help)      usage; exit 0 ;;
+    *)              echo "lilac-sync-kernel: unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+ENTRY_PATH="$EFI_DIR/loader/entries/lilac.conf"
+PREV_ENTRY_PATH="$EFI_DIR/loader/entries/lilac-previous.conf"
+
+if [[ ! -f "$ENTRY_PATH" ]]; then
+  echo "[lilac-sync-kernel] No installed boot entry at $ENTRY_PATH; skipping ESP sync."
+  exit 0
+fi
+
+# Detect newest kernel version under MODULES_ROOT containing a vmlinuz image
+if [[ -z "$KVER" ]]; then
+  newest_vm=""
+  newest_mtime=0
+  for vm in "$MODULES_ROOT"/*/vmlinuz; do
+    [[ -f "$vm" ]] || continue
+    mt="$(stat -c '%Y' "$vm" 2>/dev/null || echo 0)"
+    if [[ "$mt" -ge "$newest_mtime" ]]; then
+      newest_mtime="$mt"
+      newest_vm="$vm"
+    fi
+  done
+  if [[ -z "$newest_vm" ]]; then
+    echo "lilac-sync-kernel: no vmlinuz found under $MODULES_ROOT/*/vmlinuz" >&2
+    exit 1
+  fi
+  KVER="$(basename "$(dirname "$newest_vm")")"
+fi
+
+MOD_DIR="$MODULES_ROOT/$KVER"
+VMLINUZ_SRC="$MOD_DIR/vmlinuz"
+if [[ ! -f "$VMLINUZ_SRC" ]]; then
+  echo "lilac-sync-kernel: missing kernel image $VMLINUZ_SRC" >&2
+  exit 1
+fi
+
+for tool in cpio zstd awk; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "lilac-sync-kernel: required tool '$tool' not found" >&2
+    exit 1
+  fi
+done
+
+# Preserve title and options from existing lilac.conf
+CUR_TITLE="$(awk '/^title[[:space:]]+/ {sub(/^title[[:space:]]+/, ""); print; exit}' "$ENTRY_PATH")"
+CUR_VERSION="$(awk '/^version[[:space:]]+/ {sub(/^version[[:space:]]+/, ""); print; exit}' "$ENTRY_PATH")"
+CUR_OPTIONS="$(awk '/^options[[:space:]]+/ {sub(/^options[[:space:]]+/, ""); print; exit}' "$ENTRY_PATH")"
+[[ -n "$CUR_TITLE" ]] || CUR_TITLE="LILAC OS"
+if [[ -z "$CUR_OPTIONS" ]]; then
+  echo "lilac-sync-kernel: existing $ENTRY_PATH has no options line; refusing to overwrite" >&2
+  exit 1
+fi
+
+UCODES=()
+for uc in amd-ucode.img intel-ucode.img; do
+  if [[ -f "$BOOT_DIR/$uc" ]]; then
+    UCODES+=("$uc")
+  fi
+done
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[lilac-sync-kernel] dry-run: kver=$KVER prev=${CUR_VERSION:-none} ucodes=(${UCODES[*]:-none}) efi=$EFI_DIR"
+  exit 0
+fi
+
+# Pack kernel-modules.initrd (usr-merge cpio.zst matching mkosi kernel-modules.initrd layout)
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+
+STAGE_MOD="$STAGE/usr/lib/modules/$KVER"
+mkdir -p "$STAGE_MOD"
+
+# Copy module index files read by lilac-initrd
+for idx in modules.dep modules.dep.bin modules.alias modules.alias.bin modules.builtin modules.builtin.bin modules.builtin.modinfo modules.order; do
+  if [[ -f "$MOD_DIR/$idx" ]]; then
+    cp -a "$MOD_DIR/$idx" "$STAGE_MOD/$idx"
+  fi
+done
+
+# Collect root/storage/USB/HID/fs modules plus recursive modules.dep dependencies
+MOD_LIST="$STAGE/.selected_modules"
+(
+  cd "$MOD_DIR"
+  {
+    find kernel/drivers/nvme/host kernel/drivers/usb/host kernel/drivers/usb/storage \
+         kernel/drivers/usb/core kernel/drivers/hid kernel/drivers/ata \
+         kernel/drivers/scsi kernel/drivers/mmc kernel/drivers/md \
+         kernel/fs/ext4 kernel/fs/btrfs kernel/fs/fat kernel/fs/nls \
+         kernel/drivers/input/serio kernel/drivers/tty/serial/8250 \
+         kernel/drivers/virtio kernel/drivers/block kernel/drivers/char/hw_random \
+         kernel/drivers/net kernel/drivers/gpu/drm/virtio kernel/drivers/gpu/drm/tiny \
+         -type f -name '*.ko*' 2>/dev/null || true
+    find kernel -type f \( \
+         -name 'efivarfs.ko*' -o -name 'vmd.ko*' -o -name 'bochs.ko*' \
+         -o -name 'crc32c*.ko*' -o -name 'virtio*.ko*' \
+         -o -name 'ext4.ko*' -o -name 'btrfs.ko*' -o -name 'vfat.ko*' \
+         -o -name 'fat.ko*' -o -name 'serio*.ko*' -o -name '8250*.ko*' \
+         \) 2>/dev/null || true
+  } | sort -u > "$MOD_LIST"
+
+  if [[ -f modules.dep ]]; then
+    awk '
+      NR == FNR { want[$0] = 1; queue[++qtail] = $0; next }
+      {
+        split($0, parts, ":")
+        key = parts[1]
+        sub(/^[[:space:]]+/, "", parts[2])
+        deps[key] = parts[2]
+      }
+      END {
+        qhead = 1
+        while (qhead <= qtail) {
+          cur = queue[qhead++]
+          if (cur in deps && deps[cur] != "") {
+            n = split(deps[cur], arr, /[[:space:]]+/)
+            for (i = 1; i <= n; i++) {
+              d = arr[i]
+              if (d != "" && !(d in want)) {
+                want[d] = 1
+                queue[++qtail] = d
+              }
+            }
+          }
+        }
+        for (m in want) print m
+      }
+    ' "$MOD_LIST" modules.dep | sort -u > "${MOD_LIST}.resolved"
+    mv "${MOD_LIST}.resolved" "$MOD_LIST"
+  fi
+)
+
+while IFS= read -r rel; do
+  [[ -n "$rel" && -f "$MOD_DIR/$rel" ]] || continue
+  mkdir -p "$STAGE_MOD/$(dirname "$rel")"
+  cp -a "$MOD_DIR/$rel" "$STAGE_MOD/$rel"
+done < "$MOD_LIST"
+rm -f "$MOD_LIST"
+
+DST_KDIR="$EFI_DIR/lilac/$KVER"
+mkdir -p "$DST_KDIR"
+
+# Copy kernel and microcode images cleanly onto FAT32 ESP
+cp "$VMLINUZ_SRC" "$DST_KDIR/vmlinuz.tmp"
+mv -f "$DST_KDIR/vmlinuz.tmp" "$DST_KDIR/vmlinuz"
+
+for uc in "${UCODES[@]}"; do
+  cp "$BOOT_DIR/$uc" "$EFI_DIR/lilac/$uc.tmp"
+  mv -f "$EFI_DIR/lilac/$uc.tmp" "$EFI_DIR/lilac/$uc"
+done
+
+(
+  cd "$STAGE"
+  find . -mindepth 1 -printf '%P\0' \
+    | LC_ALL=C sort -z \
+    | cpio --null -o -H newc --owner=0:0 --quiet \
+    | zstd -T0 -6 -q -f -o "$DST_KDIR/kernel-modules.initrd.tmp"
+)
+mv -f "$DST_KDIR/kernel-modules.initrd.tmp" "$DST_KDIR/kernel-modules.initrd"
+
+# Preserve previous entry for manual systemd-boot rollback if version changed
+if [[ -n "$CUR_VERSION" && "$CUR_VERSION" != "$KVER" ]]; then
+  awk '
+    /^title[[:space:]]+/ {
+      if ($0 !~ /\[previous\]/) {
+        print $0 " [previous]"
+      } else {
+        print $0
+      }
+      next
+    }
+    { print }
+  ' "$ENTRY_PATH" > "$PREV_ENTRY_PATH.tmp"
+  mv -f "$PREV_ENTRY_PATH.tmp" "$PREV_ENTRY_PATH"
+fi
+
+# Atomically write updated lilac.conf
+{
+  printf 'title %s\n' "$CUR_TITLE"
+  printf 'version %s\n' "$KVER"
+  printf 'linux /lilac/%s/vmlinuz\n' "$KVER"
+  for uc in "${UCODES[@]}"; do
+    printf 'initrd /lilac/%s\n' "$uc"
+  done
+  printf 'initrd /lilac/lilac-initrd.cpio.zst\n'
+  printf 'initrd /lilac/%s/kernel-modules.initrd\n' "$KVER"
+  printf 'options %s\n' "$CUR_OPTIONS"
+} > "$ENTRY_PATH.tmp"
+mv -f "$ENTRY_PATH.tmp" "$ENTRY_PATH"
+sync
+
+echo "[lilac-sync-kernel] Synced kernel $KVER (ucodes: ${UCODES[*]:-none}) to $EFI_DIR"

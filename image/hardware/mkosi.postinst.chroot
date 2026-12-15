@@ -1,0 +1,39 @@
+#!/bin/sh
+set -eu
+
+# Provision all sysusers.d accounts (lilac, greeter, dbus, chrony, seat, render, etc.)
+systemd-sysusers
+
+# Dev/live password for the live USB user (installed systems use install-spec.sexp :users)
+echo "lilac:lilac" | chpasswd
+
+# Generate en_US.UTF-8 locale so live & cloned rootfs have full UTF-8 support
+if [ -f /etc/locale.gen ]; then
+    sed -i 's/^#[[:space:]]*en_US\.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen
+    if ! grep -q '^en_US\.UTF-8 UTF-8' /etc/locale.gen; then
+        printf 'en_US.UTF-8 UTF-8\n' >> /etc/locale.gen
+    fi
+    locale-gen || true
+fi
+
+# Populate live user home from /etc/skel (Generix bridge plugin + per-user PipeWire units)
+mkdir -p /home/lilac/.cache /home/lilac/.local/state /home/lilac/.config/lilac/services.d /home/lilac/.config/generix/plugins
+if [ -d /etc/skel/.config ]; then
+    cp -a /etc/skel/.config/. /home/lilac/.config/
+fi
+
+# Prepare runtime/state directories expected by iwd and chrony
+mkdir -p /var/lib/iwd /var/lib/chrony /var/lib/dbus
+chmod 0700 /var/lib/iwd
+
+# Seed a valid machine-id for live boot (lilac-install generates a fresh unique one on install)
+if [ ! -s /etc/machine-id ]; then
+    printf '4c494c41430040008000000000000001\n' > /etc/machine-id
+fi
+ln -sf /etc/machine-id /var/lib/dbus/machine-id
+
+# Validate opendoas config strictly
+if [ -f /etc/doas.conf ]; then
+    chmod 0400 /etc/doas.conf
+    doas -C /etc/doas.conf
+fi

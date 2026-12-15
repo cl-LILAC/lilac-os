@@ -11,7 +11,7 @@ INSTALL_BIN  := build/lilac-install
 GENERIX_CORE := build/generix-desktop
 INITRD_IMG   := build/lilac-initrd.cpio.zst
 
-.PHONY: test build-auth build-logd build-hostd build-ctl build-install build-generix-core build-bins build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial smoke-qemu-install stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop image boot-qemu clean
+.PHONY: test build-auth build-logd build-hostd build-ctl build-install build-generix-core build-bins build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial smoke-qemu-install stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop stage-hardware image-hardware image-hardware-fresh qemu-hardware smoke-qemu-hardware image boot-qemu clean
 
 test: build-auth
 	$(SBCL) --noinform --non-interactive --load tests/run-tests.lisp
@@ -20,6 +20,7 @@ test: build-auth
 	$(SBCL) --noinform --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-auth-policy.lisp
 	$(SBCL) --noinform --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-session.lisp
 	$(SBCL) --noinform --non-interactive --load tests/test-generix-bridge.lisp
+	./tests/test-sync-kernel.sh
 
 build-auth:
 	mkdir -p build
@@ -172,6 +173,41 @@ qemu-desktop:
 smoke-qemu-desktop:
 	./scripts/smoke-qemu-desktop.sh
 
+stage-hardware: build-bins build-initrd build-generix-core
+	install -Dm755 $(LILAC_INIT)/build/cl-init image/hardware/mkosi.extra/usr/local/bin/cl-init
+	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/hardware/mkosi.extra/usr/local/libexec/lilac-spawn
+	install -Dm755 $(AUTH_BIN) image/hardware/mkosi.extra/usr/local/libexec/lilac-auth
+	install -Dm755 $(LOGD_BIN) image/hardware/mkosi.extra/usr/local/bin/lilac-logd
+	install -Dm755 $(HOSTD_BIN) image/hardware/mkosi.extra/usr/local/bin/lilac-hostd
+	install -Dm755 $(CTL_BIN) image/hardware/mkosi.extra/usr/local/bin/lilac-ctl
+	install -Dm755 $(INSTALL_BIN) image/hardware/mkosi.extra/usr/local/bin/lilac-install
+	install -Dm755 scripts/lilac-sync-kernel image/hardware/mkosi.extra/usr/local/bin/lilac-sync-kernel
+	ln -sf lilac-ctl image/hardware/mkosi.extra/usr/local/bin/poweroff
+	ln -sf lilac-ctl image/hardware/mkosi.extra/usr/local/bin/reboot
+	ln -sf lilac-ctl image/hardware/mkosi.extra/usr/local/bin/halt
+	ln -sf lilac-ctl image/hardware/mkosi.extra/usr/local/bin/shutdown
+	install -Dm755 $(GENERIX_CORE) image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generix-desktop
+	install -Dm644 plugins/lilac-os-bridge/plugin.lisp image/hardware/mkosi.extra/etc/skel/.config/generix/plugins/lilac-os-bridge/plugin.lisp
+	rm -rf image/hardware/mkosi.extra/opt/generix
+	mkdir -p image/hardware/mkosi.extra/opt/generix/build image/hardware/mkosi.extra/opt/generix/scripts
+	cp -a $(GENERIX_DIR)/generix.asd $(GENERIX_DIR)/lisp $(GENERIX_DIR)/apps $(GENERIX_DIR)/assets image/hardware/mkosi.extra/opt/generix/
+	cp -a $(GENERIX_DIR)/scripts/run-standalone.lisp image/hardware/mkosi.extra/opt/generix/scripts/
+	install -Dm755 $(GENERIX_DIR)/build/libhal_wlroots.so image/hardware/mkosi.extra/opt/generix/build/libhal_wlroots.so
+	install -Dm755 $(GENERIX_DIR)/build/libgenerix_font.so image/hardware/mkosi.extra/opt/generix/build/libgenerix_font.so
+	install -Dm755 $(GENERIX_DIR)/build/libgenerix_pty.so image/hardware/mkosi.extra/opt/generix/build/libgenerix_pty.so
+
+image-hardware: check-image-tools stage-hardware
+	cd image/hardware && mkosi -f build
+
+image-hardware-fresh: check-image-tools stage-hardware
+	cd image/hardware && mkosi -ff build
+
+qemu-hardware:
+	./scripts/run-qemu-desktop.sh image/hardware/mkosi.output/lilac-hardware.raw
+
+smoke-qemu-hardware:
+	./scripts/smoke-qemu-hardware.sh
+
 image: check-image-tools
 	cd image && mkosi build
 
@@ -207,4 +243,20 @@ clean:
 		image/desktop/mkosi.extra/usr/local/libexec/lilac-auth \
 		image/desktop/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generix-desktop \
 		image/desktop/mkosi.extra/home/lilac/.config/generix/plugins/lilac-os-bridge/plugin.lisp \
-		image/desktop/mkosi.extra/opt/generix
+		image/desktop/mkosi.extra/opt/generix \
+		image/hardware/mkosi.output image/hardware/mkosi.cache image/hardware/mkosi.builddir \
+		image/hardware/mkosi.extra/usr/local/bin/cl-init \
+		image/hardware/mkosi.extra/usr/local/bin/lilac-logd \
+		image/hardware/mkosi.extra/usr/local/bin/lilac-hostd \
+		image/hardware/mkosi.extra/usr/local/bin/lilac-ctl \
+		image/hardware/mkosi.extra/usr/local/bin/lilac-install \
+		image/hardware/mkosi.extra/usr/local/bin/lilac-sync-kernel \
+		image/hardware/mkosi.extra/usr/local/bin/poweroff \
+		image/hardware/mkosi.extra/usr/local/bin/reboot \
+		image/hardware/mkosi.extra/usr/local/bin/halt \
+		image/hardware/mkosi.extra/usr/local/bin/shutdown \
+		image/hardware/mkosi.extra/usr/local/libexec/lilac-spawn \
+		image/hardware/mkosi.extra/usr/local/libexec/lilac-auth \
+		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generix-desktop \
+		image/hardware/mkosi.extra/etc/skel/.config/generix/plugins/lilac-os-bridge/plugin.lisp \
+		image/hardware/mkosi.extra/opt/generix

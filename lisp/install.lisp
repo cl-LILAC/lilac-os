@@ -399,11 +399,38 @@ strictly excluding TARGET-DISK and its partitions."
                 (ignore-errors (sb-posix:rmdir live-esp-mnt)))))))
       (unless copied
         (%install-error "Unable to locate required live boot artifacts (vmlinuz, lilac-initrd.cpio.zst, kernel-modules.initrd) in /efi or any live ESP partition")))
+    ;; Copy CPU microcode initrds (amd-ucode.img / intel-ucode.img) if planned
+    (dolist (uc (getf plan :ucode-initrds))
+      (let* ((src-boot (format nil "/boot/~A" uc))
+             (src-efi (format nil "/efi/lilac/~A" uc))
+             (src (cond ((%inst-regular-file-p src-boot) src-boot)
+                        ((%inst-regular-file-p src-efi) src-efi)
+                        (t nil))))
+        (if src
+            (progn
+              (%inst-log stream "  Copying microcode ~A..." src)
+              (%inst-copy-file-bytes src (%inst-join-path target-efi (format nil "lilac/~A" uc))))
+            (%inst-log stream "  Warning: planned microcode ~A not found in /boot or /efi/lilac" uc))))
     ;; Write loader.conf and entries/lilac.conf
     (%inst-write-text-file (%inst-join-path target-efi "loader/loader.conf")
                            (getf plan :loader-conf))
     (%inst-write-text-file (%inst-join-path target-efi "loader/entries/lilac.conf")
-                           (getf plan :boot-entry-text))))
+                           (getf plan :boot-entry-text))
+    ;; Best-effort UEFI NVRAM boot entry (fallback /EFI/BOOT/BOOTX64.EFI is always present)
+    (when (and (%inst-dir-p "/sys/firmware/efi/efivars")
+               (%inst-find-program "efibootmgr"))
+      (let ((loader-path #+arm64 "\\EFI\\systemd\\systemd-bootaa64.efi"
+                         #-arm64 "\\EFI\\systemd\\systemd-bootx64.efi"))
+        (%inst-log stream "  Registering UEFI NVRAM boot entry 'LILAC OS' on ~A..." target-disk)
+        (multiple-value-bind (rc _out err)
+            (%inst-run "efibootmgr"
+                       (list "--create" "--disk" target-disk "--part" "1"
+                             "--label" "LILAC OS" "--loader" loader-path)
+                       :check nil :allow-missing t)
+          (declare (ignore _out))
+          (unless (zerop rc)
+            (%inst-log stream "  Note: efibootmgr returned exit ~D (~A); UEFI fallback path will still boot."
+                       rc (string-right-trim '(#\Newline #\Return) err))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Live rootfs copy & user provisioning
@@ -503,6 +530,119 @@ strictly excluding TARGET-DISK and its partitions."
          (slash (position #\/ trimmed)))
     (if slash (subseq trimmed 0 slash) trimmed)))
 
+(defun %inst-generate-machine-id ()
+  "Return a fresh 32-lowercase-hex-character machine-id."
+  (remove #\- (%ispec-generate-uuidv4)))
+
+(defun %inst-uncomment-locale-gen (locale-gen-path locale)
+  "Uncomment matching LOCALE line in LOCALE-GEN-PATH if present. Returns T if enabled."
+  (when (%inst-regular-file-p locale-gen-path)
+    (let ((lines nil)
+          (found nil)
+          (needle (string-downcase locale)))
+      (with-open-file (in (sb-ext:parse-native-namestring locale-gen-path)
+                          :direction :input :external-format :utf-8)
+        (loop for line = (read-line in nil nil)
+              while line
+              do (let* ((trimmed (string-left-trim '(#\Space #\Tab) line))
+                        (commented-p (and (plusp (length trimmed))
+                                          (char= (char trimmed 0) #\#)))
+                        (body (if commented-p
+                                  (string-left-trim '(#\# #\Space #\Tab) trimmed)
+                                  trimmed))
+                        (tok (first (%split-whitespace body))))
+                   (if (and tok (string= (string-downcase tok) needle))
+                       (progn
+                         (setf found t)
+                         (push body lines))
+                       (push line lines)))))
+      (unless found
+        (push (format nil "~A UTF-8" locale) lines))
+      (%inst-write-text-file locale-gen-path
+                             (with-output-to-string (out)
+                               (dolist (l (nreverse lines))
+                                 (write-line l out))))
+      t)))
+
+(defun %inst-configure-target-system (mount-root system stream &key (run-chroot-tools t))
+  "Write core system identity & localization config into MOUNT-ROOT:
+/etc/hostname, /etc/hosts, /etc/machine-id, /etc/localtime, /etc/adjtime,
+/etc/locale.conf (+ locale-gen when non-C.UTF-8), and /etc/vconsole.conf."
+  (let* ((clean-root (%inst-trim-trailing-slash mount-root))
+         (hostname (or (getf system :hostname) "lilac-box"))
+         (timezone (or (getf system :timezone) "UTC"))
+         (locale (or (getf system :locale) "C.UTF-8"))
+         (keymap (or (getf system :keymap) "us"))
+         (machine-id (%inst-generate-machine-id)))
+    ;; 1. /etc/hostname & /etc/hosts
+    (%inst-write-text-file (%inst-join-path clean-root "etc/hostname")
+                           (format nil "~A~%" hostname))
+    (%inst-write-text-file
+     (%inst-join-path clean-root "etc/hosts")
+     (format nil "# Generated by lilac-install~%127.0.0.1~Clocalhost~%::1~Clocalhost~%127.0.1.1~C~A.localdomain ~A~%"
+             #\Tab #\Tab #\Tab hostname hostname))
+    ;; 2. Fresh per-install /etc/machine-id (+ /var/lib/dbus/machine-id)
+    (%inst-write-text-file (%inst-join-path clean-root "etc/machine-id")
+                           (format nil "~A~%" machine-id))
+    (when (%inst-dir-p (%inst-join-path clean-root "var/lib/dbus"))
+      (%inst-write-text-file (%inst-join-path clean-root "var/lib/dbus/machine-id")
+                             (format nil "~A~%" machine-id)))
+    ;; 3. Timezone symlink /etc/localtime & /etc/adjtime (UTC RTC)
+    (let ((zone-target (%inst-join-path clean-root (format nil "usr/share/zoneinfo/~A" timezone)))
+          (localtime-path (%inst-join-path clean-root "etc/localtime")))
+      (if (%inst-regular-file-p zone-target)
+          (progn
+            (ignore-errors (sb-posix:unlink localtime-path))
+            (sb-posix:symlink (format nil "../usr/share/zoneinfo/~A" timezone) localtime-path))
+          (%inst-log stream "  Note: zoneinfo ~A not present in target; skipping /etc/localtime symlink" timezone)))
+    (%inst-write-text-file (%inst-join-path clean-root "etc/adjtime")
+                           (format nil "0.0 0 0.0~%0~%UTC~%"))
+    ;; 4. Locale (/etc/locale.conf + /etc/locale.gen + best-effort locale-gen)
+    (%inst-write-text-file (%inst-join-path clean-root "etc/locale.conf")
+                           (format nil "LANG=~A~%" locale))
+    (unless (or (string-equal locale "C.UTF-8") (string-equal locale "C") (string-equal locale "POSIX"))
+      (let ((lgen-path (%inst-join-path clean-root "etc/locale.gen")))
+        (when (%inst-uncomment-locale-gen lgen-path locale)
+          (when (and run-chroot-tools
+                     (%inst-regular-file-p (%inst-join-path clean-root "usr/bin/locale-gen")))
+            (%inst-log stream "  Generating locale ~A inside target..." locale)
+            (multiple-value-bind (rc _out err)
+                (%inst-run "chroot" (list clean-root "/usr/bin/locale-gen")
+                           :check nil :allow-missing t)
+              (declare (ignore _out))
+              (unless (zerop rc)
+                (%inst-log stream "  Note: locale-gen returned exit ~D (~A)"
+                           rc (string-right-trim '(#\Newline #\Return) err))))))))
+    ;; 5. Console keymap (/etc/vconsole.conf)
+    (%inst-write-text-file (%inst-join-path clean-root "etc/vconsole.conf")
+                           (format nil "KEYMAP=~A~%" keymap))
+    (list :hostname hostname :timezone timezone :locale locale
+          :keymap keymap :machine-id machine-id)))
+
+(defun %inst-init-pacman-keyring (mount-root stream)
+  "Best-effort pacman GPG keyring initialization inside installed target so
+`doas pacman -S ...` works immediately on first boot."
+  (let* ((clean-root (%inst-trim-trailing-slash mount-root))
+         (pacman-key (%inst-join-path clean-root "usr/bin/pacman-key"))
+         (pubring (%inst-join-path clean-root "etc/pacman.d/gnupg/pubring.gpg")))
+    (when (and (%inst-regular-file-p pacman-key)
+               (not (%inst-regular-file-p pubring)))
+      (%inst-log stream "  Initializing pacman GPG keyring inside target...")
+      (multiple-value-bind (rc1 _o1 err1)
+          (%inst-run "chroot" (list clean-root "/usr/bin/pacman-key" "--init")
+                     :check nil :allow-missing t)
+        (declare (ignore _o1))
+        (if (zerop rc1)
+            (multiple-value-bind (rc2 _o2 err2)
+                (%inst-run "chroot" (list clean-root "/usr/bin/pacman-key" "--populate" "archlinux")
+                           :check nil :allow-missing t)
+              (declare (ignore _o2))
+              (unless (zerop rc2)
+                (%inst-log stream "  Note: pacman-key --populate returned exit ~D (~A)"
+                           rc2 (string-right-trim '(#\Newline #\Return) err2))))
+            (%inst-log stream "  Note: pacman-key --init returned exit ~D (~A)"
+                       rc1 (string-right-trim '(#\Newline #\Return) err1)))))))
+
 (defun %inst-copy-live-rootfs (mount-root stream)
   "Clone live / into MOUNT-ROOT without crossing mounts, preserving symlinks at /."
   (let* ((clean-root (%inst-trim-trailing-slash mount-root))
@@ -557,7 +697,6 @@ installs systemd-boot + kernel + initrds, creates @snapshots/os-001, and unmount
          (kver (getf plan :kernel-version))
          (storage (getf spec :storage))
          (system (getf spec :system))
-         (hostname (getf system :hostname))
          (mount-options (getf storage :mount-options))
          (subvolumes (%ispec-sort-subvolumes (getf plan :subvolumes)))
          (root-subvol (getf (find "/" subvolumes :key (lambda (s) (getf s :mount)) :test #'string=)
@@ -631,8 +770,7 @@ installs systemd-boot + kernel + initrds, creates @snapshots/os-001, and unmount
 
              ;; 8. Write target config files, provision users, and initialize OS generation ledger
              (%inst-log stream "[8/11] Writing target configuration, provisioning users, and initializing OS generation ledger...")
-             (%inst-write-text-file (%inst-join-path clean-mount-root "etc/hostname")
-                                    (format nil "~A~%" hostname))
+             (%inst-configure-target-system clean-mount-root system stream)
              (%inst-write-text-file (%inst-join-path clean-mount-root "etc/fstab")
                                     (getf plan :fstab-text))
              (%inst-write-sexp-file (%inst-join-path clean-mount-root "etc/lilac/install-spec.sexp")
@@ -642,6 +780,7 @@ installs systemd-boot + kernel + initrds, creates @snapshots/os-001, and unmount
                                     network
                                     :header "Generated by lilac-install")
              (%inst-provision-users clean-mount-root users stream)
+             (%inst-init-pacman-keyring clean-mount-root stream)
              (%inst-write-sexp-file (%inst-join-path clean-mount-root "var/lib/lilac/os-generations/os-001/generation.sexp")
                                     (list :id "os-001"
                                           :subvol root-subvol
@@ -701,7 +840,7 @@ installs systemd-boot + kernel + initrds, creates @snapshots/os-001, and unmount
 (defun %inst-print-usage (stream)
   (format stream "Usage: lilac-install <mode> [options]~%~%")
   (format stream "Modes:~%")
-  (format stream "  --print-default-spec [--disk DEV] [--hostname NAME] [--profile minimal|desktop]~%")
+  (format stream "  --print-default-spec [--disk DEV] [--hostname NAME] [--profile minimal|desktop|hardware]~%")
   (format stream "      Print a valid v1 pure-data install-spec.sexp to stdout.~%~%")
   (format stream "  --plan <spec-file>~%")
   (format stream "      Validate <spec-file>, compute and print the install plan (no disk writes).~%~%")
@@ -716,6 +855,7 @@ installs systemd-boot + kernel + initrds, creates @snapshots/os-001, and unmount
     (cond
       ((string= clean "minimal") :minimal)
       ((string= clean "desktop") :desktop)
+      ((string= clean "hardware") :hardware)
       (t nil))))
 
 (defun %inst-parse-cli-args (argv)
@@ -777,7 +917,7 @@ installs systemd-boot + kernel + initrds, creates @snapshots/os-001, and unmount
                   (parsed (%inst-parse-profile-arg raw)))
              (unless parsed
                (return-from %inst-parse-cli-args
-                 (list :mode :error :error (format nil "Invalid --profile ~S (expected minimal or desktop)" raw))))
+                 (list :mode :error :error (format nil "Invalid --profile ~S (expected minimal, desktop, or hardware)" raw))))
              (setf profile parsed)))
           ((string= tok "--mount-root")
            (unless tail

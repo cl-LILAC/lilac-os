@@ -586,14 +586,31 @@ for :GENERATION-SLOT (e.g. :desktop) when staged on disk, falling back to :COMPO
           (append (remove-if (lambda (s) (member (env-key s) extra-keys :test #'string=)) base)
                   extra)))))
 
+(defun %session-default-lang ()
+  "Read LANG=... from /etc/locale.conf when present, falling back to C.UTF-8."
+  (or (handler-case
+          (with-open-file (in "/etc/locale.conf" :direction :input :if-does-not-exist nil)
+            (when in
+              (loop for line = (read-line in nil nil)
+                    while line
+                    for trimmed = (string-trim '(#\Space #\Tab #\Return) line)
+                    when (and (>= (length trimmed) 5)
+                              (string= trimmed "LANG=" :end1 5))
+                      do (let ((val (string-trim '(#\" #\') (subseq trimmed 5))))
+                           (when (plusp (length val))
+                             (return val))))))
+        (error () nil))
+      "C.UTF-8"))
+
 (defun %session-build-env (username home shell runtime-dir session-id seat vt &optional extra-env)
   (%session-merge-env-strings
    (append (list (format nil "HOME=~A" home)
                  (format nil "USER=~A" username)
                  (format nil "SHELL=~A" shell)
                  "PATH=/usr/local/bin:/usr/bin:/bin"
-                 "LANG=C.UTF-8"
+                 (format nil "LANG=~A" (%session-default-lang))
                  (format nil "XDG_RUNTIME_DIR=~A" runtime-dir)
+                 (format nil "DBUS_SESSION_BUS_ADDRESS=unix:path=~A/bus" runtime-dir)
                  (format nil "XDG_SESSION_ID=~A" session-id)
                  (format nil "XDG_SEAT=~A" seat))
            (when vt

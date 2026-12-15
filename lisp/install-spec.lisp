@@ -34,45 +34,51 @@
 
 (defun default-install-spec (&key (disk "/dev/vdb") (hostname "lilac-box") (profile :minimal))
   "Return a fresh v1 pure-data install-spec plist matching ADR-009."
-  (list :version 1
-        :target (list :disk disk
-                      :wipe-mode :gpt-fresh
-                      :esp-mib 512
-                      :swap nil
-                      :encryption nil)
-        :storage (list :filesystem :btrfs
-                       :mount-options "compress=zstd:1,noatime"
-                       :subvolumes (list (list :name "@root"
-                                               :mount "/"
-                                               :snapshot-with :os)
-                                         (list :name "@home"
-                                               :mount "/home"
-                                               :snapshot-with :home)
-                                         (list :name "@var-log"
-                                               :mount "/var/log"
-                                               :snapshot-with :never)
-                                         (list :name "@lilac-generations"
-                                               :mount "/var/lib/lilac"
-                                               :snapshot-with :never))
-                       :generations (list :keep-os 5
-                                          :keep-desktop 5
-                                          :grace-seconds 15.0))
-        :boot (list :firmware :uefi
-                    :initrd :lilac-initrd
-                    :kernel-cmdline-extra (list "console=ttyS0,115200n8"))
-        :source (list :kind :live-rootfs)
-        :system (list :hostname hostname
-                      :timezone "UTC"
-                      :locale "C.UTF-8"
-                      :keymap "us"
-                      :profile profile)
-        :users (list (list :name "lilac"
-                           :uid 1000
-                           :groups (list "wheel" "seat" "video" "input" "audio")
-                           :shell "/bin/sh"
-                           :auth (list :method :dev-autologin)
-                           :autologin-seat t))
-        :network (list :mode :dhcp)))
+  (let* ((hw-p (eq profile :hardware))
+         (desktop-like-p (or hw-p (eq profile :desktop))))
+    (list :version 1
+          :target (list :disk disk
+                        :wipe-mode :gpt-fresh
+                        :esp-mib 512
+                        :swap nil
+                        :encryption nil)
+          :storage (list :filesystem :btrfs
+                         :mount-options "compress=zstd:1,noatime"
+                         :subvolumes (list (list :name "@root"
+                                                 :mount "/"
+                                                 :snapshot-with :os)
+                                           (list :name "@home"
+                                                 :mount "/home"
+                                                 :snapshot-with :home)
+                                           (list :name "@var-log"
+                                                 :mount "/var/log"
+                                                 :snapshot-with :never)
+                                           (list :name "@lilac-generations"
+                                                 :mount "/var/lib/lilac"
+                                                 :snapshot-with :never))
+                         :generations (list :keep-os 5
+                                            :keep-desktop 5
+                                            :grace-seconds 15.0))
+          :boot (list :firmware :uefi
+                      :initrd :lilac-initrd
+                      :kernel-cmdline-extra (if hw-p
+                                                (list "console=tty0")
+                                                (list "console=ttyS0,115200n8")))
+          :source (list :kind :live-rootfs)
+          :system (list :hostname hostname
+                        :timezone "UTC"
+                        :locale (if hw-p "en_US.UTF-8" "C.UTF-8")
+                        :keymap "us"
+                        :profile profile)
+          :users (list (list :name "lilac"
+                             :uid 1000
+                             :groups (if desktop-like-p
+                                         (list "wheel" "seat" "video" "input" "audio" "render")
+                                         (list "wheel" "seat" "video" "input" "audio"))
+                             :shell (if desktop-like-p "/bin/bash" "/bin/sh")
+                             :auth (list :method :dev-autologin)
+                             :autologin-seat (not hw-p)))
+          :network (list :mode :dhcp))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Strict pure-data reader (*read-eval* NIL, no reader macros or pkg qualifiers)
@@ -464,8 +470,8 @@ symbols outside strings and ; comments before READ touches any package."
       (%ispec-error "Invalid :system :locale ~S" locale))
     (unless (%ispec-no-whitespace-or-ctrl-p keymap)
       (%ispec-error "Invalid :system :keymap ~S" keymap))
-    (unless (member profile '(:minimal :desktop) :test #'eq)
-      (%ispec-error "Invalid :system :profile ~S (expected :minimal or :desktop)" profile))
+    (unless (member profile '(:minimal :desktop :hardware) :test #'eq)
+      (%ispec-error "Invalid :system :profile ~S (expected :minimal, :desktop, or :hardware)" profile))
     (list :hostname hostname
           :timezone timezone
           :locale locale
@@ -708,7 +714,7 @@ Disks ending in a digit (nvme0n1, mmcblk0, loop0) get p<N>; others get <N>."
   (let ((eq-pos (position #\= token)))
     (if eq-pos (subseq token 0 (1+ eq-pos)) token)))
 
-(defun %ispec-build-cmdline (root-partuuid root-subvol mount-options hostname extra-args)
+(defun %ispec-build-cmdline (root-partuuid root-subvol mount-options hostname extra-args &key (profile :minimal))
   (let* ((extra-tokens (loop for item in extra-args
                              append (%split-whitespace item)))
          (extra-keys (mapcar #'%ispec-token-key extra-tokens))
@@ -717,9 +723,11 @@ Disks ending in a digit (nvme0n1, mmcblk0, loop0) get p<N>; others get <N>."
                    (list (format nil "root=PARTUUID=~A" root-partuuid)
                          "rootfstype=btrfs"
                          (format nil "rootflags=subvol=~A,~A" root-subvol mount-options)
+                         "rw"
                          (unless (member "init=" extra-keys :test #'string=)
                            "init=/usr/local/bin/cl-init")
-                         (unless (member "lilac.control_dev=" extra-keys :test #'string=)
+                         (unless (or (eq profile :hardware)
+                                     (member "lilac.control_dev=" extra-keys :test #'string=))
                            "lilac.control_dev=/dev/ttyS1")
                          (unless (member "lilac.hostname=" extra-keys :test #'string=)
                            (format nil "lilac.hostname=~A" hostname)))))
@@ -734,19 +742,33 @@ Disks ending in a digit (nvme0n1, mmcblk0, loop0) get p<N>; others get <N>."
             do (write-string tok out)
                (when more (write-char #\Space out))))))
 
-(defun %ispec-build-boot-entry (hostname kver root-partuuid root-subvol mount-options extra-args)
-  (format nil "title LILAC OS (~A)~%version ~A~%linux /lilac/~A/vmlinuz~%initrd /lilac/lilac-initrd.cpio.zst~%initrd /lilac/~A/kernel-modules.initrd~%options ~A~%"
-          hostname
-          kver
-          kver
-          kver
-          (%ispec-build-cmdline root-partuuid root-subvol mount-options hostname extra-args)))
+(defun %ispec-detect-ucode-initrds (&optional (boot-dir "/boot"))
+  "Return available CPU microcode initrd basenames under BOOT-DIR in load order."
+  (loop for name in '("amd-ucode.img" "intel-ucode.img")
+        for full = (format nil "~A/~A" (string-right-trim "/" boot-dir) name)
+        when (ignore-errors (probe-file (sb-ext:parse-native-namestring full)))
+          collect name))
+
+(defun %ispec-build-boot-entry (hostname kver root-partuuid root-subvol mount-options extra-args
+                                &key (profile :minimal) ucode-initrds)
+  (with-output-to-string (out)
+    (format out "title LILAC OS (~A)~%" hostname)
+    (format out "version ~A~%" kver)
+    (format out "linux /lilac/~A/vmlinuz~%" kver)
+    (dolist (uc ucode-initrds)
+      (format out "initrd /lilac/~A~%" uc))
+    (format out "initrd /lilac/lilac-initrd.cpio.zst~%")
+    (format out "initrd /lilac/~A/kernel-modules.initrd~%" kver)
+    (format out "options ~A~%"
+            (%ispec-build-cmdline root-partuuid root-subvol mount-options hostname extra-args
+                                  :profile profile))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Public planner & plan renderer
 ;;; ---------------------------------------------------------------------------
 
 (defun plan-install (spec &key esp-partuuid root-partuuid kernel-version
+                               (ucode-initrds nil ucode-initrds-supplied-p)
                                (mounted-sources nil mounted-sources-supplied-p))
   "Validate SPEC and compute a deterministic, auditable installation plan plist.
 Refuses (signals INSTALL-ERROR) if any mounted source resides on the target disk."
@@ -762,7 +784,11 @@ Refuses (signals INSTALL-ERROR) if any mounted source resides on the target disk
          (root-subvol (getf (find "/" subvolumes :key (lambda (s) (getf s :mount)) :test #'string=)
                             :name))
          (hostname (getf system :hostname))
+         (profile (getf system :profile))
          (extra-cmdline (getf boot :kernel-cmdline-extra))
+         (ucodes (if ucode-initrds-supplied-p
+                     ucode-initrds
+                     (%ispec-detect-ucode-initrds)))
          (esp-uuid (if esp-partuuid
                        (if (%ispec-valid-uuid-p esp-partuuid)
                            (string-downcase esp-partuuid)
@@ -793,9 +819,11 @@ Refuses (signals INSTALL-ERROR) if any mounted source resides on the target disk
           (%ispec-check-disk-not-mounted resolved sources))))
     (let* ((sfdisk-script (%ispec-build-sfdisk-script esp-mib esp-uuid root-uuid))
            (fstab-text (%ispec-build-fstab subvolumes mount-options esp-uuid root-uuid))
-           (loader-conf (format nil "default lilac.conf~%timeout 1~%"))
+           (loader-conf (format nil "default lilac.conf~%timeout 3~%"))
            (boot-entry-text (%ispec-build-boot-entry hostname kver root-uuid root-subvol
-                                                     mount-options extra-cmdline))
+                                                     mount-options extra-cmdline
+                                                     :profile profile
+                                                     :ucode-initrds ucodes))
            (subvol-names (mapcar (lambda (s) (getf s :name)) subvolumes))
            (steps (list
                    (format nil "Verify ~A is an unmounted block device" disk)
@@ -805,9 +833,10 @@ Refuses (signals INSTALL-ERROR) if any mounted source resides on the target disk
                    (format nil "Create btrfs subvolumes: ~{~A~^, ~}, @snapshots" subvol-names)
                    (format nil "Mount target subvolumes and ESP under mount root")
                    (format nil "Clone live rootfs into target (preserving symlinks, fresh /var/log/lilac)")
-                   (format nil "Write /etc/hostname (~A), /etc/fstab, /etc/lilac/install-spec.sexp, and OS generation state"
-                           hostname)
-                   (format nil "Install systemd-boot, kernel (~A), lilac-initrd, and boot entries on ESP" kver)
+                   (format nil "Write /etc/hostname (~A), /etc/hosts, /etc/machine-id, timezone (~A), locale (~A), keymap (~A), /etc/fstab, users, and OS generation state"
+                           hostname (getf system :timezone) (getf system :locale) (getf system :keymap))
+                   (format nil "Install systemd-boot, kernel (~A), microcode (~:[none~;~{~A~^, ~}~]), lilac-initrd, and boot entries on ESP"
+                           kver ucodes ucodes)
                    (format nil "Create read-only baseline snapshot @snapshots/os-001 of ~A" root-subvol)
                    (format nil "Sync and cleanly unmount all target filesystems"))))
       (list :spec norm
@@ -817,6 +846,7 @@ Refuses (signals INSTALL-ERROR) if any mounted source resides on the target disk
             :esp-partuuid esp-uuid
             :root-partuuid root-uuid
             :kernel-version kver
+            :ucode-initrds ucodes
             :sfdisk-script sfdisk-script
             :fstab-text fstab-text
             :loader-conf loader-conf
@@ -829,7 +859,9 @@ Refuses (signals INSTALL-ERROR) if any mounted source resides on the target disk
   (let* ((spec (getf plan :spec))
          (target (getf spec :target))
          (storage (getf spec :storage))
-         (system (getf spec :system)))
+         (system (getf spec :system))
+         (users (getf spec :users))
+         (profile (getf system :profile)))
     (format stream "=== LILAC OS Install Plan ===~%")
     (format stream "  Target disk:    ~A (wipe-mode: ~(~A~))~%"
             (getf plan :disk) (getf target :wipe-mode))
@@ -839,8 +871,14 @@ Refuses (signals INSTALL-ERROR) if any mounted source resides on the target disk
             (getf plan :root-dev) (getf plan :root-partuuid))
     (format stream "  Mount options:  ~A~%" (getf storage :mount-options))
     (format stream "  Hostname:       ~A (profile: ~(~A~))~%"
-            (getf system :hostname) (getf system :profile))
-    (format stream "  Kernel version: ~A~%" (getf plan :kernel-version))
+            (getf system :hostname) profile)
+    (format stream "  System config:  tz=~A locale=~A keymap=~A~%"
+            (getf system :timezone) (getf system :locale) (getf system :keymap))
+    (format stream "  Kernel version: ~A~@[ (ucode: ~{~A~^, ~})~]~%"
+            (getf plan :kernel-version) (getf plan :ucode-initrds))
+    (when (and (member profile '(:desktop :hardware) :test #'eq)
+               (some (lambda (u) (eq (getf (getf u :auth) :method) :dev-autologin)) users))
+      (format stream "  NOTE: :dev-autologin clears user password; for PAM greeter login set :auth (:method :password-hash :hash \"...\") or run chpasswd before reboot.~%"))
     (format stream "~%Subvolumes:~%")
     (dolist (sub (getf plan :subvolumes))
       (format stream "  ~20A -> ~16A (snapshot-with: ~(~A~))~%"

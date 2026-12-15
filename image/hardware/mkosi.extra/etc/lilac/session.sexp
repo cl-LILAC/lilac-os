@@ -1,0 +1,24 @@
+;; Pure-data session manager configuration for LILAC Bare-Metal Hardware Desktop.
+;; Loaded with *read-eval* strictly NIL and reader macros rejected.
+;;
+;; Uses native hardware GPU acceleration (wlr_renderer_autocreate -> GLES2/EGL on
+;; AMD Radeon / Intel / Mesa) and hardware cursors. To force software rendering
+;; for troubleshooting, add "WLR_RENDERER=pixman" to :compositor-env.
+;; Override greeter at boot with kernel cmdline: lilac.session_mode=autologin
+
+(:version 1
+ :mode :greeter
+ :seat "seat0"
+ :vt 1
+ :autologin-user "lilac"
+ :manage-compositor t
+ :generation-slot :desktop
+ :runtime-dir-root "/run/user"
+ :user-supervisor ("/usr/local/bin/cl-init" "--serve")
+ :compositor ("/var/lib/lilac/generations/desktop/gen-001/generix-desktop")
+ :working-dir "/opt/generix"
+ :compositor-env ("TERMINAL=/usr/bin/foot"
+                  "XDG_SESSION_TYPE=wayland"
+                  "XDG_CURRENT_DESKTOP=generix"
+                  "LIBSEAT_BACKEND=seatd"
+                  "WLR_LIBINPUT_NO_DEVICES=1"))

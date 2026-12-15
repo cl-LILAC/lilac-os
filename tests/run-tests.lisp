@@ -1473,7 +1473,79 @@
         (check "apply-install-plan :dry-run renders plan without touching disks"
                (and (getf res :ok)
                     (getf res :dry-run)
-                    (search "/dev/nvme0n1" (get-output-stream-string out))))))))
+                    (search "/dev/nvme0n1" (get-output-stream-string out))))))
+    ;; 9b. Bare-metal :hardware profile, microcode ordering, and target /etc config writer
+    (let* ((hw-spec (default-install-spec :disk "/dev/nvme0n1" :hostname "z13-lilac" :profile :hardware))
+           (hw-plan (plan-install hw-spec
+                                  :esp-partuuid "22222222-3333-4444-8555-666666666666"
+                                  :root-partuuid "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+                                  :kernel-version "7.3.8-arch1-1"
+                                  :ucode-initrds '("amd-ucode.img")
+                                  :mounted-sources '("/dev/sda1" "/dev/sda2")))
+           (entry (getf hw-plan :boot-entry-text))
+           (uc-pos (search "initrd /lilac/amd-ucode.img" entry))
+           (ir-pos (search "initrd /lilac/lilac-initrd.cpio.zst" entry)))
+      (check "hardware install-spec uses console=tty0, en_US.UTF-8, render group, and omits ttyS1"
+             (and (eq :hardware (getf (getf hw-spec :system) :profile))
+                  (string= "en_US.UTF-8" (getf (getf hw-spec :system) :locale))
+                  (member "render" (getf (first (getf hw-spec :users)) :groups) :test #'string=)
+                  (string= "/bin/bash" (getf (first (getf hw-spec :users)) :shell))
+                  (search "console=tty0" entry)
+                  (search " rw " entry)
+                  (null (search "lilac.control_dev=/dev/ttyS1" entry))))
+      (check "plan-install places CPU microcode initrd before lilac-initrd.cpio.zst"
+             (and uc-pos ir-pos (< uc-pos ir-pos))))
+    ;; Target system config writer against an isolated temp directory
+    (let* ((tmp-root (format nil "/tmp/lilac-inst-cfg-test-~D" (sb-posix:getpid))))
+      (unwind-protect
+           (progn
+             (ensure-directories-exist
+              (sb-ext:parse-native-namestring
+               (format nil "~A/usr/share/zoneinfo/America/" tmp-root)))
+             (ensure-directories-exist
+              (sb-ext:parse-native-namestring
+               (format nil "~A/var/lib/dbus/" tmp-root)))
+             (ensure-directories-exist
+              (sb-ext:parse-native-namestring
+               (format nil "~A/etc/" tmp-root)))
+             (with-open-file (s (format nil "~A/usr/share/zoneinfo/America/New_York" tmp-root)
+                                :direction :output :if-exists :supersede)
+               (write-string "TZif2" s))
+             (with-open-file (s (format nil "~A/etc/locale.gen" tmp-root)
+                                :direction :output :if-exists :supersede)
+               (format s "#en_US.UTF-8 UTF-8~%#de_DE.UTF-8 UTF-8~%"))
+             (flet ((read-all (p)
+                      (with-open-file (in p :direction :input)
+                        (let ((out (make-string-output-stream)))
+                          (loop for line = (read-line in nil nil)
+                                while line do (write-line line out))
+                          (get-output-stream-string out)))))
+               (let* ((cfg (cl-lblm::%inst-configure-target-system
+                            tmp-root
+                            (list :hostname "z13-lilac"
+                                  :timezone "America/New_York"
+                                  :locale "en_US.UTF-8"
+                                  :keymap "us")
+                            nil
+                            :run-chroot-tools nil))
+                      (mid (getf cfg :machine-id))
+                      (hosts (read-all (format nil "~A/etc/hosts" tmp-root)))
+                      (loc (cl-lblm::%read-trimmed-file (format nil "~A/etc/locale.conf" tmp-root)))
+                      (lgen (read-all (format nil "~A/etc/locale.gen" tmp-root)))
+                      (vcon (cl-lblm::%read-trimmed-file (format nil "~A/etc/vconsole.conf" tmp-root)))
+                      (dbus-mid (cl-lblm::%read-trimmed-file (format nil "~A/var/lib/dbus/machine-id" tmp-root)))
+                      (lt-link (sb-posix:readlink (format nil "~A/etc/localtime" tmp-root))))
+                 (check "%inst-configure-target-system writes hosts, machine-id, localtime, locale.conf, locale.gen, vconsole.conf"
+                        (and (= 32 (length mid))
+                             (string= mid dbus-mid)
+                             (search "127.0.1.1" hosts)
+                             (search "z13-lilac" hosts)
+                             (string= lt-link "../usr/share/zoneinfo/America/New_York")
+                             (string= loc "LANG=en_US.UTF-8")
+                             (search "en_US.UTF-8 UTF-8" lgen)
+                             (null (search "#en_US.UTF-8" lgen))
+                             (string= vcon "KEYMAP=us"))))))
+        (ignore-errors (cl-lblm::%delete-tree tmp-root))))))
 
 ;; 10. Path C: systemd .service parser/translator, drop-in writer, and reload-os-manifests.
 (defun test-unit-import-and-reload (directory)
