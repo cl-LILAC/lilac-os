@@ -874,6 +874,39 @@ Returns (values actual-peer policy-peer)."
                             :result (provider-prune-snapshots p :keep keep))
                       (%hostd-error-reply id :invalid-args
                                           ":os-prune :keep must be a non-negative integer")))))))
+          (:gen-install
+           (let ((slot (and (%plist-p args) (getf args :slot)))
+                 (bpath (and (%plist-p args) (getf args :bundle-path)))
+                 (gen-id (and (%plist-p args) (getf args :id)))
+                 (act-p (and (%plist-p args) (getf args :activate-p)))
+                 (trial-p (if (and (%plist-p args) (%hostd-plist-key-present-p args :trial-p))
+                              (getf args :trial-p)
+                              t))
+                 (groot (or (and (%plist-p args) (getf args :root))
+                            *default-generations-root*)))
+             (cond
+               ((or (null args) (not (%plist-p args)) (null slot) (not (stringp bpath)))
+                (%hostd-error-reply id :invalid-args
+                                    ":gen-install requires plist with :slot and :bundle-path"))
+               (t
+                (let ((g (install-generation-bundle-archive
+                          slot bpath
+                          :id gen-id
+                          :root groot
+                          :activate-p (and act-p t)
+                          :trial-p (and trial-p t))))
+                  (list :id id :ok t
+                        :result (list :slot (os-generation-slot g)
+                                      :id (os-generation-id g)
+                                      :command (os-generation-command g)
+                                      :description (os-generation-description g)
+                                      :status (os-generation-status g)
+                                      :active-p (os-generation-active-p g)
+                                      :known-good-p (os-generation-known-good-p g)
+                                      :trial-p (os-generation-trial-p g)
+                                      :unhealthy-p (os-generation-unhealthy-p g)
+                                      :created-at (os-generation-created-at g)
+                                      :metadata (os-generation-metadata g))))))))
           (:power-status
            (let ((p (%require-power-provider srv)))
              (if p

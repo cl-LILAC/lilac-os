@@ -97,24 +97,36 @@ build host's source tree."
                      (asdf:system-relative-pathname
                       :generix (format nil "assets/icons/~(~A~).png" id)))))))))
 
+(defun %generix-core-directory ()
+  "Return the directory pathname containing the running generix-desktop binary, or NIL."
+  (let ((cand (or (and (boundp 'sb-ext:*core-pathname*) sb-ext:*core-pathname*)
+                  (first sb-ext:*posix-argv*))))
+    (when cand
+      (let ((resolved (ignore-errors (truename cand))))
+        (when resolved
+          (make-pathname :name nil :type nil :defaults resolved))))))
+
 (defun %ensure-generix-runtime-cwd ()
-  "Sync *DEFAULT-PATHNAME-DEFAULTS* with POSIX getcwd(), chdir to $GENERIX_DIR
-or /opt/generix if build/libhal_wlroots.so is absent, and relocate ASDF paths."
+  "Locate the self-contained Generix runtime directory (preferring the directory
+beside the running generix-desktop binary, then getcwd, $GENERIX_DIR, /opt/generix),
+chdir there, sync *DEFAULT-PATHNAME-DEFAULTS*, and relocate ASDF/icon paths."
   (setf *default-pathname-defaults* (%lilac-ensure-dir-pathname (sb-posix:getcwd)))
-  (unless (probe-file (merge-pathnames "build/libhal_wlroots.so" *default-pathname-defaults*))
-    (let* ((env-dir (%lilac-env-nonempty "GENERIX_DIR"))
-           (candidates (remove nil
-                               (list (when env-dir
-                                       (namestring (%lilac-ensure-dir-pathname env-dir)))
-                                     "/opt/generix/"))))
-      (dolist (dir candidates)
-        (let ((so (merge-pathnames "build/libhal_wlroots.so" (pathname dir))))
-          (when (probe-file so)
-            (let ((dir-str (string-right-trim "/" (namestring (truename (pathname dir))))))
-              (sb-posix:chdir dir-str)
-              (setf *default-pathname-defaults*
-                    (%lilac-ensure-dir-pathname (truename (pathname dir)))))
-            (return t))))))
+  (let* ((core-dir (%generix-core-directory))
+         (env-dir (%lilac-env-nonempty "GENERIX_DIR"))
+         (candidates (remove nil
+                             (list (when core-dir (namestring core-dir))
+                                   (namestring *default-pathname-defaults*)
+                                   (when env-dir
+                                     (namestring (%lilac-ensure-dir-pathname env-dir)))
+                                   "/opt/generix/"))))
+    (dolist (dir candidates)
+      (let ((so (merge-pathnames "build/libhal_wlroots.so" (pathname dir))))
+        (when (probe-file so)
+          (let* ((true-dir (truename (pathname dir)))
+                 (dir-str (string-right-trim "/" (namestring true-dir))))
+            (sb-posix:chdir dir-str)
+            (setf *default-pathname-defaults* (%lilac-ensure-dir-pathname true-dir)))
+          (return t)))))
   (%relocate-generix-asdf-systems))
 
 (defun %print-generix-desktop-usage (&optional (stream *standard-output*))

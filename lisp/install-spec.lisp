@@ -62,7 +62,7 @@
           :boot (list :firmware :uefi
                       :initrd :lilac-initrd
                       :kernel-cmdline-extra (if hw-p
-                                                (list "console=tty0")
+                                                (list "console=tty0" "loglevel=3" "lilac.log_dev=/dev/tty3")
                                                 (list "console=ttyS0,115200n8")))
           :source (list :kind :live-rootfs)
           :system (list :hostname hostname

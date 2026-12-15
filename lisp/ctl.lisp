@@ -284,8 +284,48 @@
              (return-from %ctl-parse-gen
                (%ctl-parse-error base "Invalid generation slot ~S" (first args))))
            (append base (list :command :gen :subcommand :confirm :slot slot)))))
+      (:install
+       (let ((pos nil)
+             (id nil)
+             (activate-p nil)
+             (trial-p t)
+             (sexp (getf base :sexp)))
+         (loop while tail do
+           (let ((tok (pop tail)))
+             (cond
+               ((string= tok "--sexp") (setf sexp t))
+               ((string= tok "--activate") (setf activate-p t))
+               ((string= tok "--trial") (setf trial-p t))
+               ((string= tok "--no-trial") (setf trial-p nil))
+               ((string= tok "--id")
+                (unless tail
+                  (return-from %ctl-parse-gen
+                    (%ctl-parse-error base "Missing value after --id")))
+                (setf id (pop tail)))
+               ((and (> (length tok) 0) (char= (char tok 0) #\-))
+                (return-from %ctl-parse-gen
+                  (%ctl-parse-error base "Unknown gen install option ~S" tok)))
+               (t (push tok pos)))))
+         (setf pos (nreverse pos))
+         (unless (= (length pos) 2)
+           (return-from %ctl-parse-gen
+             (%ctl-parse-error base "Usage: gen install <slot> <bundle.tar.zst> [--id ID] [--activate] [--no-trial]")))
+         (let ((slot (%ctl-to-keyword (first pos)))
+               (bpath (second pos))
+               (opts (copy-list base)))
+           (unless slot
+             (return-from %ctl-parse-gen
+               (%ctl-parse-error base "Invalid generation slot ~S" (first pos))))
+           (setf (getf opts :sexp) sexp)
+           (append opts (list :command :gen
+                              :subcommand :install
+                              :slot slot
+                              :bundle-path bpath
+                              :id id
+                              :activate-p activate-p
+                              :trial-p trial-p)))))
       (otherwise
-       (%ctl-parse-error base "Unknown gen subcommand ~S (expected list, activate, rollback, or confirm)"
+       (%ctl-parse-error base "Unknown gen subcommand ~S (expected list, activate, rollback, confirm, or install)"
                          (first rest))))))
 
 (defun %ctl-parse-net (rest base)
@@ -2182,7 +2222,22 @@ output to STREAM. Returns (values structured-result exit-code)."
                       (format stream "Confirmed ~A/~A healthy (status: ~A)~%"
                               (%ctl-str (os-generation-slot gen))
                               (os-generation-id gen)
-                              (%ctl-str (os-generation-status gen)))))))))
+                              (%ctl-str (os-generation-status gen)))))))
+           (:install
+            (let ((gen (install-os-generation-bundle
+                        backend
+                        (getf parsed-opts :slot)
+                        (getf parsed-opts :bundle-path)
+                        :id (getf parsed-opts :id)
+                        :activate-p (getf parsed-opts :activate-p)
+                        :trial-p (getf parsed-opts :trial-p))))
+              (emit gen
+                    (lambda ()
+                      (format stream "Installed ~A/~A (status: ~A, active: ~A)~%"
+                              (%ctl-str (os-generation-slot gen))
+                              (os-generation-id gen)
+                              (%ctl-str (os-generation-status gen))
+                              (if (os-generation-active-p gen) "yes" "no"))))))))
 
         (:os
          (ecase sub

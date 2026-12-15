@@ -92,6 +92,21 @@ Records settled decisions, active proposals with explicit trade-offs, known trap
      - Lock down `/run/cl-init/control.sock` and `/run/lilac/hostd.sock` with kernel-verified **`SO_PEERCRED`** credentials. Keep PID 1 (`lilac-init`) minimal (read-only ops open to all; mutations require `uid == 0` or own `euid` in `--serve` mode). Host the pure-data `/etc/lilac/policy.sexp` authorization engine, short-lived monotonic auth tickets, structured `lilac-logd` audit logging, and zero-setuid privileged execution (`lilac-ctl do`, spawned cleanly via `lilac-spawn`) inside `lilac-hostd`, delegating PAM password verification to a tiny ~100-line C11 `lilac-auth` helper (never pulling `libpam` into SBCL or making SBCL setuid).
   3. **CL Session / Login Manager:** Keep `seatd` for DRM/input/VT handoff. Add a pluggable `session-provider` inside `lilac-hostd` (per ADR-007) driven by `/etc/lilac/session.sexp` (`:autologin` and `:greeter` modes), exposing `os-session` CLOS objects over `os-protocol`, managing `/run/user/<uid>` lifecycle, per-user `cl-init --serve` + desktop compositor spawn via `lilac-spawn`, clean logout teardown, and a minimal CL TUI greeter (extensible to a future Generix Wayland greeter on the same protocol).
 
+### ADR-012: Two-Gear Rollback Boundary, Self-Contained `:desktop` Generations, `lilac-build`, and GUI-Ready Tooling APIs
+- **Status:** Accepted & Slice 1 implemented (2026-12-15).
+- **Problem:** On real hardware (ASUS ROG Flow Z13), upgrading Generix/apps via bare `git pull` doesn't rebuild the pre-dumped SBCL core or C `.so` shims, and keeping `lib*.so`/`assets/` in one shared mutable `/opt/generix` breaks Gear-1 rebootless rollback whenever a C FFI ABI changes. Meanwhile, `Makefile` + 3 duplicated `image/*` trees don't scale cleanly to bare-metal `x86_64` + ARM64 MNT Reform profiles.
+- **Decision:**
+  1. **Crisp Gear-1 vs Gear-2 rollback split (zero overlap):**
+     - **Gear 1 (rebootless, ~1s rollback at `lilac-hostd`/greeter):** Every `:desktop` generation directory (`/var/lib/lilac/generations/desktop/gen-NNN/`) is **self-contained** — holding `generix-desktop`, its exact ABI-matched `build/lib*.so` + `bootroms/`, `assets/`, `generix.asd`/sources, optional `lib/libsameboy.so`, and optional version-matched `bin/side2d`. Live hacking happens in a user's own git checkout (`~/Repos/lilac/generix`) via live eval without mutating immutable `gen-NNN/` directories.
+     - **Gear 2 (reboot boundary via Btrfs `@root` + `lilac-initrd`):** Protects kernel upgrades (`lilac-sync-kernel` ALPM hook), `pacman -Syu`, system libraries (`wlroots`, Mesa, glibc), `lilac-init`, `lilac-os`, and `/etc`.
+  2. **Three-tool lifecycle split (retaining `lilac-install`):**
+     - **`lilac-build`** *(build-time)*: Declarative pure-data `build-spec.sexp` producing (a) portable self-contained `:desktop` generation bundles (`gen-NNN.tar.zst`, usable locally or pushed from a fast workstation to Z13/Reform) and (b) bootable OS/live/flash images from shared overlays + thin target profiles.
+     - **`lilac-install`** *(install-time)*: Reads per-machine `install-spec.sexp`, partitions/formats the target disk (4-subvol Btrfs + `@snapshots/os-001`), extracts/clones the clean OS rootfs, and writes per-machine `/etc/*` + bootloader.
+     - **`lilac-ctl`** *(runtime)*: Operates both rollback gears over `os-protocol`, including `lilac-ctl gen install <slot> <bundle.tar.zst> [--activate] [--trial]`.
+  3. **GUI-ready API contract across all LILAC tooling:**
+     - Every build/install/upgrade workflow is first a **pure CLOS library** in `cl-lblm` with (a) pure dry-run `plan-*` functions returning structured plists, (b) structured `:on-progress` event callbacks (`(:stage ... :step ... :total ... :status ... :message ...)`), (c) structured CLOS conditions, (d) `--sexp` machine-readable CLI mode, and (e) `os-protocol` + `lilac-hostd` RPCs (`:gen-install` gated by `policy.sexp`) so unprivileged Generix GUIs can drive upgrades and installs with zero stdout scraping or direct root writes.
+  4. **Bare-metal console separation:** `lilac-init` supports `lilac.log_dev=/dev/tty3` (or `none`) so PID 1 / service logs route to a dedicated VT3 log console without overwriting the VT1 login greeter.
+
 ---
 
 ## Active Proposals & Open Design Topics

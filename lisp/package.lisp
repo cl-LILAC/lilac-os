@@ -398,6 +398,19 @@
    #:render-imported-service-lisp
    #:import-systemd-unit
    #:find-systemd-unit-file
+   #:install-os-generation-bundle
+   ;; Declarative artifact builder & self-contained generation bundler (lilac-build, ADR-012)
+   #:build-error
+   #:build-error-stage
+   #:build-error-message
+   #:next-generation-id
+   #:default-desktop-build-spec
+   #:validate-desktop-build-spec
+   #:plan-desktop-build
+   #:render-desktop-build-plan
+   #:install-generation-bundle-archive
+   #:build-desktop-generation
+   #:lilac-build-cli-main
    ;; Declarative install-spec & persistent btrfs installer (lilac-install)
    #:install-spec-error
    #:install-error

@@ -53,7 +53,7 @@ ESP_OFF="$(sfdisk -J "$DISK_COPY" | python3 -c 'import json,sys; p=json.load(sys
 ENTRY_NAME="$(mdir -b -i "${DISK_COPY}@@${ESP_OFF}" ::/loader/entries 2>/dev/null | grep '\.conf$' | head -n 1 | xargs basename)"
 if [[ -n "$ENTRY_NAME" ]]; then
   mtype -i "${DISK_COPY}@@${ESP_OFF}" "::/loader/entries/$ENTRY_NAME" > "$TMPDIR/entry.conf"
-  sed -i 's|^options \(.*\)|options \1 console=ttyS0,115200n8 lilac.control_dev=/dev/ttyS1|' "$TMPDIR/entry.conf"
+  sed -i 's|lilac\.log_dev=[^ ]*||g; s|^options \(.*\)|options \1 console=ttyS0,115200n8 lilac.log_dev=/dev/console lilac.control_dev=/dev/ttyS1|' "$TMPDIR/entry.conf"
   mcopy -o -i "${DISK_COPY}@@${ESP_OFF}" "$TMPDIR/entry.conf" "::/loader/entries/$ENTRY_NAME"
 fi
 
@@ -304,9 +304,11 @@ echo "NVME_PRESENT=$(ls -1 /dev/nvme0n1 2>/dev/null || echo none)"
 echo "USER_BUS=$(test -S /run/user/1000/bus && echo yes || echo no)"
 echo "SYNC_HOOK=$(test -x /usr/local/bin/lilac-sync-kernel && test -f /etc/pacman.d/hooks/90-lilac-kernel-sync.hook && echo yes || echo no)"
 echo "LOCALE=$(grep '^LANG=' /etc/locale.conf 2>/dev/null || echo none)"
-echo "LDD_MISSING=$(ldd /opt/generix/build/lib*.so /usr/local/bin/side2d 2>&1 | grep -c 'not found' || true)"
-echo "SO_COUNT=$(ls -1 /opt/generix/build/lib*.so 2>/dev/null | wc -l)"
-echo "BOOTROMS=$(test -f /opt/generix/build/bootroms/cgb_boot.bin && echo yes || echo no)"
+echo "LDD_MISSING=$(ldd /var/lib/lilac/generations/desktop/gen-001/build/lib*.so /usr/local/bin/side2d 2>&1 | grep -c 'not found' || true)"
+echo "SO_COUNT=$(ls -1 /var/lib/lilac/generations/desktop/gen-001/build/lib*.so 2>/dev/null | wc -l)"
+echo "BOOTROMS=$(test -f /var/lib/lilac/generations/desktop/gen-001/build/bootroms/cgb_boot.bin && echo yes || echo no)"
+echo "SELF_GEN=$(test -x /var/lib/lilac/generations/desktop/gen-001/bin/side2d && test -f /var/lib/lilac/generations/desktop/gen-001/lib/libsameboy.so && echo yes || echo no)"
+echo "LILAC_BUILD=$(/usr/local/bin/lilac-build --version 2>/dev/null || echo missing)"
 echo "XWAYLAND=$(command -v Xwayland >/dev/null && echo yes || echo no)"
 XDG_RUNTIME_DIR=/run/user/1000 setpriv --reuid=1000 --regid=1000 --clear-groups /usr/local/bin/lilac-ctl --user services
 echo "=== HW_PROBE_DONE ==="
@@ -325,7 +327,7 @@ if [[ "$PROBE_OK" -ne 1 ]]; then
   cat "$TMPDIR/tty0.out" >&2 || true
   exit 1
 fi
-for expect in 'ROOT_SRC=/dev/sd' 'NVME_PRESENT=/dev/nvme0n1' 'USER_BUS=yes' 'SYNC_HOOK=yes' 'LOCALE=LANG=en_US.UTF-8' 'LDD_MISSING=0' 'SO_COUNT=8' 'BOOTROMS=yes' 'XWAYLAND=yes' 'dbus-session' 'pipewire' 'pipewire-pulse' 'wireplumber' 'side2d'; do
+for expect in 'ROOT_SRC=/dev/sd' 'NVME_PRESENT=/dev/nvme0n1' 'USER_BUS=yes' 'SYNC_HOOK=yes' 'LOCALE=LANG=en_US.UTF-8' 'LDD_MISSING=0' 'SO_COUNT=8' 'BOOTROMS=yes' 'SELF_GEN=yes' 'LILAC_BUILD=lilac-build' 'XWAYLAND=yes' 'dbus-session' 'pipewire' 'pipewire-pulse' 'wireplumber' 'side2d'; do
   if ! grep -qi "$expect" "$TMPDIR/tty0.out"; then
     echo "[hw-smoke] FAIL: missing expected probe output '$expect'" >&2
     cat "$TMPDIR/tty0.out" >&2

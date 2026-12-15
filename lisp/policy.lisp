@@ -29,6 +29,7 @@
     (:match (:group "wheel")
      :ops (:net-up :net-down :net-dhcp :net-set-dns
            :os-create :os-delete :os-activate :os-confirm :os-rollback :os-prune
+           :gen-install
            :power-set-profile :power-suspend
            :exec-privileged :service-control :system-power)
      :action :auth-required

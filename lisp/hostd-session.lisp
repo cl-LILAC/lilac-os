@@ -560,20 +560,64 @@ lilac.autologin=<user>) for automated smokes and recovery boots."
        (setf (getf out :mode) :disabled)))
     out))
 
-(defun %session-resolve-compositor-command (provider cfg)
-  "Resolve the session compositor command: prefer the active Pillar 2 generation
-for :GENERATION-SLOT (e.g. :desktop) when staged on disk, falling back to :COMPOSITOR."
+(defun %session-generation-dir-for-active (root slot active)
+  "Return the on-disk directory path for active OS-GENERATION ACTIVE under ROOT/SLOT, or NIL."
+  (let* ((id (and active (os-generation-id active)))
+         (slot-dir (string-downcase (symbol-name slot))))
+    (when (and (stringp id) (> (length id) 0) (null (search ".." id)) (not (find #\/ id)))
+      (format nil "~A/~A/~A" (string-right-trim "/" root) slot-dir id))))
+
+(defun %session-dir-exists-p (path)
+  (and (stringp path)
+       (ignore-errors
+         (let ((st (sb-posix:stat path)))
+           (= (logand (sb-posix:stat-mode st) #o170000) #o040000)))))
+
+(defun %session-resolve-compositor-spec (provider cfg)
+  "Resolve the session compositor command, working directory, extra env, and generation id.
+Prefers the active Pillar 2 generation for :GENERATION-SLOT (e.g. :desktop) when staged.
+When the generation directory is self-contained (contains build/libhal_wlroots.so,
+optional lib/, and optional bin/), binds working-dir, LD_LIBRARY_PATH, and PATH to
+that generation so Gear-1 rollback reverts core, C shims, assets, and bundled helpers
+atomically without rebooting.
+Returns (values cmd working-dir gen-env gen-id)."
   (let ((slot (getf cfg :generation-slot)))
     (when slot
-      (let ((root (or (getf cfg :generations-root)
-                      (session-provider-generations-root provider)
-                      *default-generations-root*)))
-        (let ((gens (ignore-errors (read-staged-generations slot :root root))))
-          (let ((active (find-if #'os-generation-active-p gens)))
-            (when (and active (%valid-session-command-p (os-generation-command active)))
-              (return-from %session-resolve-compositor-command
-                (os-generation-command active))))))))
-  (getf cfg :compositor))
+      (let* ((root (or (getf cfg :generations-root)
+                       (session-provider-generations-root provider)
+                       *default-generations-root*))
+             (gens (ignore-errors (read-staged-generations slot :root root)))
+             (active (find-if #'os-generation-active-p gens)))
+        (when (and active (%valid-session-command-p (os-generation-command active)))
+          (let* ((gen-dir (%session-generation-dir-for-active root slot active))
+                 (meta (os-generation-metadata active))
+                 (meta-wd (and (listp meta) (getf meta :working-dir)))
+                 (self-contained-p
+                   (and gen-dir
+                        (probe-file (format nil "~A/build/libhal_wlroots.so" gen-dir))))
+                 (wd (cond
+                       ((and (%valid-session-abs-path-p meta-wd) (%session-dir-exists-p meta-wd))
+                        meta-wd)
+                       (self-contained-p gen-dir)
+                       (t (getf cfg :working-dir))))
+                 (lib-dir (and gen-dir (format nil "~A/lib" gen-dir)))
+                 (bin-dir (and gen-dir (format nil "~A/bin" gen-dir)))
+                 (gen-env (list (format nil "LILAC_DESKTOP_GENERATION=~A"
+                                        (os-generation-id active)))))
+            (when (and lib-dir (%session-dir-exists-p lib-dir))
+              (push (format nil "LD_LIBRARY_PATH=~A:/usr/local/lib:/usr/lib" lib-dir) gen-env))
+            (when (and bin-dir (%session-dir-exists-p bin-dir))
+              (push (format nil "PATH=~A:/usr/local/bin:/usr/bin:/bin" bin-dir) gen-env))
+            (return-from %session-resolve-compositor-spec
+              (values (os-generation-command active)
+                      wd
+                      (nreverse gen-env)
+                      (os-generation-id active))))))))
+  (values (getf cfg :compositor) (getf cfg :working-dir) nil nil))
+
+(defun %session-resolve-compositor-command (provider cfg)
+  "Backwards-compatible wrapper returning the resolved compositor command."
+  (nth-value 0 (%session-resolve-compositor-spec provider cfg)))
 
 (defun %session-merge-env-strings (base extra)
   "Merge EXTRA KEY=VALUE strings onto BASE, replacing any duplicate keys."
@@ -711,7 +755,8 @@ Returns (values process-or-nil pid-or-nil)."
                       :details details
                       :logd-socket-path (session-provider-logd-socket-path provider)))
 
-(defun %session-ensure-user-supervisor (provider username uid gid home shell runtime-dir session-id seat vt)
+(defun %session-ensure-user-supervisor (provider username uid gid home shell runtime-dir session-id seat vt
+                                        &key extra-env)
   (let* ((table (%session-user-supervisors provider))
          (existing (gethash uid table)))
     (when existing
@@ -736,7 +781,8 @@ Returns (values process-or-nil pid-or-nil)."
                                     :runtime-dir runtime-dir
                                     :session-id session-id
                                     :seat seat :vt vt
-                                    :working-dir home)
+                                    :working-dir home
+                                    :extra-env extra-env)
             (when pid
               (setf (gethash uid table)
                     (list :pid pid :proc proc :uid uid :user username
@@ -820,83 +866,92 @@ Returns (values process-or-nil pid-or-nil)."
     (%session-error :invalid-args "Password must be a string"))
   (let* ((cfg (%session-provider-config provider))
          (eff-seat (or seat (getf cfg :seat) "seat0"))
-         (eff-vt (if vt vt (getf cfg :vt)))
-         (eff-cmd (or command
-                      (when (getf cfg :manage-compositor)
-                        (%session-resolve-compositor-command provider cfg)))))
-    (unless (%valid-session-seat-p eff-seat)
-      (%session-error :invalid-args "Invalid seat name ~S" eff-seat))
-    (unless (%valid-session-vt-p eff-vt)
-      (%session-error :invalid-args "Invalid VT ~S (expected integer 1..63 or NIL)" eff-vt))
-    (when (and eff-cmd (not (%valid-session-command-p eff-cmd)))
-      (%session-error :invalid-args "Invalid session command ~S" eff-cmd))
-    (multiple-value-bind (uid gid home shell)
-        (resolve-user-passwd-entry username :passwd-path (session-provider-passwd-path provider))
-      (unless (and uid gid)
-        (%session-audit provider :auth-failed :session-login username nil nil
-                        :details (list :reason :unknown-user :seat eff-seat :vt eff-vt))
-        (%session-error (if skip-auth :user-not-found :auth-failed)
-                        "Authentication failed for user ~A" username))
-      (unless skip-auth
-        (unless (verify-user-password username password
-                                      :auth-helper (session-provider-auth-helper provider)
-                                      :pam-service (session-provider-pam-service provider))
-          (%session-audit provider :auth-failed :session-login username uid gid
-                          :details (list :reason :invalid-credentials :seat eff-seat :vt eff-vt))
-          (%session-error :auth-failed "Authentication failed for user ~A" username)))
-      (let* ((seq (%session-next-seq provider))
-             (sid (format nil "sess-~D" seq))
-             (root (%session-effective-runtime-root provider))
-             (runtime-dir (format nil "~A/~D" root uid))
-             (chown-p (session-provider-chown-p provider))
-             (rec (%make-session-record :id sid
-                                        :seq seq
-                                        :user username
-                                        :uid uid
-                                        :gid gid
-                                        :home home
-                                        :shell shell
-                                        :seat eff-seat
-                                        :vt eff-vt
-                                        :state :opening
+         (eff-vt (if vt vt (getf cfg :vt))))
+    (multiple-value-bind (resolved-cmd resolved-wd gen-env gen-id)
+        (if (and (null command) (getf cfg :manage-compositor))
+            (%session-resolve-compositor-spec provider cfg)
+            (values command (getf cfg :working-dir) nil nil))
+      (let ((eff-cmd resolved-cmd)
+            (eff-wd (or resolved-wd (getf cfg :working-dir))))
+        (unless (%valid-session-seat-p eff-seat)
+          (%session-error :invalid-args "Invalid seat name ~S" eff-seat))
+        (unless (%valid-session-vt-p eff-vt)
+          (%session-error :invalid-args "Invalid VT ~S (expected integer 1..63 or NIL)" eff-vt))
+        (when (and eff-cmd (not (%valid-session-command-p eff-cmd)))
+          (%session-error :invalid-args "Invalid session command ~S" eff-cmd))
+        (multiple-value-bind (uid gid home shell)
+            (resolve-user-passwd-entry username :passwd-path (session-provider-passwd-path provider))
+          (unless (and uid gid)
+            (%session-audit provider :auth-failed :session-login username nil nil
+                            :details (list :reason :unknown-user :seat eff-seat :vt eff-vt))
+            (%session-error (if skip-auth :user-not-found :auth-failed)
+                            "Authentication failed for user ~A" username))
+          (unless skip-auth
+            (unless (verify-user-password username password
+                                          :auth-helper (session-provider-auth-helper provider)
+                                          :pam-service (session-provider-pam-service provider))
+              (%session-audit provider :auth-failed :session-login username uid gid
+                              :details (list :reason :invalid-credentials :seat eff-seat :vt eff-vt))
+              (%session-error :auth-failed "Authentication failed for user ~A" username)))
+          (let* ((seq (%session-next-seq provider))
+                 (sid (format nil "sess-~D" seq))
+                 (root (%session-effective-runtime-root provider))
+                 (runtime-dir (format nil "~A/~D" root uid))
+                 (chown-p (session-provider-chown-p provider))
+                 (rec (%make-session-record :id sid
+                                            :seq seq
+                                            :user username
+                                            :uid uid
+                                            :gid gid
+                                            :home home
+                                            :shell shell
+                                            :seat eff-seat
+                                            :vt eff-vt
+                                            :state :opening
+                                            :runtime-dir runtime-dir
+                                            :started-at (get-universal-time)
+                                            :metadata (append (list :autologin (and skip-auth t))
+                                                              (when gen-id
+                                                                (list :desktop-generation gen-id))))))
+            (incf (%session-next-seq provider))
+            (%session-prepare-runtime-dir runtime-dir uid gid chown-p)
+            (%session-prepare-user-home home uid gid chown-p)
+            (let ((sup-pid (%session-ensure-user-supervisor
+                            provider username uid gid home shell runtime-dir sid eff-seat eff-vt
+                            :extra-env gen-env)))
+              (setf (%session-record-user-supervisor-pid rec) sup-pid))
+            (when eff-cmd
+              (when (and command
+                         (null (session-provider-spawn-fn provider))
+                         (null (%session-resolve-executable (first eff-cmd))))
+                (%session-error :operation-failed "Session command not found or not executable: ~A"
+                                (first eff-cmd)))
+              (multiple-value-bind (cproc cpid)
+                  (%session-spawn-child provider eff-cmd
+                                        :username username :uid uid :gid gid
+                                        :home home :shell shell
                                         :runtime-dir runtime-dir
-                                        :started-at (get-universal-time)
-                                        :metadata (list :autologin (and skip-auth t)))))
-        (incf (%session-next-seq provider))
-        (%session-prepare-runtime-dir runtime-dir uid gid chown-p)
-        (%session-prepare-user-home home uid gid chown-p)
-        (let ((sup-pid (%session-ensure-user-supervisor
-                        provider username uid gid home shell runtime-dir sid eff-seat eff-vt)))
-          (setf (%session-record-user-supervisor-pid rec) sup-pid))
-        (when eff-cmd
-          (when (and command
-                     (null (session-provider-spawn-fn provider))
-                     (null (%session-resolve-executable (first eff-cmd))))
-            (%session-error :operation-failed "Session command not found or not executable: ~A"
-                            (first eff-cmd)))
-          (multiple-value-bind (cproc cpid)
-              (%session-spawn-child provider eff-cmd
-                                    :username username :uid uid :gid gid
-                                    :home home :shell shell
-                                    :runtime-dir runtime-dir
-                                    :session-id sid
-                                    :seat eff-seat :vt eff-vt
-                                    :working-dir (or (getf cfg :working-dir) home)
-                                    :extra-env (getf cfg :compositor-env)
-                                    :log-path (format nil "~A/compositor.log" runtime-dir))
-            (setf (%session-record-compositor-proc rec) cproc
-                  (%session-record-compositor-pid rec) cpid)))
-        (setf (%session-record-state rec) :active
-              (gethash sid (%session-records provider)) rec)
-        (%session-audit provider :session-login :session-login username uid gid
-                        :details (list :id sid
-                                       :seat eff-seat
-                                       :vt eff-vt
-                                       :runtime-dir runtime-dir
-                                       :autologin (and skip-auth t)
-                                       :user-supervisor-pid (%session-record-user-supervisor-pid rec)
-                                       :compositor-pid (%session-record-compositor-pid rec)))
-        (%session-record->os-session rec)))))
+                                        :session-id sid
+                                        :seat eff-seat :vt eff-vt
+                                        :working-dir (or eff-wd home)
+                                        :extra-env (%session-merge-env-strings
+                                                    (getf cfg :compositor-env)
+                                                    gen-env)
+                                        :log-path (format nil "~A/compositor.log" runtime-dir))
+                (setf (%session-record-compositor-proc rec) cproc
+                      (%session-record-compositor-pid rec) cpid)))
+            (setf (%session-record-state rec) :active
+                  (gethash sid (%session-records provider)) rec)
+            (%session-audit provider :session-login :session-login username uid gid
+                            :details (list :id sid
+                                           :seat eff-seat
+                                           :vt eff-vt
+                                           :runtime-dir runtime-dir
+                                           :desktop-generation gen-id
+                                           :autologin (and skip-auth t)
+                                           :user-supervisor-pid (%session-record-user-supervisor-pid rec)
+                                           :compositor-pid (%session-record-compositor-pid rec)))
+            (%session-record->os-session rec)))))))
 
 (defun %session-close-record (provider rec &key (reason :logout))
   (let* ((sid (%session-record-id rec))

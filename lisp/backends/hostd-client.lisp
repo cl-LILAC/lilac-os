@@ -600,6 +600,34 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
                                                  (getf res :id) id)))
     res))
 
+(defmethod install-os-generation-bundle ((backend hostd-backend) slot bundle-path
+                                         &key id activate-p (trial-p t))
+  (unless (and (stringp bundle-path) (plusp (length bundle-path)))
+    (error 'os-backend-error :backend backend :operation :gen-install
+                             :type :invalid-args
+                             :message "Bundle path must be a non-empty string"))
+  (let ((res (%hostd-rpc backend :gen-install
+                         (list :slot slot
+                               :bundle-path bundle-path
+                               :id id
+                               :activate-p (and activate-p t)
+                               :trial-p (and trial-p t)))))
+    (%hostd-validate-fields backend :gen-install res
+                            :slot 'keyword
+                            :id 'string)
+    (make-instance 'os-generation
+                   :slot (getf res :slot)
+                   :id (getf res :id)
+                   :command (getf res :command)
+                   :description (or (getf res :description) "")
+                   :status (or (getf res :status) :available)
+                   :active-p (and (getf res :active-p) t)
+                   :known-good-p (and (getf res :known-good-p) t)
+                   :trial-p (and (getf res :trial-p) t)
+                   :unhealthy-p (and (getf res :unhealthy-p) t)
+                   :created-at (getf res :created-at)
+                   :metadata (getf res :metadata))))
+
 (defmethod activate-os-snapshot ((backend hostd-backend) id &key (trial t) (max-trial-boots 2))
   (unless (%valid-snapshot-id-p id)
     (error 'os-backend-error :backend backend :operation :os-activate

@@ -32,6 +32,7 @@ image/hardware/mkosi.extra/usr/local/bin/lilac-logd
 image/hardware/mkosi.extra/usr/local/bin/lilac-hostd
 image/hardware/mkosi.extra/usr/local/bin/lilac-ctl
 image/hardware/mkosi.extra/usr/local/bin/lilac-install
+image/hardware/mkosi.extra/usr/local/bin/lilac-build
 image/hardware/mkosi.extra/usr/local/bin/lilac-sync-kernel
 image/hardware/mkosi.extra/usr/local/bin/side2d
 image/hardware/mkosi.extra/usr/local/bin/side2
@@ -43,8 +44,16 @@ image/hardware/mkosi.extra/usr/local/bin/halt
 image/hardware/mkosi.extra/usr/local/bin/shutdown
 image/hardware/mkosi.extra/usr/local/libexec/lilac-spawn
 image/hardware/mkosi.extra/usr/local/libexec/lilac-auth
-image/hardware/mkosi.extra/opt/generix/
+image/hardware/mkosi.extra/opt/generix
 image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generix-desktop
+image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generix.asd
+image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/lisp/
+image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/apps/
+image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/assets/
+image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/scripts/
+image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/build/
+image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/lib/
+image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/bin/
 image/hardware/mkosi.extra/etc/skel/.config/generix/plugins/lilac-os-bridge/plugin.lisp
 *.fasl
 *.core
