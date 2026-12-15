@@ -33,6 +33,10 @@ image/hardware/mkosi.extra/usr/local/bin/lilac-hostd
 image/hardware/mkosi.extra/usr/local/bin/lilac-ctl
 image/hardware/mkosi.extra/usr/local/bin/lilac-install
 image/hardware/mkosi.extra/usr/local/bin/lilac-sync-kernel
+image/hardware/mkosi.extra/usr/local/bin/side2d
+image/hardware/mkosi.extra/usr/local/bin/side2
+image/hardware/mkosi.extra/usr/local/bin/side2ctl
+image/hardware/mkosi.extra/usr/local/lib/libsameboy.so
 image/hardware/mkosi.extra/usr/local/bin/poweroff
 image/hardware/mkosi.extra/usr/local/bin/reboot
 image/hardware/mkosi.extra/usr/local/bin/halt

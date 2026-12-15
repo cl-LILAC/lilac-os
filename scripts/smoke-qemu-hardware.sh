@@ -304,6 +304,10 @@ echo "NVME_PRESENT=$(ls -1 /dev/nvme0n1 2>/dev/null || echo none)"
 echo "USER_BUS=$(test -S /run/user/1000/bus && echo yes || echo no)"
 echo "SYNC_HOOK=$(test -x /usr/local/bin/lilac-sync-kernel && test -f /etc/pacman.d/hooks/90-lilac-kernel-sync.hook && echo yes || echo no)"
 echo "LOCALE=$(grep '^LANG=' /etc/locale.conf 2>/dev/null || echo none)"
+echo "LDD_MISSING=$(ldd /opt/generix/build/lib*.so /usr/local/bin/side2d 2>&1 | grep -c 'not found' || true)"
+echo "SO_COUNT=$(ls -1 /opt/generix/build/lib*.so 2>/dev/null | wc -l)"
+echo "BOOTROMS=$(test -f /opt/generix/build/bootroms/cgb_boot.bin && echo yes || echo no)"
+echo "XWAYLAND=$(command -v Xwayland >/dev/null && echo yes || echo no)"
 XDG_RUNTIME_DIR=/run/user/1000 setpriv --reuid=1000 --regid=1000 --clear-groups /usr/local/bin/lilac-ctl --user services
 echo "=== HW_PROBE_DONE ==="
 SH
@@ -321,14 +325,14 @@ if [[ "$PROBE_OK" -ne 1 ]]; then
   cat "$TMPDIR/tty0.out" >&2 || true
   exit 1
 fi
-for expect in 'ROOT_SRC=/dev/sd' 'NVME_PRESENT=/dev/nvme0n1' 'USER_BUS=yes' 'SYNC_HOOK=yes' 'LOCALE=LANG=en_US.UTF-8' 'dbus-session' 'pipewire' 'pipewire-pulse' 'wireplumber'; do
+for expect in 'ROOT_SRC=/dev/sd' 'NVME_PRESENT=/dev/nvme0n1' 'USER_BUS=yes' 'SYNC_HOOK=yes' 'LOCALE=LANG=en_US.UTF-8' 'LDD_MISSING=0' 'SO_COUNT=8' 'BOOTROMS=yes' 'XWAYLAND=yes' 'dbus-session' 'pipewire' 'pipewire-pulse' 'wireplumber' 'side2d'; do
   if ! grep -qi "$expect" "$TMPDIR/tty0.out"; then
     echo "[hw-smoke] FAIL: missing expected probe output '$expect'" >&2
     cat "$TMPDIR/tty0.out" >&2
     exit 1
   fi
 done
-echo "[hw-smoke] PASS: USB root (/dev/sd*) alongside /dev/nvme0n1, en_US.UTF-8, per-user D-Bus + PipeWire + WirePlumber active, kernel-sync hook installed"
+echo "[hw-smoke] PASS: USB root (/dev/sd*) alongside /dev/nvme0n1, en_US.UTF-8, all 8 Generix .so + SameBoy + side2d + Xwayland + PipeWire/WirePlumber active"
 
 # 5. Clean logout (Super+Esc -> Enter) + clean poweroff
 qmon_send "sendkey meta_l-esc"

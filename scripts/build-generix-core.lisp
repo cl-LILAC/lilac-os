@@ -63,9 +63,12 @@
   (%reset-symbol-value-if-bound :generix.canvas "*FONT-UI-BOLD*"         nil)
   (%reset-symbol-value-if-bound :generix.canvas "*FONT-UI-SMALL*"        nil)
   (%reset-symbol-value-if-bound :generix.shell  "*PTY-LIB-LOADED*"       nil)
+  (%reset-symbol-value-if-bound :generix.terminal "*TERM-LIB-LOADED*"    nil)
+  (%reset-symbol-value-if-bound :generix.syntax "*TS-LIBRARY*"           nil)
   (%reset-symbol-value-if-bound :generix.side2  "*LIBRARY-LOADED*"       nil)
   (%reset-symbol-value-if-bound :generix.side2  "*PENDING-SAP*"          nil)
-  (%reset-symbol-value-if-bound :generix.gbc-studio "*GBC-LIBRARY-LOADED*" nil))
+  (%reset-symbol-value-if-bound :generix.gbc-studio "*GBC-LIBRARY-LOADED*" nil)
+  (%reset-symbol-value-if-bound :generix.gbc-studio "*GBC-GAMEPAD-LIBRARY-LOADED*" nil))
 
 (defun %relocate-generix-asdf-systems ()
   "Re-point ASDF :generix system source directory and cached default icon paths

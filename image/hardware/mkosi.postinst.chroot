@@ -32,6 +32,9 @@ if [ ! -s /etc/machine-id ]; then
 fi
 ln -sf /etc/machine-id /var/lib/dbus/machine-id
 
+# Refresh dynamic linker cache (picks up /usr/local/lib/libsameboy.so)
+ldconfig
+
 # Validate opendoas config strictly
 if [ -f /etc/doas.conf ]; then
     chmod 0400 /etc/doas.conf
