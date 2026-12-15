@@ -4,6 +4,14 @@ set -eu
 # Provision all sysusers.d accounts (lilac, greeter, dbus, chrony, seat, render, etc.)
 systemd-sysusers
 
+# Register glish in /etc/shells and ensure live user uses glish (keeping /bin/sh & /bin/bash intact)
+if [ -x /usr/local/bin/glish ]; then
+    if [ -f /etc/shells ] && ! grep -qx '/usr/local/bin/glish' /etc/shells; then
+        printf '/usr/local/bin/glish\n' >> /etc/shells
+    fi
+    usermod -s /usr/local/bin/glish lilac || true
+fi
+
 # Dev/live password for the live USB user (installed systems use install-spec.sexp :users)
 echo "lilac:lilac" | chpasswd
 

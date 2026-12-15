@@ -3,6 +3,7 @@ CC           ?= cc
 SBCL_HEAP_MB ?= 256
 LILAC_INIT   ?= ../lilac-init
 GENERIX_DIR  ?= ../generix
+GLISH_DIR    ?= ../glish
 SIDE2_BIN    ?= $(HOME)/Repos/side2/dist/side2d
 SAMEBOY_LIB  ?= $(HOME)/Repos/SameBoy/build/lib/libsameboy.so
 AUTH_BIN     := build/lilac-auth
@@ -14,7 +15,7 @@ BUILD_BIN    := build/lilac-build
 GENERIX_CORE := build/generix-desktop
 INITRD_IMG   := build/lilac-initrd.cpio.zst
 
-.PHONY: test build-auth build-logd build-hostd build-ctl build-install build-builder build-generix-core build-bins build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial smoke-qemu-install stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop stage-hardware image-hardware image-hardware-fresh qemu-hardware smoke-qemu-hardware image boot-qemu clean
+.PHONY: test build-auth build-logd build-hostd build-ctl build-install build-builder build-glish build-generix-core build-bins build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial smoke-qemu-install stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop stage-hardware image-hardware image-hardware-fresh qemu-hardware smoke-qemu-hardware image boot-qemu clean
 
 test: build-auth
 	$(SBCL) --noinform --non-interactive --load tests/run-tests.lisp
@@ -87,6 +88,13 @@ build-builder:
 
 build-bins: build-auth build-logd build-hostd build-ctl build-install build-builder
 
+build-glish:
+	@if [ -d "$(GLISH_DIR)" ]; then \
+		if [ ! -x "$(GLISH_DIR)/build/glish" ] || [ ! -f "$(GLISH_DIR)/build/libglish_spawn.so" ]; then \
+			$(MAKE) -C "$(GLISH_DIR)" SBCL_HEAP_MB=512 all; \
+		fi; \
+	fi
+
 build-generix-core:
 	mkdir -p build
 	GENERIX_DIR="$(GENERIX_DIR)" GENERIX_CORE_OUT="$(GENERIX_CORE).tmp" \
@@ -126,7 +134,7 @@ build-initrd:
 	$(MAKE) -C $(LILAC_INIT) all
 	CL_INIT_DIR=$(LILAC_INIT) ./scripts/build-initrd.sh "$(INITRD_IMG)"
 
-stage-minimal: build-bins build-initrd
+stage-minimal: build-bins build-glish build-initrd
 	install -Dm755 $(LILAC_INIT)/build/cl-init image/minimal/mkosi.extra/usr/local/bin/cl-init
 	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/minimal/mkosi.extra/usr/local/libexec/lilac-spawn
 	install -Dm755 $(AUTH_BIN) image/minimal/mkosi.extra/usr/local/libexec/lilac-auth
@@ -134,6 +142,10 @@ stage-minimal: build-bins build-initrd
 	install -Dm755 $(HOSTD_BIN) image/minimal/mkosi.extra/usr/local/bin/lilac-hostd
 	install -Dm755 $(CTL_BIN) image/minimal/mkosi.extra/usr/local/bin/lilac-ctl
 	install -Dm755 $(INSTALL_BIN) image/minimal/mkosi.extra/usr/local/bin/lilac-install
+	if [ -x "$(GLISH_DIR)/build/glish" ]; then \
+		install -Dm755 "$(GLISH_DIR)/build/glish" image/minimal/mkosi.extra/usr/local/bin/glish; \
+		install -Dm755 "$(GLISH_DIR)/build/libglish_spawn.so" image/minimal/mkosi.extra/usr/local/lib/libglish_spawn.so; \
+	fi
 	ln -sf lilac-ctl image/minimal/mkosi.extra/usr/local/bin/poweroff
 	ln -sf lilac-ctl image/minimal/mkosi.extra/usr/local/bin/reboot
 	ln -sf lilac-ctl image/minimal/mkosi.extra/usr/local/bin/halt
@@ -154,7 +166,7 @@ smoke-qemu-serial:
 smoke-qemu-install:
 	./scripts/smoke-qemu-install.sh
 
-stage-desktop: build-bins build-initrd build-generix-core
+stage-desktop: build-bins build-glish build-initrd build-generix-core
 	install -Dm755 $(LILAC_INIT)/build/cl-init image/desktop/mkosi.extra/usr/local/bin/cl-init
 	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/desktop/mkosi.extra/usr/local/libexec/lilac-spawn
 	install -Dm755 $(AUTH_BIN) image/desktop/mkosi.extra/usr/local/libexec/lilac-auth
@@ -162,6 +174,10 @@ stage-desktop: build-bins build-initrd build-generix-core
 	install -Dm755 $(HOSTD_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-hostd
 	install -Dm755 $(CTL_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-ctl
 	install -Dm755 $(INSTALL_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-install
+	if [ -x "$(GLISH_DIR)/build/glish" ]; then \
+		install -Dm755 "$(GLISH_DIR)/build/glish" image/desktop/mkosi.extra/usr/local/bin/glish; \
+		install -Dm755 "$(GLISH_DIR)/build/libglish_spawn.so" image/desktop/mkosi.extra/usr/local/lib/libglish_spawn.so; \
+	fi
 	ln -sf lilac-ctl image/desktop/mkosi.extra/usr/local/bin/poweroff
 	ln -sf lilac-ctl image/desktop/mkosi.extra/usr/local/bin/reboot
 	ln -sf lilac-ctl image/desktop/mkosi.extra/usr/local/bin/halt
@@ -194,7 +210,7 @@ qemu-desktop:
 smoke-qemu-desktop:
 	./scripts/smoke-qemu-desktop.sh
 
-stage-hardware: build-bins build-initrd build-generix-core
+stage-hardware: build-bins build-glish build-initrd build-generix-core
 	install -Dm755 $(LILAC_INIT)/build/cl-init image/hardware/mkosi.extra/usr/local/bin/cl-init
 	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/hardware/mkosi.extra/usr/local/libexec/lilac-spawn
 	install -Dm755 $(AUTH_BIN) image/hardware/mkosi.extra/usr/local/libexec/lilac-auth
@@ -204,6 +220,10 @@ stage-hardware: build-bins build-initrd build-generix-core
 	install -Dm755 $(INSTALL_BIN) image/hardware/mkosi.extra/usr/local/bin/lilac-install
 	install -Dm755 $(BUILD_BIN) image/hardware/mkosi.extra/usr/local/bin/lilac-build
 	install -Dm755 scripts/lilac-sync-kernel image/hardware/mkosi.extra/usr/local/bin/lilac-sync-kernel
+	if [ -x "$(GLISH_DIR)/build/glish" ]; then \
+		install -Dm755 "$(GLISH_DIR)/build/glish" image/hardware/mkosi.extra/usr/local/bin/glish; \
+		install -Dm755 "$(GLISH_DIR)/build/libglish_spawn.so" image/hardware/mkosi.extra/usr/local/lib/libglish_spawn.so; \
+	fi
 	ln -sf lilac-ctl image/hardware/mkosi.extra/usr/local/bin/poweroff
 	ln -sf lilac-ctl image/hardware/mkosi.extra/usr/local/bin/reboot
 	ln -sf lilac-ctl image/hardware/mkosi.extra/usr/local/bin/halt
@@ -273,6 +293,8 @@ clean:
 		image/minimal/mkosi.extra/usr/local/bin/lilac-hostd \
 		image/minimal/mkosi.extra/usr/local/bin/lilac-ctl \
 		image/minimal/mkosi.extra/usr/local/bin/lilac-install \
+		image/minimal/mkosi.extra/usr/local/bin/glish \
+		image/minimal/mkosi.extra/usr/local/lib/libglish_spawn.so \
 		image/minimal/mkosi.extra/usr/local/bin/poweroff \
 		image/minimal/mkosi.extra/usr/local/bin/reboot \
 		image/minimal/mkosi.extra/usr/local/bin/halt \
@@ -285,6 +307,8 @@ clean:
 		image/desktop/mkosi.extra/usr/local/bin/lilac-hostd \
 		image/desktop/mkosi.extra/usr/local/bin/lilac-ctl \
 		image/desktop/mkosi.extra/usr/local/bin/lilac-install \
+		image/desktop/mkosi.extra/usr/local/bin/glish \
+		image/desktop/mkosi.extra/usr/local/lib/libglish_spawn.so \
 		image/desktop/mkosi.extra/usr/local/bin/poweroff \
 		image/desktop/mkosi.extra/usr/local/bin/reboot \
 		image/desktop/mkosi.extra/usr/local/bin/halt \
@@ -302,6 +326,8 @@ clean:
 		image/hardware/mkosi.extra/usr/local/bin/lilac-install \
 		image/hardware/mkosi.extra/usr/local/bin/lilac-build \
 		image/hardware/mkosi.extra/usr/local/bin/lilac-sync-kernel \
+		image/hardware/mkosi.extra/usr/local/bin/glish \
+		image/hardware/mkosi.extra/usr/local/lib/libglish_spawn.so \
 		image/hardware/mkosi.extra/usr/local/bin/side2d \
 		image/hardware/mkosi.extra/usr/local/bin/side2 \
 		image/hardware/mkosi.extra/usr/local/bin/side2ctl \

@@ -7,6 +7,13 @@ if ! id -u lilac >/dev/null 2>&1; then
     systemd-sysusers
 fi
 
+if [ -x /usr/local/bin/glish ]; then
+    if [ -f /etc/shells ] && ! grep -qx '/usr/local/bin/glish' /etc/shells; then
+        printf '/usr/local/bin/glish\n' >> /etc/shells
+    fi
+    usermod -s /usr/local/bin/glish lilac || true
+fi
+
 echo "lilac:lilac" | chpasswd
 mkdir -p /home/lilac/.cache /home/lilac/.config/lilac/services.d /home/lilac/.config/generix/plugins /home/lilac/.local/state
 

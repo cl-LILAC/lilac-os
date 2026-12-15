@@ -616,6 +616,21 @@ strictly excluding TARGET-DISK and its partitions."
     ;; 5. Console keymap (/etc/vconsole.conf)
     (%inst-write-text-file (%inst-join-path clean-root "etc/vconsole.conf")
                            (format nil "KEYMAP=~A~%" keymap))
+    ;; 6. Register /usr/local/bin/glish in /etc/shells when glish is installed in target
+    (let ((glish-bin (%inst-join-path clean-root "usr/local/bin/glish"))
+          (shells-path (%inst-join-path clean-root "etc/shells")))
+      (when (and (%inst-regular-file-p glish-bin)
+                 (%inst-regular-file-p shells-path))
+        (let ((existing (with-open-file (in (sb-ext:parse-native-namestring shells-path)
+                                            :direction :input :external-format :utf-8)
+                          (loop for line = (read-line in nil nil)
+                                while line collect line))))
+          (unless (member "/usr/local/bin/glish" existing :test #'string=)
+            (%inst-write-text-file
+             shells-path
+             (with-output-to-string (out)
+               (dolist (l existing) (write-line l out))
+               (write-line "/usr/local/bin/glish" out)))))))
     (list :hostname hostname :timezone timezone :locale locale
           :keymap keymap :machine-id machine-id)))
 

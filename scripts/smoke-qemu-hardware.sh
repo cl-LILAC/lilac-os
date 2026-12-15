@@ -309,6 +309,9 @@ echo "SO_COUNT=$(ls -1 /var/lib/lilac/generations/desktop/gen-001/build/lib*.so 
 echo "BOOTROMS=$(test -f /var/lib/lilac/generations/desktop/gen-001/build/bootroms/cgb_boot.bin && echo yes || echo no)"
 echo "SELF_GEN=$(test -x /var/lib/lilac/generations/desktop/gen-001/bin/side2d && test -f /var/lib/lilac/generations/desktop/gen-001/lib/libsameboy.so && echo yes || echo no)"
 echo "LILAC_BUILD=$(/usr/local/bin/lilac-build --version 2>/dev/null || echo missing)"
+echo "GLISH_SHELL=$(getent passwd lilac | cut -d: -f7)"
+echo "GLISH_ETC_SHELLS=$(grep -qx '/usr/local/bin/glish' /etc/shells && echo yes || echo no)"
+echo "GLISH_EVAL=$(/usr/local/bin/glish -l -c 'echo glish-ok ,(+ 20 22)' 2>/dev/null || echo fail)"
 echo "XWAYLAND=$(command -v Xwayland >/dev/null && echo yes || echo no)"
 XDG_RUNTIME_DIR=/run/user/1000 setpriv --reuid=1000 --regid=1000 --clear-groups /usr/local/bin/lilac-ctl --user services
 echo "=== HW_PROBE_DONE ==="
@@ -327,7 +330,7 @@ if [[ "$PROBE_OK" -ne 1 ]]; then
   cat "$TMPDIR/tty0.out" >&2 || true
   exit 1
 fi
-for expect in 'ROOT_SRC=/dev/sd' 'NVME_PRESENT=/dev/nvme0n1' 'USER_BUS=yes' 'SYNC_HOOK=yes' 'LOCALE=LANG=en_US.UTF-8' 'LDD_MISSING=0' 'SO_COUNT=8' 'BOOTROMS=yes' 'SELF_GEN=yes' 'LILAC_BUILD=lilac-build' 'XWAYLAND=yes' 'dbus-session' 'pipewire' 'pipewire-pulse' 'wireplumber' 'side2d'; do
+for expect in 'ROOT_SRC=/dev/sd' 'NVME_PRESENT=/dev/nvme0n1' 'USER_BUS=yes' 'SYNC_HOOK=yes' 'LOCALE=LANG=en_US.UTF-8' 'LDD_MISSING=0' 'SO_COUNT=8' 'BOOTROMS=yes' 'SELF_GEN=yes' 'LILAC_BUILD=lilac-build' 'GLISH_SHELL=/usr/local/bin/glish' 'GLISH_ETC_SHELLS=yes' 'GLISH_EVAL=glish-ok 42' 'XWAYLAND=yes' 'dbus-session' 'pipewire' 'pipewire-pulse' 'wireplumber' 'side2d'; do
   if ! grep -qi "$expect" "$TMPDIR/tty0.out"; then
     echo "[hw-smoke] FAIL: missing expected probe output '$expect'" >&2
     cat "$TMPDIR/tty0.out" >&2

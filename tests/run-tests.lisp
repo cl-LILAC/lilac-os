@@ -1489,7 +1489,7 @@
              (and (eq :hardware (getf (getf hw-spec :system) :profile))
                   (string= "en_US.UTF-8" (getf (getf hw-spec :system) :locale))
                   (member "render" (getf (first (getf hw-spec :users)) :groups) :test #'string=)
-                  (string= "/bin/bash" (getf (first (getf hw-spec :users)) :shell))
+                  (string= "/usr/local/bin/glish" (getf (first (getf hw-spec :users)) :shell))
                   (search "console=tty0" entry)
                   (search " rw " entry)
                   (null (search "lilac.control_dev=/dev/ttyS1" entry))))

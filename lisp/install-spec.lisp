@@ -75,7 +75,7 @@
                              :groups (if desktop-like-p
                                          (list "wheel" "seat" "video" "input" "audio" "render")
                                          (list "wheel" "seat" "video" "input" "audio"))
-                             :shell (if desktop-like-p "/bin/bash" "/bin/sh")
+                             :shell (if desktop-like-p "/usr/local/bin/glish" "/bin/sh")
                              :auth (list :method :dev-autologin)
                              :autologin-seat (not hw-p)))
           :network (list :mode :dhcp))))
