@@ -357,27 +357,29 @@ Signals REGISTRY-ERROR on malformed URLs or unsafe characters."
 
 (defun %reg-validate-registry-entry (entry)
   (%reg-check-known-keys entry
-                         '(:name :kind :url :trusted-keys :priority :enabled)
+                         '(:name :kind :url :trusted-keys :priority :enabled :token-file :token-env)
                          :config "registry entry")
   (let ((name (getf entry :name))
         (kind (getf entry :kind))
         (url (getf entry :url))
         (keys (getf entry :trusted-keys))
         (priority (if (%reg-plist-has-key-p entry :priority) (getf entry :priority) 100))
-        (enabled (if (%reg-plist-has-key-p entry :enabled) (getf entry :enabled) t)))
+        (enabled (if (%reg-plist-has-key-p entry :enabled) (getf entry :enabled) t))
+        (token-file (getf entry :token-file))
+        (token-env (getf entry :token-env)))
     (unless (%reg-safe-token-p name)
       (%reg-error :config "Invalid registry :name ~S" name))
-    (unless (member kind '(:local-dir :ssh :http) :test #'eq)
-      (%reg-error :config "Unsupported registry :kind ~S for ~A (expected :local-dir, :ssh, or :http)"
+    (unless (member kind '(:local-dir :ssh :http :herbarium) :test #'eq)
+      (%reg-error :config "Unsupported registry :kind ~S for ~A (expected :local-dir, :ssh, :http, or :herbarium)"
                   kind name))
     (unless (and (stringp url) (plusp (length url)))
       (%reg-error :config "Registry ~A requires non-empty string :url" name))
     (ecase kind
       (:ssh (parse-ssh-registry-url url))
-      (:http
+      ((:http :herbarium)
        (unless (or (and (>= (length url) 7) (string= url "http://" :end1 7))
                    (and (>= (length url) 8) (string= url "https://" :end1 8)))
-         (%reg-error :config "HTTP registry ~A :url must start with http:// or https:// (got ~S)"
+         (%reg-error :config "HTTP/Herbarium registry ~A :url must start with http:// or https:// (got ~S)"
                      name url)))
       (:local-dir
        (when (search ".." url)
@@ -389,12 +391,21 @@ Signals REGISTRY-ERROR on malformed URLs or unsafe characters."
       (%reg-error :config "Registry ~A :priority must be an integer, got ~S" name priority))
     (unless (typep enabled 'boolean)
       (%reg-error :config "Registry ~A :enabled must be T or NIL, got ~S" name enabled))
-    (list :name name
-          :kind kind
-          :url url
-          :trusted-keys (mapcar #'%reg-trim keys)
-          :priority priority
-          :enabled enabled)))
+    (when token-file
+      (unless (and (stringp token-file) (plusp (length token-file)) (not (search ".." token-file)))
+        (%reg-error :config "Registry ~A :token-file must be a safe path string" name)))
+    (when token-env
+      (unless (and (stringp token-env) (plusp (length token-env))
+                   (every (lambda (ch) (or (alphanumericp ch) (char= ch #\_))) token-env))
+        (%reg-error :config "Registry ~A :token-env must be a valid env var name" name)))
+    (append (list :name name
+                  :kind kind
+                  :url url
+                  :trusted-keys (mapcar #'%reg-trim keys)
+                  :priority priority
+                  :enabled enabled)
+            (when token-file (list :token-file token-file))
+            (when token-env (list :token-env token-env)))))
 
 (defun validate-registries-config (spec)
   "Validate and normalize a registries.sexp pure-data plist."
@@ -1084,13 +1095,16 @@ Returns (values index-text sig-text-or-nil). Signals REGISTRY-ERROR if index is 
            (list :blob-dest rblob :index-path ridx :sig-path (when sig-text rsig)))
       (%reg-remove-tree tmp-dir))))
 
-;;; --- 3. HTTP/HTTPS read-only provider (:http) ---
+;;; --- 3. HTTP/HTTPS read-only provider (:http) & Herbarium server provider (:herbarium) ---
 
 (defclass http-registry-provider (generation-registry-provider)
-  ((base-url :initarg :base-url :reader registry-base-url))
+  ((base-url   :initarg :base-url   :reader registry-base-url)
+   (token-file :initarg :token-file :reader registry-token-file :initform nil)
+   (token-env  :initarg :token-env  :reader registry-token-env  :initform nil))
   (:default-initargs :kind :http))
 
-(defun make-http-registry-provider (&key (name "http") url trusted-keys (priority 100) (enabled-p t))
+(defun make-http-registry-provider (&key (name "http") url trusted-keys (priority 100) (enabled-p t)
+                                         token-file token-env)
   (unless (and (stringp url)
                (or (and (>= (length url) 7) (string= url "http://" :end1 7))
                    (and (>= (length url) 8) (string= url "https://" :end1 8))))
@@ -1100,39 +1114,111 @@ Returns (values index-text sig-text-or-nil). Signals REGISTRY-ERROR if index is 
                  :kind :http
                  :url url
                  :base-url (string-right-trim "/" url)
+                 :token-file token-file
+                 :token-env token-env
                  :trusted-keys trusted-keys
                  :priority priority
                  :enabled-p enabled-p))
+
+(defun %reg-expand-home (path)
+  (if (and (stringp path) (>= (length path) 2) (string= path "~/" :end1 2))
+      (let ((home (sb-ext:posix-getenv "HOME")))
+        (if (and home (plusp (length home)))
+            (format nil "~A/~A" (string-right-trim "/" home) (subseq path 2))
+            path))
+      path))
+
+(defun %reg-resolve-auth-token (provider)
+  "Resolve bearer token from :token-env or :token-file (never exposed on argv)."
+  (let* ((env-name (registry-token-env provider))
+         (env-val (when env-name (sb-ext:posix-getenv env-name))))
+    (cond
+      ((and env-val (plusp (length (%reg-trim env-val))))
+       (%reg-trim env-val))
+      ((registry-token-file provider)
+       (let ((p (%reg-expand-home (registry-token-file provider))))
+         (when (%build-file-p p)
+           (let ((v (%reg-trim (%reg-read-text-file p :auth))))
+             (when (plusp (length v)) v)))))
+      (t nil))))
+
+(defun %reg-with-curl-auth-args (provider fn)
+  "Invoke FN with extra curl argv containing a 0600 temp -K config file when a bearer token is present."
+  (let ((tok (%reg-resolve-auth-token provider)))
+    (if (null tok)
+        (funcall fn nil)
+        (progn
+          (when (or (find #\" tok) (find #\Newline tok) (find #\Return tok))
+            (%reg-error :auth "Invalid character in bearer token for registry ~A" (registry-name provider)))
+          (let* ((tmp-dir (%reg-make-temp-dir "lilac-curl-auth"))
+                 (cfg-file (format nil "~A/curl.cfg" tmp-dir)))
+            (unwind-protect
+                 (progn
+                   (%reg-write-file-atomic cfg-file
+                                           (format nil "header = \"Authorization: Bearer ~A\"~%" tok)
+                                           :mode #o600)
+                   (funcall fn (list "-K" cfg-file)))
+              (%reg-remove-tree tmp-dir)))))))
 
 (defmethod registry-fetch-index ((provider http-registry-provider))
   (let* ((base (registry-base-url provider))
          (idx-url (format nil "~A/index.sexp" base))
          (sig-url (format nil "~A/index.sexp.sig" base)))
-    (multiple-value-bind (rc out)
-        (%reg-run "curl" (list "-fsSL" "--" idx-url) :check t :stage :fetch)
-      (declare (ignore rc))
-      (multiple-value-bind (rc-sig out-sig)
-          (%reg-run "curl" (list "-fsSL" "--" sig-url) :check nil :stage :fetch)
-        (values out
-                (when (and (zerop rc-sig) (plusp (length out-sig)))
-                  out-sig))))))
+    (%reg-with-curl-auth-args
+     provider
+     (lambda (auth-args)
+       (multiple-value-bind (rc out)
+           (%reg-run "curl" (append auth-args (list "-fsSL" "--" idx-url)) :check t :stage :fetch)
+         (declare (ignore rc))
+         (multiple-value-bind (rc-sig out-sig)
+             (%reg-run "curl" (append auth-args (list "-fsSL" "--" sig-url)) :check nil :stage :fetch)
+           (values out
+                   (when (and (zerop rc-sig) (plusp (length out-sig)))
+                     out-sig))))))))
 
 (defmethod registry-fetch-blob ((provider http-registry-provider) blob-rel-path dest-path &key on-progress)
   (declare (ignore on-progress))
   (unless (%reg-safe-blob-relpath-p blob-rel-path)
     (%reg-error :fetch "Unsafe blob path: ~S" blob-rel-path))
   (ensure-directories-exist (sb-ext:parse-native-namestring dest-path))
-  (%reg-run "curl"
-            (list "-fsSL" "-o" dest-path "--"
-                  (format nil "~A/~A" (registry-base-url provider) blob-rel-path))
-            :check t :stage :fetch)
+  (%reg-with-curl-auth-args
+   provider
+   (lambda (auth-args)
+     (%reg-run "curl"
+               (append auth-args
+                       (list "-fsSL" "-o" dest-path "--"
+                             (format nil "~A/~A" (registry-base-url provider) blob-rel-path)))
+               :check t :stage :fetch)))
   dest-path)
 
 (defmethod registry-publish-bundle ((provider http-registry-provider)
                                     &key blob-path blob-rel-path index-text sig-text on-progress)
   (declare (ignore blob-path blob-rel-path index-text sig-text on-progress))
-  (%reg-error :publish "HTTP registry ~A is read-only; publish using an :ssh or :local-dir provider"
+  (%reg-error :publish "HTTP registry ~A is read-only; publish using :herbarium, :ssh, or :local-dir"
               (registry-name provider)))
+
+;;; --- 4. Authenticated Herbarium HTTP/1.1 provider (:herbarium) ---
+
+(defclass herbarium-registry-provider (http-registry-provider)
+  ()
+  (:default-initargs :kind :herbarium))
+
+(defun make-herbarium-registry-provider (&key (name "herbarium") url trusted-keys (priority 100)
+                                              (enabled-p t) token-file token-env)
+  (unless (and (stringp url)
+               (or (and (>= (length url) 7) (string= url "http://" :end1 7))
+                   (and (>= (length url) 8) (string= url "https://" :end1 8))))
+    (%reg-error :config "Herbarium registry URL must start with http:// or https:// (got ~S)" url))
+  (make-instance 'herbarium-registry-provider
+                 :name name
+                 :kind :herbarium
+                 :url url
+                 :base-url (string-right-trim "/" url)
+                 :token-file token-file
+                 :token-env token-env
+                 :trusted-keys trusted-keys
+                 :priority priority
+                 :enabled-p enabled-p))
 
 ;;; --- Provider factory & config loader ---
 
@@ -1144,7 +1230,9 @@ Returns (values index-text sig-text-or-nil). Signals REGISTRY-ERROR if index is 
          (url (getf norm :url))
          (keys (getf norm :trusted-keys))
          (prio (getf norm :priority))
-         (en (getf norm :enabled)))
+         (en (getf norm :enabled))
+         (tfile (getf norm :token-file))
+         (tenv (getf norm :token-env)))
     (ecase kind
       (:local-dir
        (make-local-dir-registry-provider :name name :root-dir url
@@ -1154,7 +1242,12 @@ Returns (values index-text sig-text-or-nil). Signals REGISTRY-ERROR if index is 
                                    :trusted-keys keys :priority prio :enabled-p en))
       (:http
        (make-http-registry-provider :name name :url url
-                                    :trusted-keys keys :priority prio :enabled-p en)))))
+                                    :trusted-keys keys :priority prio :enabled-p en
+                                    :token-file tfile :token-env tenv))
+      (:herbarium
+       (make-herbarium-registry-provider :name name :url url
+                                         :trusted-keys keys :priority prio :enabled-p en
+                                         :token-file tfile :token-env tenv)))))
 
 (defun load-registry-providers (&key (path *default-registries-config-path*) (include-disabled nil))
   "Load configured registry providers from PATH, sorted by ascending priority."
@@ -1289,16 +1382,20 @@ annotated with :registry, :channel, :slot, :arch, :latest-p, :abi-compatible-p, 
 ;;; GUI-ready high-level orchestrators (publish / plan-pull / fetch-verified)
 ;;; ---------------------------------------------------------------------------
 
-(defun publish-generation-to-registry (provider
-                                       &key bundle-path channel (slot :desktop)
-                                            (arch (detect-host-arch))
-                                            gen-id (description "")
-                                            abi-requires git signing-key
-                                            (set-latest t)
-                                            (created-at (get-universal-time))
-                                            on-progress)
-  "Hash, index, optionally Ed25519-sign, and atomically publish BUNDLE-PATH to PROVIDER.
-Returns a pure-data summary plist."
+(defgeneric publish-generation-to-registry
+    (provider &key bundle-path channel slot arch gen-id description abi-requires git signing-key
+                   set-latest created-at on-progress)
+  (:documentation "Hash, index, sign, and atomically publish BUNDLE-PATH to PROVIDER.
+Returns a pure-data summary plist."))
+
+(defmethod publish-generation-to-registry ((provider generation-registry-provider)
+                                           &key bundle-path channel (slot :desktop)
+                                                (arch (detect-host-arch))
+                                                gen-id (description "")
+                                                abi-requires git signing-key
+                                                (set-latest t)
+                                                (created-at (get-universal-time))
+                                                on-progress)
   (unless (%build-file-p bundle-path)
     (%reg-error :publish "Bundle archive not found: ~A" bundle-path))
   (unless (%reg-safe-token-p channel :allow-slash t)
@@ -1376,6 +1473,88 @@ Returns a pure-data summary plist."
                        :signed-p (not (null sig-text))
                        :index new-index))
             (%reg-remove-tree tmp-dir)))))))
+
+(defmethod publish-generation-to-registry ((provider herbarium-registry-provider)
+                                           &key bundle-path channel (slot :desktop)
+                                                (arch (detect-host-arch))
+                                                gen-id (description "")
+                                                abi-requires git signing-key
+                                                (set-latest t)
+                                                created-at
+                                                on-progress)
+  (declare (ignore signing-key created-at))
+  (unless (%build-file-p bundle-path)
+    (%reg-error :publish "Bundle archive not found: ~A" bundle-path))
+  (unless (%reg-safe-token-p channel :allow-slash t)
+    (%reg-error :publish "Invalid channel name: ~S" channel))
+  (unless (%slug-p gen-id)
+    (%reg-error :publish "Invalid generation ID: ~S" gen-id))
+  (let ((total 3))
+    (%reg-emit-progress on-progress :hash 1 total :running
+                        (format nil "Hashing ~A" bundle-path))
+    (let* ((sha256 (compute-file-sha256 bundle-path))
+           (size-bytes (or (%build-file-size bundle-path) 0))
+           (blob-rel (format nil "blobs/~A.tar.zst" sha256))
+           (base (registry-base-url provider))
+           (put-url (format nil "~A/v1/blobs/~A.tar.zst" base sha256))
+           (pub-url (format nil "~A/v1/publish" base))
+           (payload (append (list :channel channel
+                                  :slot slot
+                                  :arch arch
+                                  :id gen-id
+                                  :sha256 sha256
+                                  :description (or description "")
+                                  :set-latest (and set-latest t))
+                            (when abi-requires (list :abi-requires abi-requires))
+                            (when git (list :git git))))
+           (payload-text (with-standard-io-syntax
+                           (let ((*print-case* :downcase)
+                                 (*print-pretty* nil)
+                                 (*print-readably* nil))
+                             (format nil "~S~%" payload))))
+           (tmp-dir (%reg-make-temp-dir "lilac-herb-pub"))
+           (payload-file (format nil "~A/publish.sexp" tmp-dir)))
+      (%reg-emit-progress on-progress :hash 1 total :done
+                          (format nil "SHA-256 ~A (~D bytes)" (subseq sha256 0 12) size-bytes))
+      (unwind-protect
+           (%reg-with-curl-auth-args
+            provider
+            (lambda (auth-args)
+              (%reg-emit-progress on-progress :upload-blob 2 total :running
+                                  (format nil "Uploading ~A to Herbarium ~A"
+                                          blob-rel (registry-name provider)))
+              (%reg-run "curl"
+                        (append auth-args (list "-fsSL" "-X" "PUT" "-T" bundle-path "--" put-url))
+                        :check t :stage :publish)
+              (%reg-emit-progress on-progress :publish 3 total :running
+                                  (format nil "Registering ~A on ~A/~A"
+                                          gen-id (registry-name provider) channel))
+              (%reg-write-file-atomic payload-file payload-text :mode #o600)
+              (multiple-value-bind (rc out)
+                  (%reg-run "curl"
+                            (append auth-args
+                                    (list "-fsSL" "-X" "POST"
+                                          "-H" "Content-Type: application/x-sexp"
+                                          "--data-binary" (format nil "@~A" payload-file)
+                                          "--" pub-url))
+                            :check t :stage :publish)
+                (declare (ignore rc))
+                (let ((resp (%reg-read-pure-data-string out :publish)))
+                  (unless (getf resp :ok)
+                    (%reg-error :publish "Herbarium publish rejected: ~S" resp))
+                  (%reg-emit-progress on-progress :publish 3 total :done
+                                      (format nil "Published ~A to Herbarium ~A/~A"
+                                              gen-id (registry-name provider) channel))
+                  (list :registry (registry-name provider)
+                        :channel channel
+                        :slot slot
+                        :arch arch
+                        :id gen-id
+                        :blob blob-rel
+                        :sha256 sha256
+                        :size-bytes size-bytes
+                        :signed-p (and (getf resp :signed-p) t))))))
+        (%reg-remove-tree tmp-dir)))))
 
 (defun plan-generation-pull (provider
                              &key channel gen-id

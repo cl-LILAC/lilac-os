@@ -331,7 +331,34 @@
                  (let ((all-providers (load-registry-providers :path cfg-path :include-disabled t)))
                    (check "load-registry-providers :include-disabled t includes disabled entries"
                           (and (= (length all-providers) 3)
-                               (string= (registry-name (first all-providers)) "disabled-reg"))))))))
+                               (string= (registry-name (first all-providers)) "disabled-reg"))))
+
+                 ;; 8. Herbarium provider config, :token-file, and :token-env
+                 (let ((tok-file (format nil "~A/herb.token" tmp)))
+                   (%write-text tok-file (format nil "secret-herbarium-token-xyz~%"))
+                   (let* ((hspec (list :name "herb"
+                                       :kind :herbarium
+                                       :url "http://192.168.1.120:8740/"
+                                       :trusted-keys (list trusted-pub)
+                                       :token-file tok-file
+                                       :priority 5
+                                       :enabled t))
+                          (hp (make-registry-provider-from-spec hspec)))
+                     (check "make-registry-provider-from-spec builds herbarium-registry-provider"
+                            (and (typep hp 'herbarium-registry-provider)
+                                 (eq (registry-kind hp) :herbarium)
+                                 (string= (registry-base-url hp) "http://192.168.1.120:8740")
+                                 (string= (registry-token-file hp) tok-file)))
+                     (check "herbarium provider resolves token from :token-file"
+                            (string= (cl-lblm::%reg-resolve-auth-token hp)
+                                     "secret-herbarium-token-xyz")))
+                   (check "reject :token-file with path traversal"
+                          (signals-stage :config
+                                         (make-registry-provider-from-spec
+                                          (list :name "bad" :kind :herbarium
+                                                :url "http://127.0.0.1:8740"
+                                                :trusted-keys (list trusted-pub)
+                                                :token-file "../secret")))))))))
       (ignore-errors
         (sb-ext:run-program "/usr/bin/rm" (list "-rf" tmp) :wait t))))
   (format t "~&Registry tests complete: ~D passed, ~D failed.~%" *pass* *fail*)

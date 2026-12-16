@@ -468,7 +468,11 @@
    #:make-ssh-registry-provider
    #:http-registry-provider
    #:registry-base-url
+   #:registry-token-file
+   #:registry-token-env
    #:make-http-registry-provider
+   #:herbarium-registry-provider
+   #:make-herbarium-registry-provider
    #:make-registry-provider-from-spec
    #:load-registry-providers
    #:publish-generation-to-registry
