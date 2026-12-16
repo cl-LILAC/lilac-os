@@ -82,6 +82,15 @@ build host's source tree."
                        (string= (subseq name 0 8) "generix/")))
           (ignore-errors (asdf:clear-system name))))
       (ignore-errors (asdf:load-asd asd))
+      ;; Mark pre-dumped Generix & cl-lblm systems immutable so external .asd
+      ;; plugins declaring :depends-on ("generix") resolve against the already-
+      ;; loaded image instead of recompiling generix/base at runtime.
+      (dolist (name (copy-list (asdf:registered-systems)))
+        (when (or (string= name "generix")
+                  (string= name "cl-lblm")
+                  (and (>= (length name) 8)
+                       (string= (subseq name 0 8) "generix/")))
+          (ignore-errors (asdf:register-immutable-system name))))
       ;; Re-register default icon paths against the relocated :generix system root.
       (let* ((pkg (find-package :generix.icons))
              (icons-sym (and pkg (find-symbol "*ICONS*" pkg)))
