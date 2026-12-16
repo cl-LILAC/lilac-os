@@ -230,7 +230,7 @@
                   (signals error (provider-set-backlight prov 50 :device "-leading"))
                   (signals error (provider-set-backlight prov 50 :device "nonexistent"))))
 
-      ;; Platform profile write
+      ;; Platform profile write (without platform_profile_choices -> defaults to low-power)
       (let ((p1 (provider-set-power-profile prov :power-saver))
             (p2 (provider-set-power-profile prov :performance)))
         (check "provider-set-power-profile writes platform_profile when present"
@@ -241,6 +241,17 @@
                     (eq :platform-profile (getf p2 :mechanism))
                     (string= "performance" (read-fixture-trimmed pp-path))
                     (eq :performance (os-power-profile (provider-power-status prov))))))
+
+      ;; Platform profile write with ASUS-style platform_profile_choices ('quiet balanced performance')
+      (let ((choices-path (format nil "~A_choices" pp-path)))
+        (write-fixture choices-path (format nil "quiet balanced performance~%"))
+        (let ((pq (provider-set-power-profile prov :power-saver)))
+          (check "provider-set-power-profile selects 'quiet' when platform_profile_choices uses quiet"
+                 (and (eq :power-saver (getf pq :profile))
+                      (eq :platform-profile (getf pq :mechanism))
+                      (string= "quiet" (read-fixture-trimmed pp-path))
+                      (eq :power-saver (os-power-profile (provider-power-status prov))))))
+        (delete-file (sb-ext:parse-native-namestring choices-path)))
 
       ;; Remove platform_profile -> cpufreq scaling_governor fallback
       (delete-file (sb-ext:parse-native-namestring pp-path))

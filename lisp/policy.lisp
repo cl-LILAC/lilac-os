@@ -21,16 +21,16 @@
            :session-lock :session-logout)
      :action :allow)
     (:match (:group "seat")
-     :ops (:power-set-backlight :audio-set-volume :audio-set-mute :audio-set-default)
+     :ops (:power-set-backlight :power-set-profile :audio-set-volume :audio-set-mute :audio-set-default)
      :action :allow)
     (:match (:group "wheel")
-     :ops (:power-set-backlight :audio-set-volume :audio-set-mute :audio-set-default)
+     :ops (:power-set-backlight :power-set-profile :audio-set-volume :audio-set-mute :audio-set-default)
      :action :allow)
     (:match (:group "wheel")
      :ops (:net-up :net-down :net-dhcp :net-set-dns
            :os-create :os-delete :os-activate :os-confirm :os-rollback :os-prune
            :gen-install
-           :power-set-profile :power-suspend
+           :power-suspend
            :exec-privileged :service-control :system-power)
      :action :auth-required
      :ticket-ttl 300)

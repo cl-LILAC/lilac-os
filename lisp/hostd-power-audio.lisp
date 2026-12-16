@@ -386,10 +386,47 @@ Returns plist (:ACCEPTED T :STATE kw).")
 (defun %platform-profile-string->keyword (raw)
   (cond
     ((null raw) nil)
-    ((string-equal raw "low-power") :power-saver)
-    ((string-equal raw "balanced") :balanced)
+    ((or (string-equal raw "low-power")
+         (string-equal raw "quiet")
+         (string-equal raw "cool"))
+     :power-saver)
+    ((or (string-equal raw "balanced")
+         (string-equal raw "balanced-performance"))
+     :balanced)
     ((string-equal raw "performance") :performance)
     (t nil)))
+
+(defun %pa-split-whitespace (text)
+  (when (stringp text)
+    (let ((tokens '())
+          (start nil)
+          (len (length text)))
+      (dotimes (i len)
+        (let ((ws (member (char text i) '(#\Space #\Tab #\Newline #\Return))))
+          (cond
+            ((and (not ws) (null start)) (setf start i))
+            ((and ws start)
+             (push (subseq text start i) tokens)
+             (setf start nil)))))
+      (when start
+        (push (subseq text start len) tokens))
+      (nreverse tokens))))
+
+(defun %resolve-platform-profile-value (plat-path profile)
+  "Select a kernel-supported platform_profile token using sibling
+platform_profile_choices when present (e.g. ASUS Z13 uses 'quiet' rather than
+'low-power'). Falls back to standard defaults when _choices is absent."
+  (let* ((candidates (ecase profile
+                       (:power-saver '("low-power" "quiet" "cool"))
+                       (:balanced '("balanced" "balanced-performance"))
+                       (:performance '("performance"))))
+         (choices-raw (%pa-read-trimmed-file (format nil "~A_choices" plat-path)))
+         (available (%pa-split-whitespace choices-raw)))
+    (if available
+        (or (find-if (lambda (cand) (member cand available :test #'string-equal))
+                     candidates)
+            (first candidates))
+        (first candidates))))
 
 (defun %governor-string->profile (gov)
   (cond
@@ -474,10 +511,7 @@ Returns plist (:ACCEPTED T :STATE kw).")
          (gov-path (format nil "~A/scaling_governor" (%pa-trim-dir (linux-power-cpufreq-dir provider)))))
     (cond
       ((probe-file (sb-ext:parse-native-namestring plat-path))
-       (let ((val (ecase profile
-                    (:power-saver "low-power")
-                    (:balanced "balanced")
-                    (:performance "performance"))))
+       (let ((val (%resolve-platform-profile-value plat-path profile)))
          (%pa-write-sysfs-value plat-path (format nil "~A~%" val))
          (%invalidate-power-cache provider)
          (list :profile profile

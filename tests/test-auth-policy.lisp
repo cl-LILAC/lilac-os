@@ -180,8 +180,9 @@
                (and (eq :allow (evaluate-policy rules-min root-peer :exec-privileged))
                     (eq :allow (evaluate-policy rules-min root-peer :net-set-dns))
                     (eq :allow (evaluate-policy rules-min root-peer :shutdown))))
-        (check "seat user is allowed audio/backlight but denied network/exec-privileged"
+        (check "seat user is allowed audio/backlight/power-profile but denied network/exec-privileged"
                (and (eq :allow (evaluate-policy rules-min seat-peer :power-set-backlight))
+                    (eq :allow (evaluate-policy rules-min seat-peer :power-set-profile))
                     (eq :allow (evaluate-policy rules-min seat-peer :audio-set-volume))
                     (eq :allow (evaluate-policy rules-min seat-peer :audio-set-mute))
                     (eq :allow (evaluate-policy rules-min seat-peer :audio-set-default))
@@ -196,6 +197,7 @@
                       (eq :auth-required (evaluate-policy rules-min wheel-peer :power-suspend))
                       (eq :allow (evaluate-policy rules-min wheel-peer :ping))
                       (eq :allow (evaluate-policy rules-min wheel-peer :power-set-backlight))
+                      (eq :allow (evaluate-policy rules-min wheel-peer :power-set-profile))
                       (eq :deny  (evaluate-policy rules-min wheel-peer :shutdown)))))
         (check "nobody gets read-only ops allowed and all mutating ops denied"
                (and (eq :allow (evaluate-policy rules-min nobody-peer :ping))
@@ -204,6 +206,7 @@
                     (eq :allow (evaluate-policy rules-min nobody-peer :audio-status))
                     (eq :allow (evaluate-policy rules-min nobody-peer :auth-status))
                     (eq :deny  (evaluate-policy rules-min nobody-peer :power-set-backlight))
+                    (eq :deny  (evaluate-policy rules-min nobody-peer :power-set-profile))
                     (eq :deny  (evaluate-policy rules-min nobody-peer :net-set-dns))
                     (eq :deny  (evaluate-policy rules-min nobody-peer :exec-privileged)))))))
 
