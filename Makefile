@@ -3,9 +3,12 @@ CC           ?= cc
 SBCL_HEAP_MB ?= 256
 LILAC_INIT   ?= ../lilac-init
 GENERIX_DIR  ?= ../generix
+GENERIX_FONT_DIR ?= ../generix-font
 GLISH_DIR    ?= ../glish
 SIDE2_BIN    ?= $(HOME)/Repos/side2/dist/side2d
 SAMEBOY_LIB  ?= $(HOME)/Repos/SameBoy/build/lib/libsameboy.so
+PERSONAL_GENERIX_DIR    ?= $(HOME)/Repos/personal-generix-config
+PERSONAL_GENERIX_CONFIG ?= $(HOME)/.config/generix/config.lisp
 AUTH_BIN     := build/lilac-auth
 LOGD_BIN     := build/lilac-logd
 HOSTD_BIN    := build/lilac-hostd
@@ -229,6 +232,22 @@ stage-hardware: build-bins build-glish build-initrd build-generix-core
 	ln -sf lilac-ctl image/hardware/mkosi.extra/usr/local/bin/halt
 	ln -sf lilac-ctl image/hardware/mkosi.extra/usr/local/bin/shutdown
 	install -Dm644 plugins/lilac-os-bridge/plugin.lisp image/hardware/mkosi.extra/etc/skel/.config/generix/plugins/lilac-os-bridge/plugin.lisp
+	rm -rf image/hardware/mkosi.extra/etc/skel/.config/generix/plugins/personal-generix-config \
+		image/hardware/mkosi.extra/etc/skel/.config/generix/config.lisp \
+		image/hardware/mkosi.extra/usr/local/share/fonts/generix-font
+	if [ -f "$(PERSONAL_GENERIX_DIR)/plugin.lisp" ]; then \
+		install -Dm644 "$(PERSONAL_GENERIX_DIR)/plugin.lisp" image/hardware/mkosi.extra/etc/skel/.config/generix/plugins/personal-generix-config/plugin.lisp; \
+		if [ -f "$(PERSONAL_GENERIX_DIR)/personal-generix-config.asd" ]; then \
+			install -Dm644 "$(PERSONAL_GENERIX_DIR)/personal-generix-config.asd" image/hardware/mkosi.extra/etc/skel/.config/generix/plugins/personal-generix-config/personal-generix-config.asd; \
+		fi; \
+	fi
+	if [ -f "$(PERSONAL_GENERIX_CONFIG)" ]; then \
+		install -Dm644 "$(PERSONAL_GENERIX_CONFIG)" image/hardware/mkosi.extra/etc/skel/.config/generix/config.lisp; \
+	fi
+	if [ -d "$(GENERIX_FONT_DIR)/dist/TTF" ]; then \
+		mkdir -p image/hardware/mkosi.extra/usr/local/share/fonts/generix-font; \
+		cp -a "$(GENERIX_FONT_DIR)/dist/TTF/"*.ttf image/hardware/mkosi.extra/usr/local/share/fonts/generix-font/; \
+	fi
 	rm -rf image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/build \
 		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/lisp \
 		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/apps \
@@ -348,4 +367,7 @@ clean:
 		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/lib \
 		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/bin \
 		image/hardware/mkosi.extra/etc/skel/.config/generix/plugins/lilac-os-bridge/plugin.lisp \
+		image/hardware/mkosi.extra/etc/skel/.config/generix/plugins/personal-generix-config \
+		image/hardware/mkosi.extra/etc/skel/.config/generix/config.lisp \
+		image/hardware/mkosi.extra/usr/local/share/fonts/generix-font \
 		image/hardware/mkosi.extra/opt/generix

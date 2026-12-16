@@ -40,8 +40,13 @@ if [ ! -s /etc/machine-id ]; then
 fi
 ln -sf /etc/machine-id /var/lib/dbus/machine-id
 
-# Refresh dynamic linker cache (picks up /usr/local/lib/libsameboy.so)
+# Refresh dynamic linker cache (picks up /usr/local/lib/libsameboy.so & libglish_spawn.so)
 ldconfig
+
+# Index bundled Generix CADR fonts for fontconfig
+if command -v fc-cache >/dev/null 2>&1; then
+    fc-cache -f >/dev/null 2>&1 || true
+fi
 
 # Validate opendoas config strictly
 if [ -f /etc/doas.conf ]; then
