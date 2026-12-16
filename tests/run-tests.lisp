@@ -1544,7 +1544,43 @@
                              (string= loc "LANG=en_US.UTF-8")
                              (search "en_US.UTF-8 UTF-8" lgen)
                              (null (search "#en_US.UTF-8" lgen))
-                             (string= vcon "KEYMAP=us"))))))
+                             (string= vcon "KEYMAP=us")))))
+             ;; Verify %inst-init-pacman-keyring kills chroot gpg-agent via gpgconf on both success & failure
+             (ensure-directories-exist
+              (sb-ext:parse-native-namestring
+               (format nil "~A/usr/bin/" tmp-root)))
+             (with-open-file (s (format nil "~A/usr/bin/pacman-key" tmp-root)
+                                :direction :output :if-exists :supersede)
+               (write-string "#!/bin/sh" s))
+             (with-open-file (s (format nil "~A/usr/bin/gpgconf" tmp-root)
+                                :direction :output :if-exists :supersede)
+               (write-string "#!/bin/sh" s))
+             (let ((calls nil))
+               (cl-lblm::%inst-init-pacman-keyring
+                tmp-root nil
+                :runner (lambda (prog args &key check allow-missing input-string)
+                          (declare (ignore check allow-missing input-string))
+                          (push (cons prog args) calls)
+                          (values 0 "" "")))
+               (setf calls (nreverse calls))
+               (check "%inst-init-pacman-keyring runs --init, --populate, and gpgconf --kill all"
+                      (and (= 3 (length calls))
+                           (equal (first calls) (list "chroot" tmp-root "/usr/bin/pacman-key" "--init"))
+                           (equal (second calls) (list "chroot" tmp-root "/usr/bin/pacman-key" "--populate" "archlinux"))
+                           (equal (third calls) (list "chroot" tmp-root "/usr/bin/gpgconf"
+                                                      "--homedir" "/etc/pacman.d/gnupg" "--kill" "all")))))
+             (let ((calls nil))
+               (cl-lblm::%inst-init-pacman-keyring
+                tmp-root nil
+                :runner (lambda (prog args &key check allow-missing input-string)
+                          (declare (ignore check allow-missing input-string))
+                          (push (cons prog args) calls)
+                          (values 1 "" "boom")))
+               (setf calls (nreverse calls))
+               (check "%inst-init-pacman-keyring still runs gpgconf --kill all when --init fails"
+                      (and (= 2 (length calls))
+                           (equal (second calls) (list "chroot" tmp-root "/usr/bin/gpgconf"
+                                                       "--homedir" "/etc/pacman.d/gnupg" "--kill" "all"))))))
         (ignore-errors (cl-lblm::%delete-tree tmp-root))))))
 
 ;; 10. Path C: systemd .service parser/translator, drop-in writer, and reload-os-manifests.

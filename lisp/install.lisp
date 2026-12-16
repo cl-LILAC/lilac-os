@@ -634,29 +634,41 @@ strictly excluding TARGET-DISK and its partitions."
     (list :hostname hostname :timezone timezone :locale locale
           :keymap keymap :machine-id machine-id)))
 
-(defun %inst-init-pacman-keyring (mount-root stream)
+(defun %inst-init-pacman-keyring (mount-root stream &key (runner #'%inst-run))
   "Best-effort pacman GPG keyring initialization inside installed target so
-`doas pacman -S ...` works immediately on first boot."
+`doas pacman -S ...` works immediately on first boot.
+Always terminates background chroot gpg-agent/dirmngr daemons via gpgconf so
+the target mount can be cleanly unmounted at the end of installation."
   (let* ((clean-root (%inst-trim-trailing-slash mount-root))
          (pacman-key (%inst-join-path clean-root "usr/bin/pacman-key"))
+         (gpgconf (%inst-join-path clean-root "usr/bin/gpgconf"))
          (pubring (%inst-join-path clean-root "etc/pacman.d/gnupg/pubring.gpg")))
     (when (and (%inst-regular-file-p pacman-key)
                (not (%inst-regular-file-p pubring)))
       (%inst-log stream "  Initializing pacman GPG keyring inside target...")
-      (multiple-value-bind (rc1 _o1 err1)
-          (%inst-run "chroot" (list clean-root "/usr/bin/pacman-key" "--init")
-                     :check nil :allow-missing t)
-        (declare (ignore _o1))
-        (if (zerop rc1)
-            (multiple-value-bind (rc2 _o2 err2)
-                (%inst-run "chroot" (list clean-root "/usr/bin/pacman-key" "--populate" "archlinux")
-                           :check nil :allow-missing t)
-              (declare (ignore _o2))
-              (unless (zerop rc2)
-                (%inst-log stream "  Note: pacman-key --populate returned exit ~D (~A)"
-                           rc2 (string-right-trim '(#\Newline #\Return) err2))))
-            (%inst-log stream "  Note: pacman-key --init returned exit ~D (~A)"
-                       rc1 (string-right-trim '(#\Newline #\Return) err1)))))))
+      (unwind-protect
+           (multiple-value-bind (rc1 _o1 err1)
+               (funcall runner "chroot" (list clean-root "/usr/bin/pacman-key" "--init")
+                        :check nil :allow-missing t)
+             (declare (ignore _o1))
+             (if (zerop rc1)
+                 (multiple-value-bind (rc2 _o2 err2)
+                     (funcall runner "chroot" (list clean-root "/usr/bin/pacman-key" "--populate" "archlinux")
+                              :check nil :allow-missing t)
+                   (declare (ignore _o2))
+                   (unless (zerop rc2)
+                     (%inst-log stream "  Note: pacman-key --populate returned exit ~D (~A)"
+                                rc2 (string-right-trim '(#\Newline #\Return) err2))))
+                 (%inst-log stream "  Note: pacman-key --init returned exit ~D (~A)"
+                            rc1 (string-right-trim '(#\Newline #\Return) err1))))
+        ;; Shut down gpg-agent/dirmngr spawned by pacman-key inside the chroot so
+        ;; they do not pin MOUNT-ROOT busy during final umount.
+        (when (%inst-regular-file-p gpgconf)
+          (funcall runner "chroot"
+                   (list clean-root "/usr/bin/gpgconf"
+                         "--homedir" "/etc/pacman.d/gnupg"
+                         "--kill" "all")
+                   :check nil :allow-missing t))))))
 
 (defun %inst-copy-live-rootfs (mount-root stream)
   "Clone live / into MOUNT-ROOT without crossing mounts, preserving symlinks at /."
