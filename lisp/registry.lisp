@@ -1164,6 +1164,127 @@ Returns (values index-text sig-text-or-nil). Signals REGISTRY-ERROR if index is 
                             collect (make-registry-provider-from-spec spec))))
     (stable-sort providers #'< :key #'registry-priority)))
 
+(defun default-registry-channel (slot &optional (arch (detect-host-arch)))
+  "Return the standard multi-arch registry channel name for SLOT and ARCH (e.g. \"desktop/x86_64\")."
+  (unless (%reg-valid-slot-p slot)
+    (%reg-error :config "Invalid generation slot ~S" slot))
+  (unless (member arch *registry-allowed-arches* :test #'eq)
+    (%reg-error :config "Unsupported registry arch ~S" arch))
+  (format nil "~(~A~)/~(~A~)" slot arch))
+
+(defun host-abi-requires (&optional (host-abi (detect-host-abi)))
+  "Build an :abi-requires plist from HOST-ABI (omitting unknown fields)."
+  (let ((glibc (getf host-abi :glibc))
+        (wlr (getf host-abi :wlroots)))
+    (append (when glibc (list :glibc-min glibc))
+            (when wlr (list :wlroots wlr)))))
+
+(defun resolve-registries-config-path (&optional explicit-path)
+  "Resolve registries.sexp path: EXPLICIT-PATH > $LILAC_REGISTRIES_CONFIG > ~/.config/lilac/registries.sexp > /etc/lilac/registries.sexp."
+  (cond
+    ((and (stringp explicit-path) (plusp (length explicit-path)))
+     explicit-path)
+    ((let ((env (sb-ext:posix-getenv "LILAC_REGISTRIES_CONFIG")))
+       (when (and env (plusp (length env))) env)))
+    ((let ((home (sb-ext:posix-getenv "HOME")))
+       (when (and home (plusp (length home)))
+         (let ((user-cfg (format nil "~A/.config/lilac/registries.sexp"
+                                 (string-right-trim "/" home))))
+           (when (%build-file-p user-cfg)
+             user-cfg)))))
+    (t *default-registries-config-path*)))
+
+(defun %reg-direct-url-kind (target)
+  (cond
+    ((not (stringp target)) nil)
+    ((and (>= (length target) 6) (string= target "ssh://" :end1 6)) :ssh)
+    ((or (and (>= (length target) 7) (string= target "http://" :end1 7))
+         (and (>= (length target) 8) (string= target "https://" :end1 8))) :http)
+    ((or (and (>= (length target) 7) (string= target "file://" :end1 7))
+         (and (plusp (length target)) (char= (char target 0) #\/))) :local-dir)
+    (t nil)))
+
+(defun resolve-registry-provider (name-or-url &key config-path (include-disabled nil) trusted-keys)
+  "Resolve NAME-OR-URL to a GENERATION-REGISTRY-PROVIDER.
+Accepts an existing provider instance, a direct URL/path (ssh://, http(s)://, file://, /dir),
+a configured registry name from registries.sexp, or NIL for the highest-priority enabled registry."
+  (when (typep name-or-url 'generation-registry-provider)
+    (return-from resolve-registry-provider name-or-url))
+  (let ((direct-kind (%reg-direct-url-kind name-or-url)))
+    (when direct-kind
+      (return-from resolve-registry-provider
+        (make-registry-provider-from-spec
+         (list :name "direct"
+               :kind direct-kind
+               :url name-or-url
+               :trusted-keys (or trusted-keys nil)
+               :priority 0
+               :enabled t)))))
+  (let* ((cfg-path (resolve-registries-config-path config-path))
+         (providers (load-registry-providers :path cfg-path :include-disabled include-disabled)))
+    (when (null providers)
+      (%reg-error :config "No enabled registries configured in ~A" cfg-path))
+    (if (null name-or-url)
+        (first providers)
+        (or (find name-or-url providers :key #'registry-name :test #'string=)
+            (%reg-error :config "Registry ~S not found in ~A (configured: ~{~A~^, ~})"
+                        name-or-url cfg-path (mapcar #'registry-name providers))))))
+
+(defun list-remote-generations (provider &key slot arch channel
+                                              (host-abi (detect-host-abi))
+                                              (require-signature t))
+  "Fetch index from PROVIDER, verify Ed25519 signature (fail-closed by default),
+and return (values entries signature-result index) where each entry is a pure-data plist
+annotated with :registry, :channel, :slot, :arch, :latest-p, :abi-compatible-p, and :abi-reasons."
+  (multiple-value-bind (index-text sig-text)
+      (registry-fetch-index provider)
+    (let ((sig-result nil))
+      (when require-signature
+        (unless sig-text
+          (%reg-error :verify "Fail-closed: registry ~A returned no index.sexp.sig"
+                      (registry-name provider)))
+        (let* ((tmp-dir (%reg-make-temp-dir "lilac-reg-list"))
+               (tmp-idx (format nil "~A/index.sexp" tmp-dir))
+               (tmp-sig (format nil "~A/index.sexp.sig" tmp-dir)))
+          (unwind-protect
+               (progn
+                 (%reg-write-file-atomic tmp-idx index-text :mode #o600)
+                 (%reg-write-file-atomic tmp-sig sig-text :mode #o600)
+                 (setf sig-result
+                       (verify-registry-index-signature
+                        tmp-idx tmp-sig (registry-trusted-keys provider))))
+            (%reg-remove-tree tmp-dir))))
+      (let* ((index (read-registry-index-string index-text))
+             (rows nil))
+        (dolist (ch (getf index :channels))
+          (let ((ch-name (getf ch :name))
+                (ch-slot (getf ch :slot))
+                (ch-arch (getf ch :arch))
+                (ch-latest (getf ch :latest)))
+            (when (and (or (null channel) (string= channel ch-name))
+                       (or (null slot) (eq slot ch-slot))
+                       (or (null arch) (eq arch ch-arch)))
+              (dolist (entry (getf ch :entries))
+                (multiple-value-bind (compat-p reasons)
+                    (check-generation-abi entry :host-abi host-abi :entry-arch ch-arch)
+                  (push (list :registry (registry-name provider)
+                              :channel ch-name
+                              :slot ch-slot
+                              :arch ch-arch
+                              :id (getf entry :id)
+                              :latest-p (and ch-latest (string= ch-latest (getf entry :id)))
+                              :created-at (getf entry :created-at)
+                              :size-bytes (getf entry :size-bytes)
+                              :sha256 (getf entry :sha256)
+                              :blob (getf entry :blob)
+                              :description (or (getf entry :description) "")
+                              :abi-requires (getf entry :abi-requires)
+                              :abi-compatible-p compat-p
+                              :abi-reasons reasons
+                              :git (getf entry :git))
+                        rows))))))
+        (values (nreverse rows) sig-result index)))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; GUI-ready high-level orchestrators (publish / plan-pull / fetch-verified)
 ;;; ---------------------------------------------------------------------------

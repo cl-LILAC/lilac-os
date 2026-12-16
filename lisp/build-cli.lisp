@@ -1,0 +1,491 @@
+(in-package #:cl-lblm)
+
+;;; ---------------------------------------------------------------------------
+;;; Standalone `lilac-build` CLI & Registry Push Orchestrator (ADR-012 / ADR-013)
+;;;
+;;; Composes `build.lisp` (self-contained generation bundling) with
+;;; `registry.lisp` (Ed25519-signed registry publishing) cleanly.
+;;; ---------------------------------------------------------------------------
+
+(defun %build-normalize-registry-arch (arch)
+  "Normalize build/host arch symbols or strings to canonical registry arch keywords."
+  (let ((s (cond
+             ((keywordp arch) (string-downcase (symbol-name arch)))
+             ((stringp arch) (string-downcase (%reg-trim arch)))
+             (t ""))))
+    (cond
+      ((or (string= s "x86_64") (string= s "x86-64") (string= s "amd64")) :x86_64)
+      ((or (string= s "aarch64") (string= s "arm64")) :aarch64)
+      ((or (string= s "i686") (string= s "i386") (string= s "x86")) :i686)
+      (t (%reg-error :config "Unsupported architecture ~S (expected x86_64, aarch64, or i686)" arch)))))
+
+(defun %build-git-revs-to-registry-git (git-revs)
+  "Convert build plan :git-revs plist into registry :git list of plists."
+  (let ((rows nil))
+    (loop for (repo info) on git-revs by #'cddr
+          when (and info (listp info))
+            do (push (list :repo (string-downcase (symbol-name repo))
+                           :sha (or (getf info :sha) "")
+                           :branch (or (getf info :branch) "")
+                           :dirty-p (and (getf info :dirty-p) t))
+                     rows))
+    (nreverse rows)))
+
+(defun %build-compute-abi-requires (&key no-abi-requires abi-glibc abi-wlroots)
+  (unless no-abi-requires
+    (let* ((detected (host-abi-requires))
+           (glibc (or abi-glibc (getf detected :glibc-min)))
+           (wlr (or abi-wlroots (getf detected :wlroots))))
+      (append (when glibc (list :glibc-min glibc))
+              (when wlr (list :wlroots wlr))))))
+
+(defun build-and-push-desktop-generation (plan
+                                          &key push-target
+                                               channel
+                                               signing-key
+                                               registries-config
+                                               abi-requires
+                                               (set-latest t)
+                                               install-p
+                                               activate-p
+                                               (trial-p t)
+                                               set-known-good-p
+                                               on-progress)
+  "Build a desktop generation from PLAN and (when PUSH-TARGET is non-NIL) sign & publish
+the bundle to the resolved generation registry. Returns a pure-data summary plist."
+  (let* ((arch (%build-normalize-registry-arch (or (getf plan :arch) (detect-host-arch))))
+         (explicit-out (getf plan :output-path))
+         (temp-dir (when (and push-target (null explicit-out))
+                     (%reg-make-temp-dir "lilac-build-push")))
+         (effective-plan (if temp-dir
+                             (let ((copy (copy-list plan)))
+                               (setf (getf copy :output-path)
+                                     (format nil "~A/~A.tar.zst" temp-dir (getf plan :id)))
+                               copy)
+                             plan)))
+    (unwind-protect
+         (let* ((build-res (build-desktop-generation
+                            effective-plan
+                            :on-progress on-progress
+                            :install-p install-p
+                            :activate-p activate-p
+                            :trial-p trial-p
+                            :set-known-good-p set-known-good-p))
+                (bundle-path (getf build-res :output-path))
+                (push-res nil))
+           (when push-target
+             (let* ((provider (resolve-registry-provider push-target :config-path registries-config))
+                    (effective-channel (or channel (default-registry-channel (getf plan :slot) arch)))
+                    (effective-key (or signing-key
+                                       (let ((env (sb-ext:posix-getenv "LILAC_REGISTRY_SIGNING_KEY")))
+                                         (when (and env (plusp (length env))) env)))))
+               (setf push-res
+                     (publish-generation-to-registry
+                      provider
+                      :bundle-path bundle-path
+                      :channel effective-channel
+                      :slot (getf plan :slot)
+                      :arch arch
+                      :gen-id (getf build-res :id)
+                      :description (or (getf plan :description) "")
+                      :abi-requires abi-requires
+                      :git (%build-git-revs-to-registry-git (getf build-res :git-revs))
+                      :signing-key effective-key
+                      :set-latest set-latest
+                      :on-progress on-progress))))
+           (let ((result (copy-list build-res)))
+             (when temp-dir
+               (setf (getf result :output-path) nil))
+             (when push-res
+               (setf result (append result
+                                    (list :published (list :registry (getf push-res :registry)
+                                                           :channel (getf push-res :channel)
+                                                           :id (getf push-res :id)
+                                                           :sha256 (getf push-res :sha256)
+                                                           :size-bytes (getf push-res :size-bytes)
+                                                           :blob (getf push-res :blob)
+                                                           :signed-p (getf push-res :signed-p))))))
+             result))
+      (when temp-dir
+        (%reg-remove-tree temp-dir)))))
+
+(defun %build-print-usage (&optional (stream *standard-output*))
+  (format stream "Usage: lilac-build <subcommand> [options]~%~%")
+  (format stream "Subcommands:~%")
+  (format stream "  desktop [options]              Build, install, or push a :desktop generation bundle~%")
+  (format stream "  publish <bundle.tar.zst> ...   Sign and publish an existing generation bundle archive~%~%")
+  (format stream "Desktop options:~%")
+  (format stream "  --plan                         Validate inputs and print build plan without writing artifacts~%")
+  (format stream "  --output PATH                  Write portable .tar.zst generation bundle to PATH~%")
+  (format stream "  --install                      Install built generation directly into --generations-root~%")
+  (format stream "  --activate                     Activate newly installed generation (with --install)~%")
+  (format stream "  --no-trial                     Promote directly without trial probation (with --activate)~%")
+  (format stream "  --set-known-good               Mark newly installed generation as active & known-good~%")
+  (format stream "  --push REGISTRY|URL            Publish built bundle to configured registry or ssh:///path~%")
+  (format stream "  --channel CHANNEL              Registry channel (default: <slot>/<arch>, e.g. desktop/x86_64)~%")
+  (format stream "  --signing-key PATH             Ed25519 private key to sign index.sexp (or $LILAC_REGISTRY_SIGNING_KEY)~%")
+  (format stream "  --registries-config PATH       Registry config file (default: ~~/.config/lilac or /etc/lilac/registries.sexp)~%")
+  (format stream "  --abi-glibc VER                Override recorded :glibc-min ABI requirement~%")
+  (format stream "  --abi-wlroots VER              Override recorded :wlroots ABI requirement~%")
+  (format stream "  --no-abi-requires              Omit :abi-requires metadata on push~%")
+  (format stream "  --no-latest                    Publish entry without advancing channel :latest~%")
+  (format stream "  --id ID                        Explicit generation slug (default: next gen-NNN)~%")
+  (format stream "  --generix-dir DIR              Path to Generix checkout~%")
+  (format stream "  --lilac-os-dir DIR             Path to lilac-os checkout~%")
+  (format stream "  --side2-bin PATH               Path to side2d binary to bundle~%")
+  (format stream "  --sameboy-lib PATH             Path to libsameboy.so to bundle~%")
+  (format stream "  --generations-root D           Target generations directory (default: /var/lib/lilac/generations)~%")
+  (format stream "  --rebuild-shims                Recompile Generix C shims before bundling~%")
+  (format stream "  --description TEXT             Human description recorded in generation.sexp / index.sexp~%")
+  (format stream "  --sexp                         Emit pure-data S-expression progress & result~%")
+  (format stream "  -h, --help                     Show this help message~%")
+  (format stream "  --version                      Show version information~%~%")
+  (format stream "Publish options:~%")
+  (format stream "  lilac-build publish <bundle.tar.zst> --push REGISTRY|URL --id ID~%")
+  (format stream "              [--slot desktop] [--arch x86_64] [--channel CH] [--signing-key KEY]~%")
+  (format stream "              [--description TEXT] [--abi-glibc VER] [--abi-wlroots VER]~%")
+  (format stream "              [--no-abi-requires] [--no-latest] [--registries-config PATH] [--sexp]~%")
+  (finish-output stream))
+
+(defun %build-parse-publish-args (tail)
+  (let ((bundle-path nil)
+        (push-target nil)
+        (id nil)
+        (slot :desktop)
+        (arch nil)
+        (channel nil)
+        (signing-key nil)
+        (reg-cfg nil)
+        (desc "")
+        (abi-glibc nil)
+        (abi-wlroots nil)
+        (no-abi nil)
+        (set-latest t)
+        (sexp nil))
+    (flet ((need-val (flag)
+             (unless tail
+               (return-from %build-parse-publish-args
+                 (list :mode :error :error (format nil "Missing argument after ~A" flag))))
+             (pop tail)))
+      (loop while tail do
+        (let ((tok (pop tail)))
+          (cond
+            ((or (string= tok "-h") (string= tok "--help"))
+             (return-from %build-parse-publish-args (list :mode :help)))
+            ((string= tok "--sexp") (setf sexp t))
+            ((string= tok "--no-latest") (setf set-latest nil))
+            ((string= tok "--no-abi-requires") (setf no-abi t))
+            ((string= tok "--push") (setf push-target (need-val tok)))
+            ((string= tok "--registry") (setf push-target (need-val tok)))
+            ((string= tok "--id") (setf id (need-val tok)))
+            ((string= tok "--slot")
+             (let ((raw (need-val tok)))
+               (multiple-value-bind (kw) (%slot-keyword raw)
+                 (unless kw
+                   (return-from %build-parse-publish-args
+                     (list :mode :error :error (format nil "Invalid --slot ~S" raw))))
+                 (setf slot kw))))
+            ((string= tok "--arch") (setf arch (need-val tok)))
+            ((string= tok "--channel") (setf channel (need-val tok)))
+            ((string= tok "--signing-key") (setf signing-key (need-val tok)))
+            ((string= tok "--registries-config") (setf reg-cfg (need-val tok)))
+            ((string= tok "--description") (setf desc (need-val tok)))
+            ((string= tok "--abi-glibc") (setf abi-glibc (need-val tok)))
+            ((string= tok "--abi-wlroots") (setf abi-wlroots (need-val tok)))
+            ((and (plusp (length tok)) (char= (char tok 0) #\-))
+             (return-from %build-parse-publish-args
+               (list :mode :error :error (format nil "Unknown publish option ~S" tok))))
+            ((null bundle-path) (setf bundle-path tok))
+            (t
+             (return-from %build-parse-publish-args
+               (list :mode :error :error (format nil "Unexpected extra positional argument ~S" tok))))))))
+    (unless bundle-path
+      (return-from %build-parse-publish-args
+        (list :mode :error :error "publish requires <bundle.tar.zst>")))
+    (unless push-target
+      (return-from %build-parse-publish-args
+        (list :mode :error :error "publish requires --push <registry|url>")))
+    (unless id
+      (return-from %build-parse-publish-args
+        (list :mode :error :error "publish requires --id <generation-id>")))
+    (list :mode :publish
+          :bundle-path bundle-path
+          :push-target push-target
+          :id id
+          :slot slot
+          :arch arch
+          :channel channel
+          :signing-key signing-key
+          :registries-config reg-cfg
+          :description desc
+          :abi-glibc abi-glibc
+          :abi-wlroots abi-wlroots
+          :no-abi-requires no-abi
+          :set-latest set-latest
+          :sexp sexp)))
+
+(defun parse-build-cli-args (argv)
+  "Parse argv list for `lilac-build` into a pure-data options plist."
+  (when (null argv)
+    (return-from parse-build-cli-args (list :mode :help)))
+  (let ((first-arg (first argv)))
+    (cond
+      ((or (string= first-arg "-h") (string= first-arg "--help"))
+       (return-from parse-build-cli-args (list :mode :help)))
+      ((string= first-arg "--version")
+       (return-from parse-build-cli-args (list :mode :version)))
+      ((string= first-arg "publish")
+       (return-from parse-build-cli-args (%build-parse-publish-args (rest argv))))
+      ((string/= first-arg "desktop")
+       (return-from parse-build-cli-args
+         (list :mode :error :error (format nil "Unknown subcommand ~S (expected desktop or publish)" first-arg))))))
+  (let ((plan-only nil)
+        (install-p nil)
+        (activate-p nil)
+        (trial-p t)
+        (set-kg nil)
+        (rebuild nil)
+        (sexp nil)
+        (id nil)
+        (output-path nil)
+        (push-target nil)
+        (channel nil)
+        (signing-key nil)
+        (reg-cfg nil)
+        (abi-glibc nil)
+        (abi-wlroots nil)
+        (no-abi nil)
+        (set-latest t)
+        (gdir nil)
+        (ldir nil)
+        (s2 nil)
+        (sb nil)
+        (groot *default-generations-root*)
+        (desc nil)
+        (tail (rest argv)))
+    (flet ((need-val (flag)
+             (unless tail
+               (return-from parse-build-cli-args
+                 (list :mode :error :error (format nil "Missing argument after ~A" flag))))
+             (pop tail)))
+      (loop while tail do
+        (let ((tok (pop tail)))
+          (cond
+            ((or (string= tok "-h") (string= tok "--help"))
+             (return-from parse-build-cli-args (list :mode :help)))
+            ((string= tok "--plan") (setf plan-only t))
+            ((string= tok "--install") (setf install-p t))
+            ((string= tok "--activate") (setf activate-p t))
+            ((string= tok "--trial") (setf trial-p t))
+            ((string= tok "--no-trial") (setf trial-p nil))
+            ((string= tok "--set-known-good") (setf set-kg t))
+            ((string= tok "--rebuild-shims") (setf rebuild t))
+            ((string= tok "--sexp") (setf sexp t))
+            ((string= tok "--no-latest") (setf set-latest nil))
+            ((string= tok "--no-abi-requires") (setf no-abi t))
+            ((string= tok "--id") (setf id (need-val tok)))
+            ((or (string= tok "-o") (string= tok "--output")) (setf output-path (need-val tok)))
+            ((string= tok "--push") (setf push-target (need-val tok)))
+            ((string= tok "--channel") (setf channel (need-val tok)))
+            ((string= tok "--signing-key") (setf signing-key (need-val tok)))
+            ((string= tok "--registries-config") (setf reg-cfg (need-val tok)))
+            ((string= tok "--abi-glibc") (setf abi-glibc (need-val tok)))
+            ((string= tok "--abi-wlroots") (setf abi-wlroots (need-val tok)))
+            ((string= tok "--generix-dir") (setf gdir (need-val tok)))
+            ((string= tok "--lilac-os-dir") (setf ldir (need-val tok)))
+            ((string= tok "--side2-bin") (setf s2 (need-val tok)))
+            ((string= tok "--sameboy-lib") (setf sb (need-val tok)))
+            ((string= tok "--generations-root") (setf groot (need-val tok)))
+            ((string= tok "--description") (setf desc (need-val tok)))
+            (t
+             (return-from parse-build-cli-args
+               (list :mode :error :error (format nil "Unknown option ~S" tok))))))))
+    (unless (or plan-only output-path install-p push-target)
+      (return-from parse-build-cli-args
+        (list :mode :error :error "Specify --plan, --output PATH, --install, and/or --push REGISTRY")))
+    (list :mode :desktop
+          :plan-only plan-only
+          :install-p install-p
+          :activate-p activate-p
+          :trial-p trial-p
+          :set-known-good set-kg
+          :rebuild-shims rebuild
+          :sexp sexp
+          :id id
+          :output-path output-path
+          :push-target push-target
+          :channel channel
+          :signing-key signing-key
+          :registries-config reg-cfg
+          :abi-glibc abi-glibc
+          :abi-wlroots abi-wlroots
+          :no-abi-requires no-abi
+          :set-latest set-latest
+          :generix-dir gdir
+          :lilac-os-dir ldir
+          :side2-bin s2
+          :sameboy-lib sb
+          :generations-root groot
+          :description desc)))
+
+(defun %build-print-sexp (form &optional (stream *standard-output*))
+  (with-standard-io-syntax
+    (let ((*print-readably* nil)
+          (*print-circle* nil)
+          (*package* (find-package :cl-lblm)))
+      (prin1 form stream)
+      (terpri stream)
+      (finish-output stream))))
+
+(defun lilac-build-cli-main ()
+  "Executable toplevel for build/lilac-build."
+  (sb-ext:disable-debugger)
+  (let* ((opts (parse-build-cli-args (rest sb-ext:*posix-argv*)))
+         (mode (getf opts :mode))
+         (sexp (getf opts :sexp)))
+    (case mode
+      (:help
+       (%build-print-usage *standard-output*)
+       (sb-ext:exit :code 0))
+      (:version
+       (format *standard-output* "lilac-build 0.4.0 (SBCL ~A)~%" (lisp-implementation-version))
+       (finish-output *standard-output*)
+       (sb-ext:exit :code 0))
+      (:error
+       (if sexp
+           (%build-print-sexp (list :ok nil :error (getf opts :error)) *error-output*)
+           (format *error-output* "lilac-build: ~A~%Run 'lilac-build --help' for usage.~%"
+                   (getf opts :error)))
+       (finish-output *error-output*)
+       (sb-ext:exit :code 2))
+      (:publish
+       (handler-case
+           (let* ((arch (if (getf opts :arch)
+                            (%build-normalize-registry-arch (getf opts :arch))
+                            (detect-host-arch)))
+                  (slot (getf opts :slot))
+                  (channel (or (getf opts :channel) (default-registry-channel slot arch)))
+                  (provider (resolve-registry-provider (getf opts :push-target)
+                                                       :config-path (getf opts :registries-config)))
+                  (signing-key (or (getf opts :signing-key)
+                                   (let ((env (sb-ext:posix-getenv "LILAC_REGISTRY_SIGNING_KEY")))
+                                     (when (and env (plusp (length env))) env))))
+                  (abi-req (%build-compute-abi-requires
+                            :no-abi-requires (getf opts :no-abi-requires)
+                            :abi-glibc (getf opts :abi-glibc)
+                            :abi-wlroots (getf opts :abi-wlroots)))
+                  (progress-fn
+                    (lambda (ev)
+                      (if sexp
+                          (%build-print-sexp (list :event :progress :data ev) *error-output*)
+                          (format *standard-output* "[~D/~D] ~A~%"
+                                  (getf ev :step) (getf ev :total) (getf ev :message)))
+                      (finish-output *standard-output*)))
+                  (res (publish-generation-to-registry
+                        provider
+                        :bundle-path (getf opts :bundle-path)
+                        :channel channel
+                        :slot slot
+                        :arch arch
+                        :gen-id (getf opts :id)
+                        :description (getf opts :description)
+                        :abi-requires abi-req
+                        :signing-key signing-key
+                        :set-latest (getf opts :set-latest)
+                        :on-progress progress-fn))
+                  (out (list :ok t
+                             :registry (getf res :registry)
+                             :channel (getf res :channel)
+                             :slot (getf res :slot)
+                             :arch (getf res :arch)
+                             :id (getf res :id)
+                             :blob (getf res :blob)
+                             :sha256 (getf res :sha256)
+                             :size-bytes (getf res :size-bytes)
+                             :signed-p (getf res :signed-p))))
+             (if sexp
+                 (%build-print-sexp out *standard-output*)
+                 (format *standard-output*
+                         "~%Published ~A (~D bytes, sha256 ~A~:[ (unsigned)~;, Ed25519-signed~]) -> ~A/~A~%"
+                         (getf out :id)
+                         (getf out :size-bytes)
+                         (subseq (getf out :sha256) 0 12)
+                         (getf out :signed-p)
+                         (getf out :registry)
+                         (getf out :channel)))
+             (finish-output *standard-output*)
+             (sb-ext:exit :code 0))
+         (error (c)
+           (if sexp
+               (%build-print-sexp (list :ok nil :error (princ-to-string c)) *error-output*)
+               (format *error-output* "lilac-build: ~A~%" c))
+           (finish-output *error-output*)
+           (sb-ext:exit :code 1))))
+      (:desktop
+       (handler-case
+           (let* ((spec (default-desktop-build-spec
+                         :id (getf opts :id)
+                         :generix-dir (getf opts :generix-dir)
+                         :lilac-os-dir (getf opts :lilac-os-dir)
+                         :side2-bin (getf opts :side2-bin)
+                         :sameboy-lib (getf opts :sameboy-lib)
+                         :output-path (getf opts :output-path)
+                         :generations-root (getf opts :generations-root)
+                         :rebuild-shims (getf opts :rebuild-shims)
+                         :description (getf opts :description)))
+                  (plan (plan-desktop-build spec)))
+             (cond
+               ((getf opts :plan-only)
+                (if sexp
+                    (%build-print-sexp (list :ok t :plan plan) *standard-output*)
+                    (render-desktop-build-plan plan *standard-output*))
+                (sb-ext:exit :code 0))
+               (t
+                (let* ((progress-fn
+                         (lambda (ev)
+                           (if sexp
+                               (%build-print-sexp (list :event :progress :data ev) *error-output*)
+                               (format *standard-output* "[~D/~D] ~A~%"
+                                       (getf ev :step) (getf ev :total) (getf ev :message)))
+                           (finish-output *standard-output*)))
+                       (abi-req (%build-compute-abi-requires
+                                 :no-abi-requires (getf opts :no-abi-requires)
+                                 :abi-glibc (getf opts :abi-glibc)
+                                 :abi-wlroots (getf opts :abi-wlroots)))
+                       (res (build-and-push-desktop-generation
+                             plan
+                             :push-target (getf opts :push-target)
+                             :channel (getf opts :channel)
+                             :signing-key (getf opts :signing-key)
+                             :registries-config (getf opts :registries-config)
+                             :abi-requires abi-req
+                             :set-latest (getf opts :set-latest)
+                             :install-p (getf opts :install-p)
+                             :activate-p (getf opts :activate-p)
+                             :trial-p (getf opts :trial-p)
+                             :set-known-good-p (getf opts :set-known-good)
+                             :on-progress progress-fn))
+                       (pub (getf res :published)))
+                  (if sexp
+                      (%build-print-sexp res *standard-output*)
+                      (progn
+                        (format *standard-output*
+                                "~%Built desktop generation ~A~@[ -> ~A~]~@[ (installed: ~A)~]"
+                                (getf res :id)
+                                (getf res :output-path)
+                                (getf res :installed-dir))
+                        (when pub
+                          (format *standard-output*
+                                  " (pushed: ~A/~A~:[ unsigned~; signed~])"
+                                  (getf pub :registry)
+                                  (getf pub :channel)
+                                  (getf pub :signed-p)))
+                        (terpri *standard-output*)))
+                  (finish-output *standard-output*)
+                  (sb-ext:exit :code 0)))))
+         (error (c)
+           (if sexp
+               (%build-print-sexp (list :ok nil :error (princ-to-string c)) *error-output*)
+               (format *error-output* "lilac-build: ~A~%" c))
+           (finish-output *error-output*)
+           (sb-ext:exit :code 1)))))))

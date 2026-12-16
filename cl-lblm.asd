@@ -27,6 +27,7 @@
      (:file "hostd-session")
      (:file "build")
      (:file "registry")
+     (:file "build-cli")
      (:file "hostd")
      (:file "unit-import")
      (:file "ctl")

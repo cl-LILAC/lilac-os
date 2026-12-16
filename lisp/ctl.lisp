@@ -324,8 +324,148 @@
                               :id id
                               :activate-p activate-p
                               :trial-p trial-p)))))
+      (:remote-list
+       (let ((pos nil)
+             (registry nil)
+             (channel nil)
+             (arch nil)
+             (reg-cfg nil)
+             (require-sig t)
+             (sexp (getf base :sexp)))
+         (loop while tail do
+           (let ((tok (pop tail)))
+             (cond
+               ((string= tok "--sexp") (setf sexp t))
+               ((string= tok "--unsigned") (setf require-sig nil))
+               ((string= tok "--registry")
+                (unless tail
+                  (return-from %ctl-parse-gen
+                    (%ctl-parse-error base "Missing value after --registry")))
+                (setf registry (pop tail)))
+               ((string= tok "--channel")
+                (unless tail
+                  (return-from %ctl-parse-gen
+                    (%ctl-parse-error base "Missing value after --channel")))
+                (setf channel (pop tail)))
+               ((string= tok "--arch")
+                (unless tail
+                  (return-from %ctl-parse-gen
+                    (%ctl-parse-error base "Missing value after --arch")))
+                (let ((raw (pop tail)))
+                  (handler-case
+                      (setf arch (%build-normalize-registry-arch raw))
+                    (registry-error (e)
+                      (return-from %ctl-parse-gen
+                        (%ctl-parse-error base "~A" (registry-error-message e)))))))
+               ((string= tok "--registries-config")
+                (unless tail
+                  (return-from %ctl-parse-gen
+                    (%ctl-parse-error base "Missing value after --registries-config")))
+                (setf reg-cfg (pop tail)))
+               ((and (> (length tok) 0) (char= (char tok 0) #\-))
+                (return-from %ctl-parse-gen
+                  (%ctl-parse-error base "Unknown gen remote-list option ~S" tok)))
+               (t (push tok pos)))))
+         (setf pos (nreverse pos))
+         (when (> (length pos) 1)
+           (return-from %ctl-parse-gen
+             (%ctl-parse-error base "Usage: gen remote-list [slot] [--registry NAME|URL] [--channel CH] [--arch ARCH] [--registries-config PATH] [--unsigned]")))
+         (let ((slot (when pos (%ctl-to-keyword (first pos))))
+               (opts (copy-list base)))
+           (when (and pos (null slot))
+             (return-from %ctl-parse-gen
+               (%ctl-parse-error base "Invalid generation slot ~S" (first pos))))
+           (setf (getf opts :sexp) sexp)
+           (append opts (list :command :gen
+                              :subcommand :remote-list
+                              :slot slot
+                              :registry registry
+                              :channel channel
+                              :arch arch
+                              :registries-config reg-cfg
+                              :require-signature require-sig)))))
+      (:pull
+       (let ((pos nil)
+             (id nil)
+             (registry nil)
+             (channel nil)
+             (arch nil)
+             (reg-cfg nil)
+             (activate-p nil)
+             (trial-p t)
+             (plan-only nil)
+             (allow-abi nil)
+             (require-sig t)
+             (sexp (getf base :sexp)))
+         (loop while tail do
+           (let ((tok (pop tail)))
+             (cond
+               ((string= tok "--sexp") (setf sexp t))
+               ((string= tok "--activate") (setf activate-p t))
+               ((string= tok "--trial") (setf trial-p t))
+               ((string= tok "--no-trial") (setf trial-p nil))
+               ((string= tok "--plan") (setf plan-only t))
+               ((string= tok "--allow-abi-mismatch") (setf allow-abi t))
+               ((string= tok "--unsigned") (setf require-sig nil))
+               ((string= tok "--id")
+                (unless tail
+                  (return-from %ctl-parse-gen
+                    (%ctl-parse-error base "Missing value after --id")))
+                (setf id (pop tail)))
+               ((string= tok "--registry")
+                (unless tail
+                  (return-from %ctl-parse-gen
+                    (%ctl-parse-error base "Missing value after --registry")))
+                (setf registry (pop tail)))
+               ((string= tok "--channel")
+                (unless tail
+                  (return-from %ctl-parse-gen
+                    (%ctl-parse-error base "Missing value after --channel")))
+                (setf channel (pop tail)))
+               ((string= tok "--arch")
+                (unless tail
+                  (return-from %ctl-parse-gen
+                    (%ctl-parse-error base "Missing value after --arch")))
+                (let ((raw (pop tail)))
+                  (handler-case
+                      (setf arch (%build-normalize-registry-arch raw))
+                    (registry-error (e)
+                      (return-from %ctl-parse-gen
+                        (%ctl-parse-error base "~A" (registry-error-message e)))))))
+               ((string= tok "--registries-config")
+                (unless tail
+                  (return-from %ctl-parse-gen
+                    (%ctl-parse-error base "Missing value after --registries-config")))
+                (setf reg-cfg (pop tail)))
+               ((and (> (length tok) 0) (char= (char tok 0) #\-))
+                (return-from %ctl-parse-gen
+                  (%ctl-parse-error base "Unknown gen pull option ~S" tok)))
+               (t (push tok pos)))))
+         (setf pos (nreverse pos))
+         (unless (= (length pos) 1)
+           (return-from %ctl-parse-gen
+             (%ctl-parse-error base "Usage: gen pull <slot> [--id ID] [--registry NAME|URL] [--channel CH] [--arch ARCH] [--activate] [--no-trial] [--plan] [--allow-abi-mismatch] [--unsigned]")))
+         (let ((slot (%ctl-to-keyword (first pos)))
+               (opts (copy-list base)))
+           (unless slot
+             (return-from %ctl-parse-gen
+               (%ctl-parse-error base "Invalid generation slot ~S" (first pos))))
+           (setf (getf opts :sexp) sexp)
+           (append opts (list :command :gen
+                              :subcommand :pull
+                              :slot slot
+                              :id id
+                              :registry registry
+                              :channel channel
+                              :arch arch
+                              :registries-config reg-cfg
+                              :activate-p activate-p
+                              :trial-p trial-p
+                              :plan-only plan-only
+                              :allow-abi-mismatch allow-abi
+                              :require-signature require-sig)))))
       (otherwise
-       (%ctl-parse-error base "Unknown gen subcommand ~S (expected list, activate, rollback, confirm, or install)"
+       (%ctl-parse-error base "Unknown gen subcommand ~S (expected list, activate, rollback, confirm, install, remote-list, or pull)"
                          (first rest))))))
 
 (defun %ctl-parse-net (rest base)
@@ -1422,6 +1562,9 @@ Returns a plist describing global socket/format options and the parsed command."
   (format stream "  gen activate <slot> <id> [--no-trial] [--grace SECS] [--max-failures N]~%")
   (format stream "  gen rollback <slot> [id]~%")
   (format stream "  gen confirm <slot>~%")
+  (format stream "  gen install <slot> <bundle.tar.zst> [--id ID] [--activate] [--no-trial]~%")
+  (format stream "  gen remote-list [slot] [--registry NAME|URL] [--channel CH] [--arch ARCH] [--unsigned]~%")
+  (format stream "  gen pull <slot> [--id ID] [--registry NAME|URL] [--channel CH] [--activate] [--no-trial] [--plan]~%")
   (format stream "  os list~%")
   (format stream "  os create <id> [--description TEXT] [--pinned]~%")
   (format stream "  os activate <id> [--no-trial] [--max-boots N]~%")
@@ -1523,6 +1666,53 @@ Returns a plist describing global socket/format options and the parsed command."
                   (and src (%ctl-str src))
                   (%ctl-str sub "sys")
                   (or (os-log-message rec) ""))))))
+
+(defun %ctl-format-bytes (n)
+  (cond
+    ((not (integerp n)) "-")
+    ((>= n (* 1024 1024)) (format nil "~,1F MiB" (/ n 1048576.0)))
+    ((>= n 1024) (format nil "~,1F KiB" (/ n 1024.0)))
+    (t (format nil "~D B" n))))
+
+(defun %ctl-print-remote-generations-table (entries stream)
+  (if (null entries)
+      (format stream "No remote generations found.~%")
+      (%ctl-print-table
+       stream
+       '("REGISTRY" "CHANNEL" "ID" "ARCH" "SIZE" "ABI" "LATEST" "DESCRIPTION")
+       (mapcar (lambda (e)
+                 (list (%ctl-str (getf e :registry))
+                       (%ctl-str (getf e :channel))
+                       (%ctl-str (getf e :id))
+                       (%ctl-str (getf e :arch))
+                       (%ctl-format-bytes (getf e :size-bytes))
+                       (if (getf e :abi-compatible-p) "ok" "INCOMPAT")
+                       (if (getf e :latest-p) "*" "-")
+                       (%ctl-str (getf e :description))))
+               entries))))
+
+(defun %ctl-print-pull-plan (plan stream)
+  (let ((sig (getf plan :signature)))
+    (format stream "Pull plan: ~A/~A -> ~(~A~)/~A~%"
+            (getf plan :registry)
+            (getf plan :channel)
+            (getf plan :slot)
+            (getf plan :id))
+    (format stream "  Arch:        ~(~A~)~%" (getf plan :arch))
+    (format stream "  Size:        ~A (~D bytes)~%"
+            (%ctl-format-bytes (getf plan :size-bytes))
+            (getf plan :size-bytes))
+    (format stream "  SHA-256:     ~A~%" (getf plan :sha256))
+    (format stream "  Signature:   ~A~%"
+            (if (and sig (getf sig :verified))
+                (format nil "verified (~A)" (getf sig :principal))
+                "unsigned (--unsigned)"))
+    (format stream "  ABI check:   ~A~%"
+            (if (getf plan :abi-compatible-p)
+                "compatible"
+                (format nil "INCOMPATIBLE (~{~A~^; ~})" (getf plan :abi-reasons))))
+    (when (and (stringp (getf plan :description)) (plusp (length (getf plan :description))))
+      (format stream "  Description: ~A~%" (getf plan :description)))))
 
 (defun %ctl-print-generations-table (gens stream)
   (if (null gens)
@@ -2237,7 +2427,57 @@ output to STREAM. Returns (values structured-result exit-code)."
                               (%ctl-str (os-generation-slot gen))
                               (os-generation-id gen)
                               (%ctl-str (os-generation-status gen))
-                              (if (os-generation-active-p gen) "yes" "no"))))))))
+                              (if (os-generation-active-p gen) "yes" "no"))))))
+           (:remote-list
+            (let ((provider (resolve-registry-provider
+                             (getf parsed-opts :registry)
+                             :config-path (getf parsed-opts :registries-config))))
+              (multiple-value-bind (entries)
+                  (list-remote-generations
+                   provider
+                   :slot (getf parsed-opts :slot)
+                   :arch (getf parsed-opts :arch)
+                   :channel (getf parsed-opts :channel)
+                   :require-signature (getf parsed-opts :require-signature))
+                (emit entries (lambda () (%ctl-print-remote-generations-table entries stream))))))
+           (:pull
+            (let* ((slot (getf parsed-opts :slot))
+                   (arch (or (getf parsed-opts :arch) (detect-host-arch)))
+                   (channel (or (getf parsed-opts :channel)
+                                (default-registry-channel slot arch)))
+                   (provider (resolve-registry-provider
+                              (getf parsed-opts :registry)
+                              :config-path (getf parsed-opts :registries-config)))
+                   (plan (plan-generation-pull
+                          provider
+                          :channel channel
+                          :gen-id (getf parsed-opts :id)
+                          :require-signature (getf parsed-opts :require-signature)
+                          :allow-abi-mismatch (getf parsed-opts :allow-abi-mismatch))))
+              (if (getf parsed-opts :plan-only)
+                  (emit plan (lambda () (%ctl-print-pull-plan plan stream)))
+                  (let* ((tmp-dir (%reg-make-temp-dir "lilac-ctl-pull"))
+                         (dest (format nil "~A/~A.tar.zst" tmp-dir (getf plan :id))))
+                    (unwind-protect
+                         (progn
+                           (fetch-verified-generation-bundle provider plan dest)
+                           (let ((gen (install-os-generation-bundle
+                                       backend
+                                       slot
+                                       dest
+                                       :id (getf plan :id)
+                                       :activate-p (getf parsed-opts :activate-p)
+                                       :trial-p (getf parsed-opts :trial-p))))
+                             (emit gen
+                                   (lambda ()
+                                     (format stream "Pulled ~A/~A -> installed ~A/~A (status: ~A, active: ~A)~%"
+                                             (getf plan :registry)
+                                             (getf plan :channel)
+                                             (%ctl-str (os-generation-slot gen))
+                                             (os-generation-id gen)
+                                             (%ctl-str (os-generation-status gen))
+                                             (if (os-generation-active-p gen) "yes" "no"))))))
+                      (%reg-remove-tree tmp-dir))))))))
 
         (:os
          (ecase sub
@@ -2685,6 +2925,17 @@ output to STREAM. Returns (values structured-result exit-code)."
                                        :type (os-error-type c)
                                        :message (os-error-message c)
                                        :restarts (os-error-restarts c)))
+                    *error-output*)
+                   (format *error-output* "lilac-ctl: ~A~%" c))
+               (finish-output *error-output*)
+               (sb-ext:exit :code 1))
+             (registry-error (c)
+               (if sexp
+                   (%ctl-write-sexp
+                    (list :ok nil
+                          :error (list :type :registry-error
+                                       :stage (registry-error-stage c)
+                                       :message (registry-error-message c)))
                     *error-output*)
                    (format *error-output* "lilac-ctl: ~A~%" c))
                (finish-output *error-output*)

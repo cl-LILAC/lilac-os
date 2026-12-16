@@ -410,6 +410,8 @@
    #:render-desktop-build-plan
    #:install-generation-bundle-archive
    #:build-desktop-generation
+   #:build-and-push-desktop-generation
+   #:parse-build-cli-args
    #:lilac-build-cli-main
    ;; Signed generation registry & pluggable transport providers (ADR-013)
    #:*default-registries-config-path*
@@ -419,6 +421,11 @@
    #:registry-error-stage
    #:registry-error-message
    #:default-registries-config
+   #:default-registry-channel
+   #:host-abi-requires
+   #:resolve-registries-config-path
+   #:resolve-registry-provider
+   #:list-remote-generations
    #:parse-ssh-registry-url
    #:validate-registries-config
    #:read-registries-config-string
