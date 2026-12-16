@@ -63,7 +63,10 @@ image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/bin/
 image/hardware/mkosi.extra/etc/skel/.config/generix/plugins/lilac-os-bridge/plugin.lisp
 image/hardware/mkosi.extra/etc/skel/.config/generix/plugins/personal-generix-config/
 image/hardware/mkosi.extra/etc/skel/.config/generix/config.lisp
+image/hardware/mkosi.extra/etc/skel/.config/nyxt/
 image/hardware/mkosi.extra/usr/local/share/fonts/generix-font/
+image/hardware/mkosi.extra/opt/nyxt/
+image/hardware/mkosi.extra/usr/local/bin/nyxt
 *.fasl
 *.core
 *.raw

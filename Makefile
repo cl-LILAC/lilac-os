@@ -9,6 +9,9 @@ SIDE2_BIN    ?= $(HOME)/Repos/side2/dist/side2d
 SAMEBOY_LIB  ?= $(HOME)/Repos/SameBoy/build/lib/libsameboy.so
 PERSONAL_GENERIX_DIR    ?= $(HOME)/Repos/personal-generix-config
 PERSONAL_GENERIX_CONFIG ?= $(HOME)/.config/generix/config.lisp
+NYXT_VERSION            ?= 5.2.0
+NYXT_APPIMAGE           ?= $(HOME)/Downloads/Nyxt-$(NYXT_VERSION)-x86_64.AppImage
+NYXT_CONFIG_DIR         ?= $(HOME)/.config/nyxt
 AUTH_BIN     := build/lilac-auth
 LOGD_BIN     := build/lilac-logd
 HOSTD_BIN    := build/lilac-hostd
@@ -248,6 +251,27 @@ stage-hardware: build-bins build-glish build-initrd build-generix-core
 		mkdir -p image/hardware/mkosi.extra/usr/local/share/fonts/generix-font; \
 		cp -a "$(GENERIX_FONT_DIR)/dist/TTF/"*.ttf image/hardware/mkosi.extra/usr/local/share/fonts/generix-font/; \
 	fi
+	rm -rf image/hardware/mkosi.extra/opt/nyxt \
+		image/hardware/mkosi.extra/usr/local/bin/nyxt \
+		image/hardware/mkosi.extra/etc/skel/.config/nyxt
+	if [ -x "$(NYXT_APPIMAGE)" ]; then \
+		tmpdir=$$(mktemp -d); \
+		(cd "$$tmpdir" && "$(NYXT_APPIMAGE)" --appimage-extract >/dev/null); \
+		mkdir -p image/hardware/mkosi.extra/opt; \
+		mv "$$tmpdir/squashfs-root" image/hardware/mkosi.extra/opt/nyxt; \
+		chmod -R a+rX image/hardware/mkosi.extra/opt/nyxt; \
+		rm -rf "$$tmpdir"; \
+		mkdir -p image/hardware/mkosi.extra/usr/local/bin; \
+		printf '#!/bin/sh\nexec /opt/nyxt/AppRun "$$@"\n' > image/hardware/mkosi.extra/usr/local/bin/nyxt; \
+		chmod 0755 image/hardware/mkosi.extra/usr/local/bin/nyxt; \
+	fi
+	if [ -d "$(NYXT_CONFIG_DIR)" ]; then \
+		for f in config.lisp auto-config.5.lisp generix.lisp; do \
+			if [ -f "$(NYXT_CONFIG_DIR)/$$f" ]; then \
+				install -Dm644 "$(NYXT_CONFIG_DIR)/$$f" "image/hardware/mkosi.extra/etc/skel/.config/nyxt/$$f"; \
+			fi; \
+		done; \
+	fi
 	rm -rf image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/build \
 		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/lisp \
 		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/apps \
@@ -369,5 +393,8 @@ clean:
 		image/hardware/mkosi.extra/etc/skel/.config/generix/plugins/lilac-os-bridge/plugin.lisp \
 		image/hardware/mkosi.extra/etc/skel/.config/generix/plugins/personal-generix-config \
 		image/hardware/mkosi.extra/etc/skel/.config/generix/config.lisp \
+		image/hardware/mkosi.extra/etc/skel/.config/nyxt \
 		image/hardware/mkosi.extra/usr/local/share/fonts/generix-font \
+		image/hardware/mkosi.extra/opt/nyxt \
+		image/hardware/mkosi.extra/usr/local/bin/nyxt \
 		image/hardware/mkosi.extra/opt/generix
