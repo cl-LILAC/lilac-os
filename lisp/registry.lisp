@@ -1235,6 +1235,81 @@ Returns (values index-text sig-text-or-nil). Signals REGISTRY-ERROR if index is 
                  :priority priority
                  :enabled-p enabled-p))
 
+(defun %reg-herbarium-post-sexp (provider endpoint payload stage)
+  (unless (typep provider 'herbarium-registry-provider)
+    (%reg-error stage "Operation ~A requires a :herbarium registry provider (got ~S)"
+                endpoint (registry-kind provider)))
+  (let* ((url (format nil "~A~A" (registry-base-url provider) endpoint))
+         (text (with-standard-io-syntax
+                 (let ((*print-case* :downcase)
+                       (*print-pretty* nil)
+                       (*print-readably* nil))
+                   (format nil "~S~%" payload))))
+         (tmp-dir (%reg-make-temp-dir "lilac-herb-post"))
+         (body-file (format nil "~A/body.sexp" tmp-dir)))
+    (unwind-protect
+         (%reg-with-curl-auth-args
+          provider
+          (lambda (auth-args)
+            (%reg-write-file-atomic body-file text :mode #o600)
+            (multiple-value-bind (rc out)
+                (%reg-run "curl"
+                          (append auth-args
+                                  (list "-fsSL" "-X" "POST"
+                                        "-H" "Content-Type: application/x-sexp"
+                                        "--data-binary" (format nil "@~A" body-file)
+                                        "--" url))
+                          :check t :stage stage)
+              (declare (ignore rc))
+              (let ((resp (%reg-read-pure-data-string out stage)))
+                (unless (getf resp :ok)
+                  (%reg-error stage "Herbarium ~A rejected: ~S" endpoint resp))
+                resp))))
+      (%reg-remove-tree tmp-dir))))
+
+(defun herbarium-list-channels (provider)
+  "Fetch compact channel summary from a :herbarium provider via GET /v1/channels."
+  (unless (typep provider 'herbarium-registry-provider)
+    (%reg-error :fetch "herbarium-list-channels requires a :herbarium registry provider"))
+  (let ((url (format nil "~A/v1/channels" (registry-base-url provider))))
+    (%reg-with-curl-auth-args
+     provider
+     (lambda (auth-args)
+       (multiple-value-bind (rc out)
+           (%reg-run "curl" (append auth-args (list "-fsSL" "--" url)) :check t :stage :fetch)
+         (declare (ignore rc))
+         (let ((resp (%reg-read-pure-data-string out :fetch)))
+           (unless (getf resp :ok)
+             (%reg-error :fetch "Herbarium /v1/channels failed: ~S" resp))
+           resp))))))
+
+(defun promote-remote-generation (provider &key from-channel to-channel gen-id (set-latest t))
+  "Promote GEN-ID (or source :latest) from FROM-CHANNEL to TO-CHANNEL on a :herbarium server."
+  (unless (and (%reg-safe-token-p from-channel :allow-slash t)
+               (%reg-safe-token-p to-channel :allow-slash t))
+    (%reg-error :promote "Invalid source or target channel name"))
+  (when (and gen-id (not (%slug-p gen-id)))
+    (%reg-error :promote "Invalid generation ID: ~S" gen-id))
+  (%reg-herbarium-post-sexp
+   provider "/v1/promote"
+   (append (list :from-channel from-channel
+                 :to-channel to-channel
+                 :set-latest (and set-latest t))
+           (when gen-id (list :id gen-id)))
+   :promote))
+
+(defun gc-remote-registry (provider &key keep-per-channel (grace-seconds 300) (dry-run t))
+  "Run mark-and-sweep GC on a :herbarium server (dry-run T by default)."
+  (when (and keep-per-channel (not (and (integerp keep-per-channel) (plusp keep-per-channel))))
+    (%reg-error :gc ":keep-per-channel must be a positive integer"))
+  (unless (and (integerp grace-seconds) (>= grace-seconds 0))
+    (%reg-error :gc ":grace-seconds must be a non-negative integer"))
+  (%reg-herbarium-post-sexp
+   provider "/v1/gc"
+   (append (list :grace-seconds grace-seconds :dry-run (and dry-run t))
+           (when keep-per-channel (list :keep-per-channel keep-per-channel)))
+   :gc))
+
 ;;; --- Provider factory & config loader ---
 
 (defun make-registry-provider-from-spec (spec)

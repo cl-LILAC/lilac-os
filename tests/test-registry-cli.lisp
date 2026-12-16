@@ -111,6 +111,23 @@
                   (eq (getf (parse-ctl-args '("gen" "pull" "desktop" "--arch" "mips64")) :command) :error))
            (check "default-registry-channel formats slot/arch"
                   (string= (default-registry-channel :desktop :aarch64) "desktop/aarch64"))
+           (let ((p3 (parse-ctl-args '("gen" "promote" "desktop/x86_64/staging" "desktop/x86_64" "--id" "gen-003" "--no-latest" "--sexp")))
+                 (p4 (parse-ctl-args '("gen" "gc" "--registry" "herbarium" "--keep" "5" "--grace" "0" "--apply"))))
+             (check "parse-ctl-args parses gen promote"
+                    (and (eq (getf p3 :command) :gen)
+                         (eq (getf p3 :subcommand) :promote)
+                         (string= (getf p3 :from-channel) "desktop/x86_64/staging")
+                         (string= (getf p3 :to-channel) "desktop/x86_64")
+                         (string= (getf p3 :id) "gen-003")
+                         (null (getf p3 :set-latest))
+                         (getf p3 :sexp)))
+             (check "parse-ctl-args parses gen gc (dry-run default vs --apply)"
+                    (and (eq (getf p4 :command) :gen)
+                         (eq (getf p4 :subcommand) :gc)
+                         (= (getf p4 :keep) 5)
+                         (= (getf p4 :grace) 0)
+                         (null (getf p4 :dry-run))
+                         (getf (parse-ctl-args '("gen" "gc")) :dry-run))))
 
            ;; 2. Setup mock Generix repo + real Ed25519 key + registries.sexp
            (%write-file (format nil "~A/generix.asd" mock-generix) "(defsystem \"generix\")\n")

@@ -474,6 +474,9 @@
    #:make-http-registry-provider
    #:herbarium-registry-provider
    #:make-herbarium-registry-provider
+   #:herbarium-list-channels
+   #:promote-remote-generation
+   #:gc-remote-registry
    #:make-registry-provider-from-spec
    #:load-registry-providers
    #:publish-generation-to-registry

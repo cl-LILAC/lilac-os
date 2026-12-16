@@ -12,6 +12,7 @@ PERSONAL_GENERIX_CONFIG ?= $(HOME)/.config/generix/config.lisp
 NYXT_VERSION            ?= 5.2.0
 NYXT_APPIMAGE           ?= $(HOME)/Downloads/Nyxt-$(NYXT_VERSION)-x86_64.AppImage
 NYXT_CONFIG_DIR         ?= $(HOME)/.config/nyxt
+HERBARIUM_CA_CERT       ?= $(HOME)/.config/lilac/watson-lan-caddy-ca.crt
 AUTH_BIN     := build/lilac-auth
 LOGD_BIN     := build/lilac-logd
 HOSTD_BIN    := build/lilac-hostd
@@ -233,6 +234,9 @@ stage-hardware: build-bins build-glish build-initrd build-generix-core
 	install -Dm755 $(BUILD_BIN) image/hardware/mkosi.extra/usr/local/bin/lilac-build
 	install -Dm755 scripts/lilac-sync-kernel image/hardware/mkosi.extra/usr/local/bin/lilac-sync-kernel
 	install -Dm755 scripts/lilac-pre-upgrade-snapshot image/hardware/mkosi.extra/usr/local/bin/lilac-pre-upgrade-snapshot
+	if [ -f "$(HERBARIUM_CA_CERT)" ]; then \
+		install -Dm644 "$(HERBARIUM_CA_CERT)" image/hardware/mkosi.extra/etc/lilac/watson-lan-caddy-ca.crt; \
+	fi
 	if [ -x "$(GLISH_DIR)/build/glish" ]; then \
 		install -Dm755 "$(GLISH_DIR)/build/glish" image/hardware/mkosi.extra/usr/local/bin/glish; \
 		install -Dm755 "$(GLISH_DIR)/build/libglish_spawn.so" image/hardware/mkosi.extra/usr/local/lib/libglish_spawn.so; \
@@ -380,6 +384,7 @@ clean:
 		image/hardware/mkosi.extra/usr/local/bin/lilac-build \
 		image/hardware/mkosi.extra/usr/local/bin/lilac-sync-kernel \
 		image/hardware/mkosi.extra/usr/local/bin/lilac-pre-upgrade-snapshot \
+		image/hardware/mkosi.extra/etc/lilac/watson-lan-caddy-ca.crt \
 		image/hardware/mkosi.extra/usr/local/bin/glish \
 		image/hardware/mkosi.extra/usr/local/lib/libglish_spawn.so \
 		image/hardware/mkosi.extra/usr/local/bin/side2d \

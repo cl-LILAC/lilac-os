@@ -464,8 +464,97 @@
                               :plan-only plan-only
                               :allow-abi-mismatch allow-abi
                               :require-signature require-sig)))))
+      (:promote
+       (let ((pos nil)
+             (id nil)
+             (registry nil)
+             (reg-cfg nil)
+             (set-latest t)
+             (sexp (getf base :sexp)))
+         (loop while tail do
+           (let ((tok (pop tail)))
+             (cond
+               ((string= tok "--sexp") (setf sexp t))
+               ((string= tok "--no-latest") (setf set-latest nil))
+               ((string= tok "--id")
+                (unless tail
+                  (return-from %ctl-parse-gen (%ctl-parse-error base "Missing value after --id")))
+                (setf id (pop tail)))
+               ((string= tok "--registry")
+                (unless tail
+                  (return-from %ctl-parse-gen (%ctl-parse-error base "Missing value after --registry")))
+                (setf registry (pop tail)))
+               ((string= tok "--registries-config")
+                (unless tail
+                  (return-from %ctl-parse-gen (%ctl-parse-error base "Missing value after --registries-config")))
+                (setf reg-cfg (pop tail)))
+               ((and (> (length tok) 0) (char= (char tok 0) #\-))
+                (return-from %ctl-parse-gen (%ctl-parse-error base "Unknown gen promote option ~S" tok)))
+               (t (push tok pos)))))
+         (setf pos (nreverse pos))
+         (unless (= (length pos) 2)
+           (return-from %ctl-parse-gen
+             (%ctl-parse-error base "Usage: gen promote <from-channel> <to-channel> [--id ID] [--registry NAME] [--no-latest]")))
+         (let ((opts (copy-list base)))
+           (setf (getf opts :sexp) sexp)
+           (append opts (list :command :gen
+                              :subcommand :promote
+                              :from-channel (first pos)
+                              :to-channel (second pos)
+                              :id id
+                              :registry registry
+                              :registries-config reg-cfg
+                              :set-latest set-latest)))))
+      (:gc
+       (let ((registry nil)
+             (reg-cfg nil)
+             (keep nil)
+             (grace 300)
+             (dry-run t)
+             (sexp (getf base :sexp)))
+         (loop while tail do
+           (let ((tok (pop tail)))
+             (cond
+               ((string= tok "--sexp") (setf sexp t))
+               ((string= tok "--apply") (setf dry-run nil))
+               ((string= tok "--dry-run") (setf dry-run t))
+               ((string= tok "--registry")
+                (unless tail
+                  (return-from %ctl-parse-gen (%ctl-parse-error base "Missing value after --registry")))
+                (setf registry (pop tail)))
+               ((string= tok "--registries-config")
+                (unless tail
+                  (return-from %ctl-parse-gen (%ctl-parse-error base "Missing value after --registries-config")))
+                (setf reg-cfg (pop tail)))
+               ((string= tok "--keep")
+                (unless tail
+                  (return-from %ctl-parse-gen (%ctl-parse-error base "Missing value after --keep")))
+                (let* ((raw (pop tail))
+                       (val (%ctl-parse-int raw :min 1)))
+                  (unless val
+                    (return-from %ctl-parse-gen (%ctl-parse-error base "Invalid --keep ~S" raw)))
+                  (setf keep val)))
+               ((string= tok "--grace")
+                (unless tail
+                  (return-from %ctl-parse-gen (%ctl-parse-error base "Missing value after --grace")))
+                (let* ((raw (pop tail))
+                       (val (%ctl-parse-int raw :min 0)))
+                  (unless val
+                    (return-from %ctl-parse-gen (%ctl-parse-error base "Invalid --grace ~S" raw)))
+                  (setf grace val)))
+               (t
+                (return-from %ctl-parse-gen (%ctl-parse-error base "Unknown gen gc option ~S" tok))))))
+         (let ((opts (copy-list base)))
+           (setf (getf opts :sexp) sexp)
+           (append opts (list :command :gen
+                              :subcommand :gc
+                              :registry registry
+                              :registries-config reg-cfg
+                              :keep keep
+                              :grace grace
+                              :dry-run dry-run)))))
       (otherwise
-       (%ctl-parse-error base "Unknown gen subcommand ~S (expected list, activate, rollback, confirm, install, remote-list, or pull)"
+       (%ctl-parse-error base "Unknown gen subcommand ~S (expected list, activate, rollback, confirm, install, remote-list, pull, promote, or gc)"
                          (first rest))))))
 
 (defun %ctl-parse-net (rest base)
@@ -1565,6 +1654,8 @@ Returns a plist describing global socket/format options and the parsed command."
   (format stream "  gen install <slot> <bundle.tar.zst> [--id ID] [--activate] [--no-trial]~%")
   (format stream "  gen remote-list [slot] [--registry NAME|URL] [--channel CH] [--arch ARCH] [--unsigned]~%")
   (format stream "  gen pull <slot> [--id ID] [--registry NAME|URL] [--channel CH] [--activate] [--no-trial] [--plan]~%")
+  (format stream "  gen promote <from-channel> <to-channel> [--id ID] [--registry NAME] [--no-latest]~%")
+  (format stream "  gen gc [--registry NAME] [--keep N] [--grace SECS] [--apply]~%")
   (format stream "  os list~%")
   (format stream "  os create <id> [--description TEXT] [--pinned]~%")
   (format stream "  os activate <id> [--no-trial] [--max-boots N]~%")
@@ -2477,7 +2568,42 @@ output to STREAM. Returns (values structured-result exit-code)."
                                              (os-generation-id gen)
                                              (%ctl-str (os-generation-status gen))
                                              (if (os-generation-active-p gen) "yes" "no"))))))
-                      (%reg-remove-tree tmp-dir))))))))
+                      (%reg-remove-tree tmp-dir))))))
+           (:promote
+            (let* ((provider (resolve-registry-provider
+                              (getf parsed-opts :registry)
+                              :config-path (getf parsed-opts :registries-config)))
+                   (res (promote-remote-generation
+                         provider
+                         :from-channel (getf parsed-opts :from-channel)
+                         :to-channel (getf parsed-opts :to-channel)
+                         :gen-id (getf parsed-opts :id)
+                         :set-latest (getf parsed-opts :set-latest))))
+              (emit res
+                    (lambda ()
+                      (format stream "Promoted ~A: ~A -> ~A~:[ (unsigned)~; (Ed25519-signed)~]~%"
+                              (getf res :id)
+                              (getf res :from-channel)
+                              (getf res :to-channel)
+                              (getf res :signed-p))))))
+           (:gc
+            (let* ((provider (resolve-registry-provider
+                              (getf parsed-opts :registry)
+                              :config-path (getf parsed-opts :registries-config)))
+                   (res (gc-remote-registry
+                         provider
+                         :keep-per-channel (getf parsed-opts :keep)
+                         :grace-seconds (getf parsed-opts :grace)
+                         :dry-run (getf parsed-opts :dry-run))))
+              (emit res
+                    (lambda ()
+                      (format stream "Herbarium GC (~A): trimmed ~D entries, kept ~D blobs, ~A ~D blobs (~A)~%"
+                              (if (getf res :dry-run) "dry-run" "applied")
+                              (or (getf res :trimmed-entries) 0)
+                              (or (getf res :kept-blobs) 0)
+                              (if (getf res :dry-run) "would delete" "deleted")
+                              (or (getf res :deleted-count) 0)
+                              (%ctl-format-bytes (or (getf res :reclaimed-bytes) 0)))))))))
 
         (:os
          (ecase sub

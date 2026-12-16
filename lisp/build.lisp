@@ -319,7 +319,7 @@ and build steps. Returns a pure-data plan plist suitable for CLI or GUI preview.
       (list :spec norm
             :slot slot
             :id id
-            :arch #+arm64 :aarch64 #-arm64 :x86-64
+            :arch #+arm64 :aarch64 #-arm64 :x86_64
             :generix-dir gdir
             :lilac-os-dir ldir
             :shims found-shims
@@ -459,7 +459,7 @@ or ACTIVATE-P (supporting TRIAL-P probation). Returns the resulting OS-GENERATIO
                                       :self-contained t
                                       :working-dir final-dir
                                       :arch (or (and (listp manifest) (getf manifest :arch))
-                                                #+arm64 :aarch64 #-arm64 :x86-64)
+                                                #+arm64 :aarch64 #-arm64 :x86_64)
                                       :git-revs (and (listp manifest) (getf manifest :git-revs))
                                       :shims (and (listp manifest) (getf manifest :shims))
                                       :has-side2-p (and (%build-file-p (format nil "~A/bin/side2d" extracted)) t)
@@ -639,7 +639,9 @@ Returns a pure-data result plist suitable for CLI --sexp or Generix GUI callers.
                    (%emit-build-progress on-progress :dump-core step total-steps :running
                                          (format nil "Dumping generix-desktop SBCL core for ~A" id))
                    (%build-run "sbcl"
-                               (list "--dynamic-space-size" "512"
+                               (list "--dynamic-space-size"
+                                     (let ((mb (sb-ext:posix-getenv "LILAC_BUILD_HEAP_MB")))
+                                       (if (and mb (plusp (length mb))) mb "512"))
                                      "--noinform" "--non-interactive"
                                      "--load" (format nil "~A/scripts/build-generix-core.lisp" ldir))
                                :directory ldir
