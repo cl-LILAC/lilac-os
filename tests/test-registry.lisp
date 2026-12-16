@@ -333,32 +333,42 @@
                           (and (= (length all-providers) 3)
                                (string= (registry-name (first all-providers)) "disabled-reg"))))
 
-                 ;; 8. Herbarium provider config, :token-file, and :token-env
-                 (let ((tok-file (format nil "~A/herb.token" tmp)))
+                 ;; 8. Herbarium provider config, :token-file, :token-env, and :ca-cert
+                 (let ((tok-file (format nil "~A/herb.token" tmp))
+                       (ca-file (format nil "~A/ca.crt" tmp)))
                    (%write-text tok-file (format nil "secret-herbarium-token-xyz~%"))
+                   (%write-text ca-file "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n")
                    (let* ((hspec (list :name "herb"
                                        :kind :herbarium
-                                       :url "http://192.168.1.120:8740/"
+                                       :url "https://herb.watson.lan/"
                                        :trusted-keys (list trusted-pub)
                                        :token-file tok-file
+                                       :ca-cert ca-file
                                        :priority 5
                                        :enabled t))
                           (hp (make-registry-provider-from-spec hspec)))
-                     (check "make-registry-provider-from-spec builds herbarium-registry-provider"
+                     (check "make-registry-provider-from-spec builds herbarium-registry-provider with :ca-cert"
                             (and (typep hp 'herbarium-registry-provider)
                                  (eq (registry-kind hp) :herbarium)
-                                 (string= (registry-base-url hp) "http://192.168.1.120:8740")
-                                 (string= (registry-token-file hp) tok-file)))
+                                 (string= (registry-base-url hp) "https://herb.watson.lan")
+                                 (string= (registry-token-file hp) tok-file)
+                                 (string= (registry-ca-cert hp) ca-file)))
                      (check "herbarium provider resolves token from :token-file"
                             (string= (cl-lblm::%reg-resolve-auth-token hp)
                                      "secret-herbarium-token-xyz")))
-                   (check "reject :token-file with path traversal"
-                          (signals-stage :config
-                                         (make-registry-provider-from-spec
-                                          (list :name "bad" :kind :herbarium
-                                                :url "http://127.0.0.1:8740"
-                                                :trusted-keys (list trusted-pub)
-                                                :token-file "../secret")))))))))
+                   (check "reject :token-file or :ca-cert with path traversal"
+                          (and (signals-stage :config
+                                              (make-registry-provider-from-spec
+                                               (list :name "bad" :kind :herbarium
+                                                     :url "https://herb.watson.lan"
+                                                     :trusted-keys (list trusted-pub)
+                                                     :token-file "../secret")))
+                               (signals-stage :config
+                                              (make-registry-provider-from-spec
+                                               (list :name "bad2" :kind :herbarium
+                                                     :url "https://herb.watson.lan"
+                                                     :trusted-keys (list trusted-pub)
+                                                     :ca-cert "../ca.crt"))))))))))
       (ignore-errors
         (sb-ext:run-program "/usr/bin/rm" (list "-rf" tmp) :wait t))))
   (format t "~&Registry tests complete: ~D passed, ~D failed.~%" *pass* *fail*)

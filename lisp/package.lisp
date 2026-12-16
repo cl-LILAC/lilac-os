@@ -470,6 +470,7 @@
    #:registry-base-url
    #:registry-token-file
    #:registry-token-env
+   #:registry-ca-cert
    #:make-http-registry-provider
    #:herbarium-registry-provider
    #:make-herbarium-registry-provider

@@ -357,7 +357,7 @@ Signals REGISTRY-ERROR on malformed URLs or unsafe characters."
 
 (defun %reg-validate-registry-entry (entry)
   (%reg-check-known-keys entry
-                         '(:name :kind :url :trusted-keys :priority :enabled :token-file :token-env)
+                         '(:name :kind :url :trusted-keys :priority :enabled :token-file :token-env :ca-cert)
                          :config "registry entry")
   (let ((name (getf entry :name))
         (kind (getf entry :kind))
@@ -366,7 +366,8 @@ Signals REGISTRY-ERROR on malformed URLs or unsafe characters."
         (priority (if (%reg-plist-has-key-p entry :priority) (getf entry :priority) 100))
         (enabled (if (%reg-plist-has-key-p entry :enabled) (getf entry :enabled) t))
         (token-file (getf entry :token-file))
-        (token-env (getf entry :token-env)))
+        (token-env (getf entry :token-env))
+        (ca-cert (getf entry :ca-cert)))
     (unless (%reg-safe-token-p name)
       (%reg-error :config "Invalid registry :name ~S" name))
     (unless (member kind '(:local-dir :ssh :http :herbarium) :test #'eq)
@@ -398,6 +399,9 @@ Signals REGISTRY-ERROR on malformed URLs or unsafe characters."
       (unless (and (stringp token-env) (plusp (length token-env))
                    (every (lambda (ch) (or (alphanumericp ch) (char= ch #\_))) token-env))
         (%reg-error :config "Registry ~A :token-env must be a valid env var name" name)))
+    (when ca-cert
+      (unless (and (stringp ca-cert) (plusp (length ca-cert)) (not (search ".." ca-cert)))
+        (%reg-error :config "Registry ~A :ca-cert must be a safe path string" name)))
     (append (list :name name
                   :kind kind
                   :url url
@@ -405,7 +409,8 @@ Signals REGISTRY-ERROR on malformed URLs or unsafe characters."
                   :priority priority
                   :enabled enabled)
             (when token-file (list :token-file token-file))
-            (when token-env (list :token-env token-env)))))
+            (when token-env (list :token-env token-env))
+            (when ca-cert (list :ca-cert ca-cert)))))
 
 (defun validate-registries-config (spec)
   "Validate and normalize a registries.sexp pure-data plist."
@@ -1100,11 +1105,12 @@ Returns (values index-text sig-text-or-nil). Signals REGISTRY-ERROR if index is 
 (defclass http-registry-provider (generation-registry-provider)
   ((base-url   :initarg :base-url   :reader registry-base-url)
    (token-file :initarg :token-file :reader registry-token-file :initform nil)
-   (token-env  :initarg :token-env  :reader registry-token-env  :initform nil))
+   (token-env  :initarg :token-env  :reader registry-token-env  :initform nil)
+   (ca-cert    :initarg :ca-cert    :reader registry-ca-cert    :initform nil))
   (:default-initargs :kind :http))
 
 (defun make-http-registry-provider (&key (name "http") url trusted-keys (priority 100) (enabled-p t)
-                                         token-file token-env)
+                                         token-file token-env ca-cert)
   (unless (and (stringp url)
                (or (and (>= (length url) 7) (string= url "http://" :end1 7))
                    (and (>= (length url) 8) (string= url "https://" :end1 8))))
@@ -1116,6 +1122,7 @@ Returns (values index-text sig-text-or-nil). Signals REGISTRY-ERROR if index is 
                  :base-url (string-right-trim "/" url)
                  :token-file token-file
                  :token-env token-env
+                 :ca-cert ca-cert
                  :trusted-keys trusted-keys
                  :priority priority
                  :enabled-p enabled-p))
@@ -1143,10 +1150,17 @@ Returns (values index-text sig-text-or-nil). Signals REGISTRY-ERROR if index is 
       (t nil))))
 
 (defun %reg-with-curl-auth-args (provider fn)
-  "Invoke FN with extra curl argv containing a 0600 temp -K config file when a bearer token is present."
-  (let ((tok (%reg-resolve-auth-token provider)))
+  "Invoke FN with extra curl argv containing --cacert (when configured) and a 0600 temp -K config file when a bearer token is present."
+  (let* ((tok (%reg-resolve-auth-token provider))
+         (ca-raw (registry-ca-cert provider))
+         (ca-path (when ca-raw (%reg-expand-home ca-raw)))
+         (ca-args (when ca-path
+                    (unless (%build-file-p ca-path)
+                      (%reg-error :config "Registry ~A :ca-cert file not found: ~A"
+                                  (registry-name provider) ca-path))
+                    (list "--cacert" ca-path))))
     (if (null tok)
-        (funcall fn nil)
+        (funcall fn ca-args)
         (progn
           (when (or (find #\" tok) (find #\Newline tok) (find #\Return tok))
             (%reg-error :auth "Invalid character in bearer token for registry ~A" (registry-name provider)))
@@ -1157,7 +1171,7 @@ Returns (values index-text sig-text-or-nil). Signals REGISTRY-ERROR if index is 
                    (%reg-write-file-atomic cfg-file
                                            (format nil "header = \"Authorization: Bearer ~A\"~%" tok)
                                            :mode #o600)
-                   (funcall fn (list "-K" cfg-file)))
+                   (funcall fn (append ca-args (list "-K" cfg-file))))
               (%reg-remove-tree tmp-dir)))))))
 
 (defmethod registry-fetch-index ((provider http-registry-provider))
@@ -1204,7 +1218,7 @@ Returns (values index-text sig-text-or-nil). Signals REGISTRY-ERROR if index is 
   (:default-initargs :kind :herbarium))
 
 (defun make-herbarium-registry-provider (&key (name "herbarium") url trusted-keys (priority 100)
-                                              (enabled-p t) token-file token-env)
+                                              (enabled-p t) token-file token-env ca-cert)
   (unless (and (stringp url)
                (or (and (>= (length url) 7) (string= url "http://" :end1 7))
                    (and (>= (length url) 8) (string= url "https://" :end1 8))))
@@ -1216,6 +1230,7 @@ Returns (values index-text sig-text-or-nil). Signals REGISTRY-ERROR if index is 
                  :base-url (string-right-trim "/" url)
                  :token-file token-file
                  :token-env token-env
+                 :ca-cert ca-cert
                  :trusted-keys trusted-keys
                  :priority priority
                  :enabled-p enabled-p))
@@ -1232,7 +1247,8 @@ Returns (values index-text sig-text-or-nil). Signals REGISTRY-ERROR if index is 
          (prio (getf norm :priority))
          (en (getf norm :enabled))
          (tfile (getf norm :token-file))
-         (tenv (getf norm :token-env)))
+         (tenv (getf norm :token-env))
+         (cacert (getf norm :ca-cert)))
     (ecase kind
       (:local-dir
        (make-local-dir-registry-provider :name name :root-dir url
@@ -1243,11 +1259,11 @@ Returns (values index-text sig-text-or-nil). Signals REGISTRY-ERROR if index is 
       (:http
        (make-http-registry-provider :name name :url url
                                     :trusted-keys keys :priority prio :enabled-p en
-                                    :token-file tfile :token-env tenv))
+                                    :token-file tfile :token-env tenv :ca-cert cacert))
       (:herbarium
        (make-herbarium-registry-provider :name name :url url
                                          :trusted-keys keys :priority prio :enabled-p en
-                                         :token-file tfile :token-env tenv)))))
+                                         :token-file tfile :token-env tenv :ca-cert cacert)))))
 
 (defun load-registry-providers (&key (path *default-registries-config-path*) (include-disabled nil))
   "Load configured registry providers from PATH, sorted by ascending priority."
