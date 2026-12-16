@@ -48,6 +48,7 @@
 
 (:name :iwd
  :command ("/bin/sh" "-c" "mkdir -p /var/lib/iwd && chmod 0700 /var/lib/iwd && exec /usr/lib/iwd/iwd")
+ :env ("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
  :dependencies (:dbus :udev-trigger)
  :wants (:lilac-logd)
  :readiness :immediate
