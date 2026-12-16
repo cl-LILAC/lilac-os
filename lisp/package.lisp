@@ -411,6 +411,62 @@
    #:install-generation-bundle-archive
    #:build-desktop-generation
    #:lilac-build-cli-main
+   ;; Signed generation registry & pluggable transport providers (ADR-013)
+   #:*default-registries-config-path*
+   #:*registry-signature-namespace*
+   #:*registry-allowed-arches*
+   #:registry-error
+   #:registry-error-stage
+   #:registry-error-message
+   #:default-registries-config
+   #:parse-ssh-registry-url
+   #:validate-registries-config
+   #:read-registries-config-string
+   #:read-registries-config
+   #:empty-registry-index
+   #:validate-registry-index
+   #:read-registry-index-string
+   #:read-registry-index
+   #:render-registry-index-string
+   #:write-registry-index
+   #:registry-index-find-channel
+   #:registry-index-find-entry
+   #:registry-index-upsert-entry
+   #:compute-file-sha256
+   #:verify-file-sha256
+   #:sign-registry-index-file
+   #:verify-registry-index-signature
+   #:version>=
+   #:detect-host-arch
+   #:detect-host-abi
+   #:check-generation-abi
+   #:generation-registry-provider
+   #:registry-name
+   #:registry-kind
+   #:registry-url
+   #:registry-trusted-keys
+   #:registry-priority
+   #:registry-enabled-p
+   #:registry-fetch-index
+   #:registry-fetch-blob
+   #:registry-publish-bundle
+   #:local-dir-registry-provider
+   #:registry-root-dir
+   #:make-local-dir-registry-provider
+   #:ssh-registry-provider
+   #:registry-ssh-user
+   #:registry-ssh-host
+   #:registry-ssh-port
+   #:registry-remote-path
+   #:make-ssh-registry-provider
+   #:http-registry-provider
+   #:registry-base-url
+   #:make-http-registry-provider
+   #:make-registry-provider-from-spec
+   #:load-registry-providers
+   #:publish-generation-to-registry
+   #:plan-generation-pull
+   #:fetch-verified-generation-bundle
    ;; Declarative install-spec & persistent btrfs installer (lilac-install)
    #:install-spec-error
    #:install-error

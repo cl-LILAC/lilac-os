@@ -26,6 +26,7 @@
      (:file "policy")
      (:file "hostd-session")
      (:file "build")
+     (:file "registry")
      (:file "hostd")
      (:file "unit-import")
      (:file "ctl")
