@@ -32,6 +32,7 @@ test: build-auth
 	$(SBCL) --noinform --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-build.lisp
 	$(SBCL) --noinform --non-interactive --load tests/test-generix-bridge.lisp
 	./tests/test-sync-kernel.sh
+	./tests/test-pre-upgrade-snapshot.sh
 
 build-auth:
 	mkdir -p build
@@ -226,6 +227,7 @@ stage-hardware: build-bins build-glish build-initrd build-generix-core
 	install -Dm755 $(INSTALL_BIN) image/hardware/mkosi.extra/usr/local/bin/lilac-install
 	install -Dm755 $(BUILD_BIN) image/hardware/mkosi.extra/usr/local/bin/lilac-build
 	install -Dm755 scripts/lilac-sync-kernel image/hardware/mkosi.extra/usr/local/bin/lilac-sync-kernel
+	install -Dm755 scripts/lilac-pre-upgrade-snapshot image/hardware/mkosi.extra/usr/local/bin/lilac-pre-upgrade-snapshot
 	if [ -x "$(GLISH_DIR)/build/glish" ]; then \
 		install -Dm755 "$(GLISH_DIR)/build/glish" image/hardware/mkosi.extra/usr/local/bin/glish; \
 		install -Dm755 "$(GLISH_DIR)/build/libglish_spawn.so" image/hardware/mkosi.extra/usr/local/lib/libglish_spawn.so; \
@@ -369,6 +371,7 @@ clean:
 		image/hardware/mkosi.extra/usr/local/bin/lilac-install \
 		image/hardware/mkosi.extra/usr/local/bin/lilac-build \
 		image/hardware/mkosi.extra/usr/local/bin/lilac-sync-kernel \
+		image/hardware/mkosi.extra/usr/local/bin/lilac-pre-upgrade-snapshot \
 		image/hardware/mkosi.extra/usr/local/bin/glish \
 		image/hardware/mkosi.extra/usr/local/lib/libglish_spawn.so \
 		image/hardware/mkosi.extra/usr/local/bin/side2d \

@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Pre-transaction ALPM hook helper for LILAC OS (ADR-013 Slice 1).
+#
+# Automatically creates a bounded read-only Btrfs OS snapshot via `lilac-ctl os create`
+# before pacman installs, upgrades, or removes packages on persistent Btrfs installs,
+# then prunes old unpinned snapshots via `lilac-ctl os prune --keep N`.
+#
+# Safe no-op in non-Btrfs environments (live USB ext4), inside mkosi/install chroots
+# (where /run/lilac/hostd.sock is absent), or when LILAC_SKIP_PRE_SNAPSHOT=1.
+
+CTL_BIN="${LILAC_CTL_BIN:-/usr/local/bin/lilac-ctl}"
+HOSTD_SOCK="${LILAC_HOSTD_SOCK:-/run/lilac/hostd.sock}"
+CONF_FILE="${LILAC_PRE_SNAPSHOT_CONF:-/etc/lilac/pre-snapshot.conf}"
+KEEP="${LILAC_PRE_SNAPSHOT_KEEP:-8}"
+ROOT_FSTYPE=""
+SNAP_ID=""
+DRY_RUN=0
+STRICT=0
+READ_TARGETS=0
+
+usage() {
+  cat <<'EOF'
+Usage: lilac-pre-upgrade-snapshot [options]
+
+Options:
+  --ctl PATH           Path to lilac-ctl binary (default: /usr/local/bin/lilac-ctl)
+  --hostd-sock PATH    Path to lilac-hostd Unix socket (default: /run/lilac/hostd.sock)
+  --root-fstype TYPE   Override detected root filesystem type (for testing)
+  --keep N             Snapshots to retain after prune (default: 8, 0 disables prune)
+  --id SLUG            Explicit snapshot ID (default: pre-pacman-YYYYMMDD-HHMMSS)
+  --read-targets       Read affected package names from stdin (pacman NeedsTargets)
+  --dry-run            Print planned snapshot action without calling lilac-ctl
+  --strict             Exit non-zero if snapshot creation fails (default: warn & allow pacman)
+  -h, --help           Show this help
+EOF
+}
+
+# Optional operator overrides (/etc/lilac/pre-snapshot.conf: simple KEY=VALUE lines)
+if [[ -f "$CONF_FILE" ]]; then
+  while IFS='=' read -r k v; do
+    k="${k//[[:space:]]/}"
+    [[ -z "$k" || "$k" == \#* ]] && continue
+    v="${v%%#*}"
+    v="${v#"${v%%[![:space:]]*}"}"
+    v="${v%"${v##*[![:space:]]}"}"
+    case "$k" in
+      KEEP)   [[ "$v" =~ ^[0-9]+$ ]] && KEEP="$v" ;;
+      STRICT) [[ "$v" == "1" || "$v" == "true" ]] && STRICT=1 ;;
+      SKIP)   [[ "$v" == "1" || "$v" == "true" ]] && LILAC_SKIP_PRE_SNAPSHOT=1 ;;
+    esac
+  done < "$CONF_FILE"
+fi
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --ctl)          CTL_BIN="$2"; shift 2 ;;
+    --hostd-sock)   HOSTD_SOCK="$2"; shift 2 ;;
+    --root-fstype)  ROOT_FSTYPE="$2"; shift 2 ;;
+    --keep)         KEEP="$2"; shift 2 ;;
+    --id)           SNAP_ID="$2"; shift 2 ;;
+    --read-targets) READ_TARGETS=1; shift ;;
+    --dry-run)      DRY_RUN=1; shift ;;
+    --strict)       STRICT=1; shift ;;
+    -h|--help)      usage; exit 0 ;;
+    *)              echo "lilac-pre-upgrade-snapshot: unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+if [[ ! "$KEEP" =~ ^[0-9]+$ ]]; then
+  echo "lilac-pre-upgrade-snapshot: --keep must be a non-negative integer (got '$KEEP')" >&2
+  exit 2
+fi
+
+# Collect optional package targets from stdin when invoked by pacman NeedsTargets
+TARGETS=()
+if [[ "$READ_TARGETS" -eq 1 ]] && [[ ! -t 0 ]]; then
+  while IFS= read -r pkg; do
+    pkg="${pkg#"${pkg%%[![:space:]]*}"}"
+    pkg="${pkg%"${pkg##*[![:space:]]}"}"
+    [[ -n "$pkg" ]] && TARGETS+=("$pkg")
+  done
+fi
+
+if [[ "${LILAC_SKIP_PRE_SNAPSHOT:-0}" == "1" ]]; then
+  echo "[lilac-pre-upgrade-snapshot] Skipped (LILAC_SKIP_PRE_SNAPSHOT=1)."
+  exit 0
+fi
+
+# Guard 1: Require Btrfs root (skip cleanly on ext4 live USB or non-Btrfs test boxes)
+if [[ -z "$ROOT_FSTYPE" ]]; then
+  if command -v findmnt >/dev/null 2>&1; then
+    ROOT_FSTYPE="$(findmnt -n -o FSTYPE / 2>/dev/null || true)"
+  else
+    ROOT_FSTYPE="$(awk '$2 == "/" {print $3; exit}' /proc/mounts 2>/dev/null || true)"
+  fi
+fi
+if [[ "$ROOT_FSTYPE" != "btrfs" ]]; then
+  echo "[lilac-pre-upgrade-snapshot] Root is '${ROOT_FSTYPE:-unknown}' (not btrfs); skipping."
+  exit 0
+fi
+
+# Guard 2: Require live lilac-hostd socket (skip cleanly inside mkosi/install chroots)
+if [[ ! -S "$HOSTD_SOCK" && ! -e "$HOSTD_SOCK" ]]; then
+  echo "[lilac-pre-upgrade-snapshot] Host daemon socket $HOSTD_SOCK absent (chroot/offline); skipping."
+  exit 0
+fi
+
+# Guard 3: Require executable lilac-ctl
+if [[ ! -x "$CTL_BIN" ]]; then
+  echo "[lilac-pre-upgrade-snapshot] Warning: $CTL_BIN not executable; skipping." >&2
+  exit $([[ "$STRICT" -eq 1 ]] && echo 1 || echo 0)
+fi
+
+if [[ -z "$SNAP_ID" ]]; then
+  SNAP_ID="pre-pacman-$(date -u +%Y%m%d-%H%M%S)"
+fi
+
+# Build concise, safe snapshot description (cap to first 4 package names)
+DESC="Pre-pacman transaction snapshot"
+if [[ "${#TARGETS[@]}" -gt 0 ]]; then
+  total="${#TARGETS[@]}"
+  shown=""
+  limit=4
+  for ((i = 0; i < total && i < limit; i++)); do
+    if [[ -n "$shown" ]]; then
+      shown="${shown}, ${TARGETS[$i]}"
+    else
+      shown="${TARGETS[$i]}"
+    fi
+  done
+  if [[ "$total" -gt "$limit" ]]; then
+    shown="${shown} (+$((total - limit)) more)"
+  fi
+  DESC="Pre-pacman: ${shown}"
+fi
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[lilac-pre-upgrade-snapshot] dry-run: id=$SNAP_ID keep=$KEEP desc=\"$DESC\""
+  exit 0
+fi
+
+if ! "$CTL_BIN" os create "$SNAP_ID" --description "$DESC"; then
+  echo "[lilac-pre-upgrade-snapshot] Warning: failed to create snapshot '$SNAP_ID'." >&2
+  if [[ "$STRICT" -eq 1 ]]; then
+    exit 1
+  fi
+  exit 0
+fi
+
+if [[ "$KEEP" -gt 0 ]]; then
+  if ! "$CTL_BIN" os prune --keep "$KEEP"; then
+    echo "[lilac-pre-upgrade-snapshot] Warning: os prune --keep $KEEP returned non-zero (snapshot $SNAP_ID kept)." >&2
+  fi
+fi
+
+echo "[lilac-pre-upgrade-snapshot] Created $SNAP_ID ($DESC)"

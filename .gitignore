@@ -38,6 +38,7 @@ image/hardware/mkosi.extra/usr/local/bin/lilac-ctl
 image/hardware/mkosi.extra/usr/local/bin/lilac-install
 image/hardware/mkosi.extra/usr/local/bin/lilac-build
 image/hardware/mkosi.extra/usr/local/bin/lilac-sync-kernel
+image/hardware/mkosi.extra/usr/local/bin/lilac-pre-upgrade-snapshot
 image/hardware/mkosi.extra/usr/local/bin/glish
 image/hardware/mkosi.extra/usr/local/lib/libglish_spawn.so
 image/hardware/mkosi.extra/usr/local/bin/side2d
