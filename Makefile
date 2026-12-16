@@ -197,6 +197,9 @@ stage-desktop: build-bins build-glish build-initrd build-generix-core
 	mkdir -p image/desktop/mkosi.extra/opt/generix/build image/desktop/mkosi.extra/opt/generix/scripts
 	cp -a $(GENERIX_DIR)/generix.asd $(GENERIX_DIR)/lisp $(GENERIX_DIR)/apps $(GENERIX_DIR)/assets image/desktop/mkosi.extra/opt/generix/
 	cp -a $(GENERIX_DIR)/scripts/run-standalone.lisp image/desktop/mkosi.extra/opt/generix/scripts/
+	if [ -f "$(GENERIX_DIR)/Makefile" ]; then \
+		$(MAKE) -C "$(GENERIX_DIR)" -j1 side2; \
+	fi
 	install -Dm755 $(GENERIX_DIR)/build/libhal_wlroots.so image/desktop/mkosi.extra/opt/generix/build/libhal_wlroots.so
 	for so in libgenerix_font.so libgenerix_pty.so libgenerix_term.so libgenerix_ts.so libgenerix_side2.so libgenerix_gamepad.so libgenerix_gbc.so; do \
 		if [ -f "$(GENERIX_DIR)/build/$$so" ]; then \
@@ -290,6 +293,9 @@ stage-hardware: build-bins build-glish build-initrd build-generix-core
 	install -Dm755 $(GENERIX_CORE) image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generix-desktop
 	cp -a $(GENERIX_DIR)/generix.asd $(GENERIX_DIR)/lisp $(GENERIX_DIR)/apps $(GENERIX_DIR)/assets image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/
 	cp -a $(GENERIX_DIR)/scripts/run-standalone.lisp image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/scripts/
+	if [ -f "$(GENERIX_DIR)/Makefile" ]; then \
+		$(MAKE) -C "$(GENERIX_DIR)" -j1 side2; \
+	fi
 	install -Dm755 $(GENERIX_DIR)/build/libhal_wlroots.so image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/build/libhal_wlroots.so
 	for so in libgenerix_font.so libgenerix_pty.so libgenerix_term.so libgenerix_ts.so libgenerix_side2.so libgenerix_gamepad.so libgenerix_gbc.so; do \
 		if [ -f "$(GENERIX_DIR)/build/$$so" ]; then \
