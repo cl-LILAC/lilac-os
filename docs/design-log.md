@@ -107,6 +107,27 @@ Records settled decisions, active proposals with explicit trade-offs, known trap
      - Every build/install/upgrade workflow is first a **pure CLOS library** in `cl-lblm` with (a) pure dry-run `plan-*` functions returning structured plists, (b) structured `:on-progress` event callbacks (`(:stage ... :step ... :total ... :status ... :message ...)`), (c) structured CLOS conditions, (d) `--sexp` machine-readable CLI mode, and (e) `os-protocol` + `lilac-hostd` RPCs (`:gen-install` gated by `policy.sexp`) so unprivileged Generix GUIs can drive upgrades and installs with zero stdout scraping or direct root writes.
   4. **Bare-metal console separation:** `lilac-init` supports `lilac.log_dev=/dev/tty3` (or `none`) so PID 1 / service logs route to a dedicated VT3 log console without overwriting the VT1 login greeter.
 
+### ADR-013: Three-Layer CoW Update Architecture, Pre-`pacman` Auto-Snapshots, and Hosted Signed Generation Registry
+- **Status:** Accepted & planned (2026-12-16).
+- **Context:** Live bare-metal validation of `lilac-build desktop` → `lilac-ctl gen install desktop --activate` (`gen-001` → `gen-002` on `z13-lilac`) proved atomic, self-contained Lisp/shim generation upgrades in seconds. Scaling this across a multi-architecture LILAC fleet (`x86_64` Z13 + `aarch64` MNT Reform / Pocket Reform / Reform Next) requires push/pull distribution and safe OS-level updates without turning LILAC into an immutable-store wall or attempting unsafe 3-way merges of mutated rootfs snapshots.
+- **Decision (Strict 3-Layer Split — Zero Binary Tree Merging):**
+  1. **Layer 1 — Lisp & Self-Contained Generations (`@lilac-generations`):**
+     - Distributed via a **Hosted Signed Generation Registry**: a content-addressed blob store (`blobs/<sha256>.tar.zst`) plus a pure-data, Ed25519-signed channel index (`index.sexp` + `index.sexp.sig`) keyed by `(slot arch)` (e.g. `(:desktop :x86_64)`, `(:desktop :aarch64)`).
+     - Each entry records `:id`, `:slot`, `:arch`, `:sha256`, `:size`, `:created-at`, `:description`, `:git-revs`, and `:abi-requires` (e.g. `glibc` / `wlroots` major/minor compatibility) so clients fail fast before extraction if the base OS is incompatible.
+     - Backed by a pluggable CLOS **`generation-registry-provider`** protocol (`local-dir`, `ssh`, `http(s)`), configured in `/etc/lilac/registries.sexp` (`*read-eval* nil`, pinned Ed25519 trusted public keys).
+     - CLI + GUI-ready library API: `lilac-build desktop --push <registry>` publishes a signed bundle; `lilac-ctl gen remote-list <slot>` / `lilac-ctl gen pull <slot> [--id ID] [--activate] [--no-trial]` downloads, verifies Ed25519 signature + SHA-256, and hands the verified archive to the existing `lilac-hostd` `:gen-install` RPC.
+  2. **Layer 2 — Base OS (`@root` + `@snapshots/os-NNN`):**
+     - Retain `pacman` for upstream Linux kernel, Mesa/Vulkan, firmware, and glibc updates, protected by a **Pre-Transaction ALPM Hook** (`05-lilac-pre-upgrade-snapshot.hook`) that automatically calls `lilac-ctl os create` before package upgrades so every `pacman -Syu` has an instant Gear-2 btrfs rollback point (paired with existing `90-lilac-kernel-sync.hook` and bounded `os prune`).
+     - Future fleet base-OS sync (optional, when desired) uses read-only **`btrfs send -p <parent> <child> | zstd` → `btrfs receive`** incremental CoW block streams — never merging divergent mutable rootfs trees.
+  3. **Layer 3 — Declarative Configuration & User State (`@home` + `/etc/lilac/*.d/*.sexp`):**
+     - User data in `@home` is never reverted by OS or desktop rollbacks.
+     - Composable machine configuration lives in pure-data S-expressions (`/etc/lilac/services.d/*.lisp`, `guests.d/*.sexp`, `registries.sexp`, `install-spec.sexp`) which can be cleanly diffed, layered, and synced across hosts.
+- **Sequenced Attack Plan:**
+  - **Slice 1 — Pre-`pacman` Auto-Snapshot ALPM Hook:** Script (`scripts/lilac-pre-upgrade-snapshot`) + `05-lilac-pre-upgrade-snapshot.hook` (with bounded retention & dry-run tests) staged in `image/hardware` and deployed to `z13-lilac`.
+  - **Slice 2 — Registry Schema, Ed25519 Signing & `generation-registry-provider`:** Pure-data `index.sexp` reader/validator (`*read-eval* nil`), Ed25519 sign/verify helper (using `openssl pkeyutl` or `ssh-keygen -Y sign/verify` — zero new crypto deps!), `:abi-requires` preflight checker, and `local-dir` + `http(s)` + `ssh` providers in `cl-lblm`.
+  - **Slice 3 — `lilac-build --push` + `lilac-ctl gen pull` + `lilac-hostd` RPC:** End-to-end signed push from `steam-machine1` to a LAN registry (e.g. Chungus2 / Switchyard static endpoint) and 1-command `lilac-ctl gen pull desktop --activate` on `z13-lilac`.
+  - **Slice 4 — Multi-Arch Metadata & Generix UI Integration:** Surface remote generations + 1-click "Pull & Trial" / "Confirm" / "Rollback" in Generix's Service Manager Generations tab, and prepare `(:desktop :aarch64)` channel entries for MNT Reform bring-up.
+
 ---
 
 ## Active Proposals & Open Design Topics
