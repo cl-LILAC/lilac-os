@@ -112,6 +112,13 @@ build-generix-core:
 		--load scripts/build-generix-core.lisp
 	mv -f "$(GENERIX_CORE).tmp" "$(GENERIX_CORE)"
 
+.PHONY: smoke-generix-worker
+smoke-generix-worker: build-generix-core
+	mkdir -p build/worker-smoke/lisp
+	cp "$(GENERIX_CORE)" build/worker-smoke/generix-desktop
+	cp "$(GENERIX_DIR)/lisp/worker.lisp" build/worker-smoke/lisp/
+	scripts/smoke-generix-worker.sh build/worker-smoke/generix-desktop
+
 check-image-tools:
 	@missing=0; \
 	for bin in mkosi qemu-system-x86_64; do \

@@ -19,7 +19,11 @@ with tempfile.TemporaryDirectory() as home:
     env.pop("WAYLAND_DISPLAY", None)
     env.pop("DISPLAY", None)
     for mode, heap, check in [
-        ("generix", 256, "(and generix.worker::*generation-executable* (find-package :generix.session))"),
+        ("generix", 256, """(and generix.worker::*generation-executable*
+             (find-package :generix.session)
+             (generix.side2:define-side2-hook packaged-test
+                 (:on-agent-state-change agent previous) (list agent previous))
+             (generix.side2:list-side2-hooks :on-agent-state-change))""".replace("\n", " ")),
         ("bare", 128, "(not (find-package :generix.session))"),
     ]:
         expr = f'(progn (print :noise) (and {check} (= (sb-ext:dynamic-space-size) (* {heap} 1024 1024)) (+ 20 22)))'
