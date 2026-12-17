@@ -679,7 +679,7 @@ Returns (values process-or-nil pid-or-nil)."
                           :chdir chdir :env env)))
         (return-from %session-spawn-child
           (cond
-            ((typep res 'sb-ext:process) (values res (sb-ext:process-pid res)))
+            ((sb-ext:process-p res) (values res (sb-ext:process-pid res)))
             ((integerp res) (values nil res))
             (t (values nil nil))))))
     (let ((exe (%session-resolve-executable (first cmd))))
@@ -723,12 +723,12 @@ Returns (values process-or-nil pid-or-nil)."
         (values proc (sb-ext:process-pid proc))))))
 
 (defun %session-proc-alive-p (proc)
-  (and (typep proc 'sb-ext:process)
+  (and (sb-ext:process-p proc)
        (ignore-errors (sb-ext:process-alive-p proc))))
 
 (defun %session-terminate-process (proc pid &key (grace-seconds 2.0))
   (cond
-    ((typep proc 'sb-ext:process)
+    ((sb-ext:process-p proc)
      (when (%session-proc-alive-p proc)
        (ignore-errors (sb-ext:process-kill proc sb-posix:sigterm))
        (let ((deadline (+ (monotonic-seconds) (float grace-seconds 1.0d0))))

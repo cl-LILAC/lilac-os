@@ -1,0 +1,27 @@
+FROM --platform=linux/arm64 docker.io/library/debian:unstable-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+      ca-certificates curl git rsync tar gzip xz-utils zstd cpio kmod \
+      openssh-client gnupg debian-archive-keyring \
+      sbcl build-essential pkg-config \
+      wayland-protocols libwayland-bin libwayland-dev \
+      libwlroots-0.20-dev libxkbcommon-dev libpixman-1-dev \
+      libdrm-dev libegl-dev libgles-dev libfreetype-dev \
+      libseat-dev libinput-dev libudev-dev \
+      u-boot-tools btrfs-progs e2fsprogs dosfstools parted fdisk \
+      mmdebstrap && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends libpam0g-dev file && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# Sanity check exact toolchain versions baked into builder
+RUN sbcl --version && \
+    pkg-config --modversion wlroots-0.20 wayland-server xkbcommon pixman-1 libdrm egl glesv2 freetype2 && \
+    ldd --version | head -n 1
+
+WORKDIR /work

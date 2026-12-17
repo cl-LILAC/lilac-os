@@ -149,11 +149,13 @@ Returns (values exit-code stdout stderr)."
 
 (defparameter *generix-bundled-shims*
   '("libhal_wlroots.so"
+    "libgenerix_shader.so"
     "libgenerix_font.so"
     "libgenerix_pty.so"
     "libgenerix_term.so"
     "libgenerix_ts.so"
     "libgenerix_side2.so"
+    "libgenerix_side2_grid.so"
     "libgenerix_gamepad.so"
     "libgenerix_gbc.so")
   "Ordered list of Generix native shared libraries bundled into self-contained desktop generations.")
