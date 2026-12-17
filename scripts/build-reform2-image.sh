@@ -315,7 +315,7 @@ cat > "$ROOTFS/etc/lilac/services.lisp" << 'EOF'
  :description "Wireless daemon (manage Wi-Fi with iwctl)")
 
 (:name :dhcpcd
- :command ("/usr/sbin/dhcpcd" "-B" "--nobackground" "-f" "/dev/null" "--denyinterfaces" "wlan* wl*")
+ :command ("/usr/sbin/dhcpcd" "-B" "--nobackground" "--denyinterfaces" "wlan* wl*")
  :dependencies (:udev-trigger)
  :wants (:lilac-logd)
  :readiness :immediate
