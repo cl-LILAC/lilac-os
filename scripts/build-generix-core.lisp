@@ -143,6 +143,7 @@ chdir there, sync *DEFAULT-PATHNAME-DEFAULTS*, and relocate ASDF/icon paths."
   (format stream "LILAC OS pre-dumped Generix + cl-lblm standalone desktop compositor.~%~%")
   (format stream "Options:~%")
   (format stream "  -h, --help            Show this usage summary and exit~%")
+  (format stream "      --generix-worker  Run the framed SANDBOX protocol on stdin/stdout alone~%")
   (format stream "      --version         Show version information and exit~%")
   (format stream "      --repl-port PORT  TCP port for live REPL server (default: 4005)~%")
   (format stream "      --no-terminal     Do not auto-spawn an initial terminal window~%")
@@ -182,6 +183,18 @@ chdir there, sync *DEFAULT-PATHNAME-DEFAULTS*, and relocate ASDF/icon paths."
 
 (defun lilac-generix-desktop-main ()
   "Standalone toplevel entrypoint for the pre-dumped Generix + cl-lblm desktop image."
+  (setf generix.worker::*generation-executable* sb-ext:*runtime-pathname*)
+  ;; Do not relocate/load ASDs, start a REPL, or initialize the compositor.
+  ;; The worker already contains this generation's Generix definitions.
+  (when (equal (rest sb-ext:*posix-argv*) '("--generix-worker"))
+    (handler-case
+        (progn
+          (generix.worker::child-main)
+          (sb-ext:exit :code 0))
+      (error (condition)
+        (format *error-output* "Generix worker failed: ~A~%" condition)
+        (finish-output *error-output*)
+        (sb-ext:exit :code 1))))
   (multiple-value-bind (repl-port spawn-terminal-p)
       (%parse-generix-desktop-args (rest sb-ext:*posix-argv*))
     (handler-case
@@ -217,5 +230,6 @@ chdir there, sync *DEFAULT-PATHNAME-DEFAULTS*, and relocate ASDF/icon paths."
   (sb-ext:save-lisp-and-die out-path
                             :toplevel #'cl-user::lilac-generix-desktop-main
                             :executable t
-                            :save-runtime-options t
+                            ;; Preserve desktop defaults but honor worker heap caps.
+                            :save-runtime-options :accept-runtime-options
                             :compression (if (member :sb-core-compression *features*) t nil)))
