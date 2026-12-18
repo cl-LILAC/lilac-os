@@ -601,14 +601,16 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
     res))
 
 (defmethod install-os-generation-bundle ((backend hostd-backend) slot bundle-path
-                                         &key id activate-p (trial-p t))
+                                         &key id activate-p (trial-p t) proof)
   (unless (and (stringp bundle-path) (plusp (length bundle-path)))
     (error 'os-backend-error :backend backend :operation :gen-install
                              :type :invalid-args
                              :message "Bundle path must be a non-empty string"))
   (let ((res (%hostd-rpc backend :gen-install
                          (list :slot slot
-                               :bundle-path bundle-path
+                               :bundle-path (sb-ext:native-namestring
+                                             (merge-pathnames (sb-ext:parse-native-namestring bundle-path)))
+                               :proof proof
                                :id id
                                :activate-p (and activate-p t)
                                :trial-p (and trial-p t)))))
