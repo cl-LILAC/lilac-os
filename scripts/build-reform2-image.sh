@@ -8,7 +8,7 @@ set -euo pipefail
 #
 # Inputs (mounted into container):
 #   /out/lilac-init/build/{cl-init,lilac-spawn,lilac-switch-root}
-#   /out/lilac-os/build/{lilac-auth,lilac-logd,lilac-hostd,lilac-ctl,lilac-install,lilac-build}
+#   /out/lilac-os/build/{lilac-auth,lilac-approve,lilac-logd,lilac-hostd,lilac-ctl,lilac-install,lilac-build}
 #   /out/glish/build/{glish,libglish_spawn.so}
 #   /out/gen-001-aarch64.tar.zst
 #   /out/reform-boot/flash.bin
@@ -68,7 +68,7 @@ else
     libinput10 libseat1 seatd xwayland foot fontconfig fonts-dejavu-core
     # Core Linux userspace (zero systemd PID 1)
     udev dbus dbus-user-session iwd dhcpcd-base iproute2 iputils-ping
-    openssh-server chrony opendoas btrfs-progs kmod util-linux
+    openssh-server age diffutils chrony opendoas btrfs-progs kmod util-linux
     passwd login locales tzdata ca-certificates curl zstd tar coreutils acl libarchive13t64 git vim-tiny
     procps psmisc pciutils usbutils rfkill
     libzstd1 libpam0g libpam-modules libpam-runtime
@@ -99,6 +99,7 @@ install -Dm755 "$OUT_DIR/lilac-init/build/cl-init"           "$ROOTFS/usr/local/
 install -Dm755 "$OUT_DIR/lilac-init/build/lilac-spawn"       "$ROOTFS/usr/local/libexec/lilac-spawn"
 install -Dm755 "$OUT_DIR/lilac-init/build/lilac-switch-root" "$ROOTFS/usr/local/libexec/lilac-switch-root"
 install -Dm755 "$OUT_DIR/lilac-os/build/lilac-auth"          "$ROOTFS/usr/local/libexec/lilac-auth"
+install -Dm755 "$OUT_DIR/lilac-os/build/lilac-approve"       "$ROOTFS/usr/local/libexec/lilac-approve"
 install -Dm755 "$OUT_DIR/lilac-os/build/lilac-logd"          "$ROOTFS/usr/local/bin/lilac-logd"
 install -Dm755 "$OUT_DIR/lilac-os/build/lilac-hostd"         "$ROOTFS/usr/local/bin/lilac-hostd"
 install -Dm755 "$OUT_DIR/lilac-os/build/lilac-ctl"           "$ROOTFS/usr/local/bin/lilac-ctl"

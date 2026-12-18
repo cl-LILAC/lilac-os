@@ -3,6 +3,7 @@
 (defparameter *world-commands*
   '((:status 0 0)
     (:list 0 0)
+    (:inventory 0 0)
     (:fork 0 0 :id)
     (:discard 0 0 :id :yes)
     (:save 0 0 :id :base :description)
@@ -12,7 +13,7 @@
     (:confirm 0 0)
     (:rollback 0 1)
     (:pull 0 0 :registry :registries-config :channel :id :sha256)
-    (:publish 1 1 :registry :registries-config :channel :signing-key)))
+    (:publish 1 1 :registry :registries-config :channel :signing-key :no-latest)))
 
 (defun %ctl-parse-world (rest base)
   (multiple-value-bind (args opts) (%ctl-extract-trailing-sexp rest base)
@@ -29,7 +30,7 @@
                 (unless key (fail "Unknown world ~A option ~A" cmd s))
                 (when (getf values key) (fail "Repeated option ~A" s))
                 (setf (getf values key)
-                      (cond ((eq key :yes) t)
+                      (cond ((member key '(:yes :no-latest)) t)
                             ((or (null args) (zerop (length (first args)))
                                  (eql (search "--" (first args)) 0))
                              (fail "Expected a value after ~A" s))
@@ -58,6 +59,7 @@
       (ecase sub
         (:status (desktop-world-status backend))
         (:list (list-desktop-worlds backend))
+        (:inventory (desktop-world-inventory backend))
         (:fork (fork-desktop-world backend :id id))
         (:save (save-desktop-world backend :base (getf options :base) :id id
                                    :description (getf options :description)))
@@ -68,10 +70,21 @@
         (:pull (pull-desktop-world backend (provider) :id id :channel (getf options :channel)
                                    :expected-sha256 (getf options :sha256)))
         (:publish (publish-desktop-world backend (provider) id (getf options :channel)
+                                         :set-latest (not (getf options :no-latest))
                                          :signing-key (getf options :signing-key)))))))
 
 (defun %ctl-print-world (sub result stream)
   (ecase sub
+    (:inventory
+     (%ctl-print-world :status (getf result :status) stream)
+     (%ctl-print-world :list (getf result :desktops) stream)
+     (dolist (fork (getf result :forks))
+       (format stream "Fork ~A  ~A~%" (getf fork :id) (getf fork :path)))
+     (dolist (row (getf result :snapshots))
+       (format stream "OS ~A  ~A (~(~A~))  restore ~(~A~)~%" (getf row :id) (getf row :subvol)
+               (getf row :boot-mode) (getf row :restore-mode)))
+     (dolist (vol (getf result :volumes))
+       (format stream "Volume ~A  ~A  ~A~%" (getf vol :mount) (getf vol :type) (or (getf vol :subvol) ""))))
     (:fork (format stream "~A~%" (getf result :path)))
     ((:pull :save) (format stream "~A~%" (getf result :id)))
     (:publish (format stream "Published ~A to ~A/~A (~A)~%"

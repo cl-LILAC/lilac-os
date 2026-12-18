@@ -8,22 +8,22 @@ host daemon unable to fork or save it.
 
 ## Try a change
 
-Open **Workbench → World**. Choose **Fork World** and reopen the source buffer.
+Open [Generix Epoch](epoch.md) from the desktop menu. Choose **Fork World** and reopen the source buffer.
 Use **M-.** to visit the definition of `generix.protocol:format-key-chord`.
 Add `(#xFFBE "F1")` to its keysym case and save the file. Press
 **Super+Shift+R**. Evaluating `(generix.protocol:format-key-chord 0 #xffbe)`
 should now return `"F1"` in the live desktop.
 
 For an interactive definition, evaluate one `DEFUN` or `DEFMACRO` in the
-Workbench REPL or Editor LIVE target. Choose **Review**, check the code and
+Workbench REPL or Editor LIVE target. Choose **EPOCH**, check the code and
 package, then **Record** before evaluating another definition. This appends
 the source to `.lilac/changes.lisp`. Review the journal before sharing it.
 Other evaluations are transient. Use ordinary source files for larger edits.
 
 Choose **Save World** to build a child from the saved files. This leaves the
-current session and the next login unchanged. Choose **Trial** twice and log
+current session and the next login unchanged. Review **Try at next login** and choose **Schedule trial**. Log
 out and back in. The new desktop starts fresh. Choose **Confirm running trial**
-after its first frame or let the stability timer confirm it. **Roll back**
+after its first frame or let the stability timer confirm it. **Return at next login**
 selects a previous desktop for the next login.
 
 ## Terminal workflow
@@ -174,7 +174,7 @@ make -j1 smoke-qemu-world WORLD_LIVE_IMAGE=/path/to/lilac-hardware.raw \
 The harness opens the live image with copy-on-write enabled, installs to a
 private sparse disk, and boots a serial shell with no network adapter. It
 exercises the Btrfs installer, a loopback registry, a headless compositor,
-live reload, Workbench Save World, a cold boot, rollback and a crashing trial.
+live reload, Save World in Epoch, a cold boot, rollback and a crashing trial.
 Omit `HERBARIUM_BIN` to use a signed directory registry instead. The harness
 uses a direct kernel boot and starts hostd itself. Firmware, physical displays
 and a normal PID 1 boot are separate tests.

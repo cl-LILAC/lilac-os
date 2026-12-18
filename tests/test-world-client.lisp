@@ -54,6 +54,18 @@
        (progn
          (sb-posix:mkdir tree #o755)
          (%reg-write-file-atomic file "A")
+         (let* ((sha (make-string 64 :initial-element #\a))
+                (absent (%world-transfer-info nil))
+                (private (%world-transfer-info (list :metadata (list :bundle-sha256 sha :replica-id "r1"))))
+                (alias (format nil "~A/link" sandbox)))
+           (sb-posix:symlink file alias)
+           (world-client-check "Only retained regular files qualify for transfer"
+                               (and (%world-retained-p file) (not (%world-retained-p alias))
+                                    (not (%world-retained-p archive))))
+           (world-client-check "No implicit publication from a sealed private archive"
+                               (and (getf private :replica-archive-p) (not (getf private :publish-archive-p))
+                                    (not (getf absent :replica-archive-p))
+                                    (not (getf absent :publish-archive-p)))))
          (let ((first (world-tree-sha256 tree)))
            (%write-data-file (format nil "~A/generation.sexp" tree) '(:metadata nil))
            (world-client-check "Host descriptor is excluded from its own digest"

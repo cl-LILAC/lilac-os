@@ -12,6 +12,9 @@ if [[ $1 == install ]]; then
     mount -o ro /dev/vda1 /efi
     modprobe btrfs || grep -qw btrfs /proc/filesystems
     install -m 755 "$fixtures"/{lilac-install,lilac-ctl,lilac-hostd,lilac-build,cl-init} /usr/local/bin/
+    install -Dm755 "$fixtures/lilac-auth" /usr/local/libexec/lilac-auth
+    install -Dm755 "$fixtures/lilac-approve" /usr/local/libexec/lilac-approve
+    if [[ -x $fixtures/age ]]; then install -m755 "$fixtures"/{age,age-keygen} /usr/bin/; fi
     install -Dm755 "$fixtures/lilac-spawn" /usr/local/libexec/lilac-spawn
     install -m644 "$fixtures/policy.sexp" /etc/lilac/policy.sexp
     # Only modify the copy-on-write live VM. Keep the seed and its descriptor in sync.
@@ -50,7 +53,7 @@ home=/home/lilac
 personal="$desktop/~users/1000"
 export HOME=/root
 # Do not evaluate personal startup files that may be present on the live medium.
-if [[ $1 == save ]]; then
+if [[ $1 == save || $1 == pair ]]; then
     if [[ -d $home ]]; then mv "$home" /home/unused-live-home; fi
     install -d -m700 -o lilac -g "$(id -g lilac)" "$home"
 fi
@@ -98,6 +101,14 @@ await_known_good() {
     if [[ -d /run/user/1000 ]]; then tail -25 /run/user/1000/*.log || true; fi
     return 1
 }
+if [[ -e $fixtures/pin ]]; then
+    [[ $(cat /sys/block/vdc/serial) == world-exchange ]]
+    mkdir -p /run/transfer
+    mount /dev/vdc /run/transfer
+    source "$fixtures/epoch.sh"
+    epoch_setup "$1"
+fi
+
 # One framed request to a real executable, using the Workbench transport.
 probe() {
     local source body result
@@ -148,6 +159,8 @@ if [[ $1 == save ]]; then
     hostd autologin
     await_known_good gen-001
     world verify gen-001
+    world inventory --sexp | grep -qi ':restore-mode :read-only'
+    if [[ -e $fixtures/pin ]]; then epoch_console_test; fi
     # The writable boot target must never mutate the pristine recovery point.
     world epoch gen-001 | grep -F 'Restore point matched  @snapshots/os-001'
     lilac-ctl os create os-world-test --description "Test OS restore pair"
@@ -167,7 +180,11 @@ if [[ $1 == save ]]; then
     test ! -d "$clone"
     umount /run/world-top
     echo "PASS OS recovery from a pristine restore point and paired cleanup"
-    world pull --registry fixture --channel desktop/x86_64 --id gen-010
+    if [[ -e $fixtures/pin ]]; then
+        epoch_pull
+    else
+        world pull --registry fixture --channel desktop/x86_64 --id gen-010
+    fi
     world list
     world list --sexp | grep -q ':ORIGIN :VERIFIED'
     world verify gen-010
@@ -192,7 +209,8 @@ if [[ $1 == save ]]; then
     grep -q 'os-001' "$personal/gen-011/generation.sexp"
     probe "$personal/gen-011" saved
     probe "$personal/gen-010" original
-    world publish gen-011 --registry fixture --channel local/vm "${signing[@]}"
+    if [[ -e $fixtures/pin ]]; then epoch_export; fi
+    world publish gen-011 --registry fixture --channel local/vm --no-latest "${signing[@]}"
     grep -qi ':world' "$registry/index.sexp"
     # A valid signature authenticates the publisher. It cannot guarantee a
     # working desktop. Install a separately signed, deliberately failing trial.
@@ -208,6 +226,10 @@ if [[ $1 == save ]]; then
     world trial gen-011
     user sh -c 'echo survives >"$HOME/.world-test/keep"'
     stop_hostd
+elif [[ $1 == receive ]]; then
+    epoch_receive
+elif [[ $1 == clone ]]; then
+    epoch_clone
 elif [[ $1 == restore ]]; then
     hostd autologin
     await_known_good gen-011

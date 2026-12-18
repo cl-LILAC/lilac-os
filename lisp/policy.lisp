@@ -22,17 +22,17 @@
      :action :allow)
     (:match (:group "seat")
      :ops (:power-set-backlight :power-set-profile :audio-set-volume :audio-set-mute :audio-set-default
-           :world-status :world-ready :world-fork :world-freeze :world-thaw
+           :world-status :epoch-inventory :epoch-request :epoch-result :epoch-cancel :world-ready :world-fork :world-freeze :world-thaw
            :world-install :world-trial :world-confirm :world-rollback :world-discard)
      :action :allow)
     (:match (:group "wheel")
      :ops (:power-set-backlight :power-set-profile :audio-set-volume :audio-set-mute :audio-set-default
-           :world-status :world-ready :world-fork :world-freeze :world-thaw
+           :world-status :epoch-inventory :epoch-request :epoch-result :epoch-cancel :world-ready :world-fork :world-freeze :world-thaw
            :world-install :world-trial :world-confirm :world-rollback :world-discard)
      :action :allow)
     (:match (:group "wheel")
      :ops (:net-up :net-down :net-dhcp :net-set-dns
-           :os-create :os-delete :os-activate :os-confirm :os-rollback :os-prune
+           :replica-export :replica-import :replica-prepare :slot-activate :slot-confirm :slot-rollback :os-create :os-delete :os-activate :os-confirm :os-rollback :os-prune
            :gen-install
            :power-suspend
            :exec-privileged :service-control :system-power)

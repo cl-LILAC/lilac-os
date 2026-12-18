@@ -150,7 +150,9 @@
 
 (defun %reg-remove-tree (path)
   (when (and (stringp path) (%exists-p path))
-    (if (%build-dir-p path)
+    ;; A staged checkout can contain links. Clean up the link itself without
+    ;; walking into the linked directory, even when the target still exists.
+    (if (sb-posix:s-isdir (sb-posix:stat-mode (sb-posix:lstat path)))
         (let ((dir (sb-posix:opendir path)))
           (unwind-protect
                (loop for dirent = (sb-posix:readdir dir)

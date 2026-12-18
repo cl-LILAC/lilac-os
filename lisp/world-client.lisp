@@ -70,6 +70,36 @@
     (loop for id in (sort (copy-list (getf status :ids)) #'string<)
           collect (%world-info status id))))
 
+(defun %world-archive-path (digest)
+  (unless (%reg-hex64-p digest) (%generation-error "Missing bundle digest"))
+  (%world-data-path (format nil "bundles/~A.tar.zst" digest)))
+
+(defun %world-retained-p (path)
+  (and path (ignore-errors (%replica-file-stamp path (sb-posix:getuid)) t)))
+
+(defun %world-transfer-info (row)
+  ;; Availability is a hint only. Recheck the digest and the installed
+  ;; generation during the operation, not during each inventory refresh.
+  (let* ((meta (getf row :metadata)) (digest (getf meta :bundle-sha256))
+         (tracked (%reg-hex64-p digest))
+         (local (and tracked (%world-archive-path digest)))
+         (private (and tracked (%replica-user-archive (sb-ext:posix-getenv "HOME") digest)))
+         (available (%world-retained-p local)))
+    (list* :publish-archive-p available
+           :replica-archive-p (and tracked
+                                   (or (and (getf meta :replica-id) t)
+                                       (if (equal local private) available (%world-retained-p private))))
+           row)))
+
+(defun desktop-world-inventory (backend)
+  "Read desktops, forks, selection, storage and recovery for the calling account."
+  (let* ((info (%world-rpc backend :epoch-inventory))
+         (status (getf info :status)))
+    (unless status (%generation-error "Missing Epoch inventory"))
+    (list* :desktops (loop for id in (getf status :ids)
+                           collect (%world-transfer-info (%world-info status id)))
+           info)))
+
 (defun %world-restore-point (metadata snapshots)
   ;; Two hosts can each have an os-001. A matching name alone neither
   ;; identifies a recovery point nor authorizes a change to the boot target.
@@ -141,10 +171,6 @@ Reporting a match never selects another root or changes the user's home."
                                               ((equal actual expected) :intact)
                                               (t :modified))
           :expected expected :actual actual)))
-
-(defun %world-archive-path (digest)
-  (unless (%reg-hex64-p digest) (%generation-error "Missing bundle digest"))
-  (%world-data-path (format nil "bundles/~A.tar.zst" digest)))
 
 (defun %call-with-world-staging (function)
   (let ((dir (%world-data-path (format nil "bundles/.stage-~A" (%reg-next-nonce)))))
@@ -233,7 +259,7 @@ Reporting a match never selects another root or changes the user's home."
                                      append (list key (getf metadata key))))))
     rows))
 
-(defun publish-desktop-world (backend provider id channel &key signing-key on-progress)
+(defun publish-desktop-world (backend provider id channel &key signing-key on-progress (set-latest t))
   "Publish a saved, intact world to an explicit channel and verify its signed receipt."
   (unless (%reg-safe-token-p channel :allow-slash t)
     (%reg-error :publish "Select a destination channel explicitly"))
@@ -250,7 +276,7 @@ Reporting a match never selects another root or changes the user's home."
                     provider :bundle-path archive :channel channel :slot :desktop
                     :gen-id id :arch (getf meta :arch) :description (getf info :description)
                     :abi-requires (getf meta :abi-requires) :git (%world-git meta)
-                    :signing-key signing-key :on-progress on-progress))
+                    :signing-key signing-key :on-progress on-progress :set-latest set-latest))
            (receipt (plan-generation-pull provider :channel channel :gen-id id)))
       (unless (equal digest (getf receipt :sha256))
         (%reg-error :verify "Published digest differs from the local generation"))

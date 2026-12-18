@@ -35,6 +35,7 @@
                        :initform *default-hostd-policy-path*)
    (policy-rules       :initarg :policy-rules       :accessor hostd-server-policy-rules
                        :initform nil)
+   (epoch-requests :initform nil :accessor %epoch-requests)
    (ticket-store       :initarg :ticket-store       :reader   hostd-server-ticket-store
                        :initform (make-auth-ticket-store))
    (auth-helper        :initarg :auth-helper        :reader   hostd-server-auth-helper
@@ -458,7 +459,7 @@ Returns NIL when allowed, or a hostd error reply plist when denied/auth-required
 
 (defparameter *hostd-readonly-ops*
   '(:ping :list-providers :net-links :net-routes :net-dns :net-status
-    :os-list :power-status :audio-status :world-status
+    :os-list :power-status :audio-status :world-status :epoch-inventory :epoch-result
     :auth-status :auth-verify :auth-revoke
     :session-list :session-get :session-login :session-unlock
     :session-lock :session-logout))
@@ -784,6 +785,8 @@ Returns (values actual-peer policy-peer)."
                                                    0)
                                :providers (mapcar #'provider-name
                                                   (list-registered-host-providers srv)))))
+          ((:epoch-inventory :epoch-request :epoch-result :epoch-cancel)
+           (list :id id :ok t :result (%epoch-dispatch srv op args actual-peer)))
           (:list-providers
            (list :id id :ok t
                  :result (mapcar #'%host-provider->plist
@@ -1374,6 +1377,7 @@ LILAC_NOTIFY_FD readiness."
   "Stop registered providers, close client and listen sockets, and unlink socket path."
   (when srv
     (setf (hostd-server-running-p srv) nil)
+    (%epoch-shutdown srv)
     (dolist (p (list-registered-host-providers srv))
       (ignore-errors (provider-stop p)))
     (dolist (c (%hostd-clients srv))
@@ -1404,6 +1408,7 @@ LILAC_NOTIFY_FD readiness."
 (defun hostd-step (srv)
   "Perform one non-blocking accept/read/dispatch pass on SRV and reap exited session children."
   (%poll-hostd-clients srv)
+  (when (%epoch-requests srv) (%epoch-tick srv))
   (let ((sp (find-host-provider srv :session)))
     (when (typep sp 'session-provider)
       (ignore-errors (provider-reap-sessions sp)))))
@@ -1492,6 +1497,8 @@ LILAC_NOTIFY_FD readiness."
 
 (defun lilac-hostd-cli-main ()
   (sb-ext:disable-debugger)
+  (when (equal (second sb-ext:*posix-argv*) "--epoch-job")
+    (sb-ext:exit :code (%replica-run-job (third sb-ext:*posix-argv*))))
   (let* ((opts (%hostd-parse-cli (rest sb-ext:*posix-argv*)))
          (mode (getf opts :mode)))
     (case mode

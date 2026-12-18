@@ -612,6 +612,24 @@
                     (and (string= badge "LILAC offline")
                          (eq state :offline)))))
 
+         ;; Full Generix installations have a single generation manager. This
+         ;; plugin also supports older standalone generix/core installations.
+         (let* ((hook 'lilac.generix-bridge::%desk-epoch-opener)
+                (saved (symbol-function hook)) (opened nil))
+           (unwind-protect
+                (progn
+                  (setf (symbol-function hook) (lambda ()
+                                                 (lambda (&key view) (setf opened view))))
+                  (let* ((app (make-instance 'lilac.generix-bridge:lilac-os-desk-app :backend mock))
+                         (tabs (lilac.generix-bridge:desk-tabs app))
+                         (button (ui-find-node tabs :desk-epoch)))
+                    (check "With Epoch installed the desk drops its duplicate generation controls"
+                           (and (= 4 (length (ui-children tabs))) button
+                                (null (ui-rows (lilac.generix-bridge:desk-generations-table app)))))
+                    (when button (generix.ui::activate button))
+                    (check "OS Desk hands generation management to Epoch" (eq opened :local))))
+             (setf (symbol-function hook) saved)))
+
          ;; 3j. Scope toggle between System PID 1 and User Session when system-user-init-backend present
          (let* ((sys-mock (make-sample-mock-backend))
                 (user-svc (make-instance 'os-service :name :pipewire :state :running :pid 501))

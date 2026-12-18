@@ -15,6 +15,7 @@ image/minimal/mkosi.extra/usr/local/bin/halt
 image/minimal/mkosi.extra/usr/local/bin/shutdown
 image/minimal/mkosi.extra/usr/local/libexec/lilac-spawn
 image/minimal/mkosi.extra/usr/local/libexec/lilac-auth
+image/minimal/mkosi.extra/usr/local/libexec/lilac-approve
 image/desktop/mkosi.extra/usr/local/bin/cl-init
 image/desktop/mkosi.extra/usr/local/bin/lilac-logd
 image/desktop/mkosi.extra/usr/local/bin/lilac-hostd
@@ -28,6 +29,7 @@ image/desktop/mkosi.extra/usr/local/bin/halt
 image/desktop/mkosi.extra/usr/local/bin/shutdown
 image/desktop/mkosi.extra/usr/local/libexec/lilac-spawn
 image/desktop/mkosi.extra/usr/local/libexec/lilac-auth
+image/desktop/mkosi.extra/usr/local/libexec/lilac-approve
 image/desktop/mkosi.extra/opt/generix
 image/desktop/mkosi.extra/usr/local/bin/lilac-build
 image/desktop/mkosi.extra/home/lilac/.config/generix/plugins/lilac-os-bridge/plugin.lisp
@@ -51,6 +53,7 @@ image/hardware/mkosi.extra/usr/local/bin/halt
 image/hardware/mkosi.extra/usr/local/bin/shutdown
 image/hardware/mkosi.extra/usr/local/libexec/lilac-spawn
 image/hardware/mkosi.extra/usr/local/libexec/lilac-auth
+image/hardware/mkosi.extra/usr/local/libexec/lilac-approve
 image/hardware/mkosi.extra/opt/generix
 image/hardware/mkosi.extra/etc/skel/.config/generix/plugins/lilac-os-bridge/plugin.lisp
 image/hardware/mkosi.extra/etc/skel/.config/generix/plugins/personal-generix-config/

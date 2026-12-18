@@ -145,7 +145,9 @@ Ignore numeric ownership, timestamps and the host-generated generation.sexp."
                          '(:parent :parent-sha256 :os-restore-id :os-snapshot :sbcl-version)))
           (unless (equal (getf lineage key) (getf manifest key))
             (%reg-error :verify "World ~S disagrees with delivery metadata" key)))))
-    (list :origin origin :bundle-sha256 (getf verified-proof :bundle-sha256)
+    (append (when (eq origin :replica)
+              (list :peer (getf verified-proof :peer) :replica-id (getf verified-proof :replica-id)))
+            (list :origin origin :bundle-sha256 (getf verified-proof :bundle-sha256)
           :parent parent :parent-sha256 digest :os-snapshot os :os-restore-id restore-id
           :sbcl-version sbcl :abi-requires abi
-          :registry (getf verified-proof :registry) :channel (getf verified-proof :channel))))
+          :registry (getf verified-proof :registry) :channel (getf verified-proof :channel)))))

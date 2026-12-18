@@ -3,7 +3,7 @@
 ;;;;
 ;;;; Provides:
 ;;;;   - First-class Presentations & Object Inspector views for 9 cl-lblm CLOS classes
-;;;;   - Interactive LILAC OS Desk (Services, Faults, Logs, Generations, System)
+;;;;   - Interactive LILAC OS Desk (Services, Faults, Logs, System, Epoch link)
 ;;;;   - Front Panel / Top Strip :lilac-os status instrument
 ;;;;   - Desktop Menu entry (:lilac-os-desk) and OPEN-LILAC-OS-DESK command
 
@@ -827,6 +827,12 @@ with automatic user-session cl-init discovery when XDG_RUNTIME_DIR is set."
                        sessions)
                ", "))))
 
+(defun %desk-epoch-opener ()
+  ;; Standalone bridge deployments can still run against generix/core.
+  (let* ((package (find-package :generix.epoch))
+         (name (and package (find-symbol "OPEN-EPOCH" package))))
+    (and name (fboundp name) name)))
+
 (defun %fetch-desk-snapshot (backend svc-backend log-source log-level scope)
   "Fetch all 5 tabs' backend data without touching any UI widgets. Safe on a background thread."
   (let ((services nil) (services-err nil)
@@ -854,14 +860,15 @@ with automatic user-session cl-init discovery when XDG_RUNTIME_DIR is set."
                                           :min-level log-level))
       (cl-lblm:os-backend-error (c)
         (setf logs-err (%format-error-summary c))))
-    (handler-case
-        (setf generations (cl-lblm:list-os-generations svc-backend))
-      (cl-lblm:os-backend-error (c)
-        (setf generations-err (%format-error-summary c))))
-    (handler-case
-        (setf snapshots (cl-lblm:list-os-snapshots backend))
-      (cl-lblm:os-backend-error (c)
-        (setf snapshots-err (%format-error-summary c))))
+    (unless (%desk-epoch-opener)
+      (handler-case
+          (setf generations (cl-lblm:list-os-generations svc-backend))
+        (cl-lblm:os-backend-error (c)
+          (setf generations-err (%format-error-summary c))))
+      (handler-case
+          (setf snapshots (cl-lblm:list-os-snapshots backend))
+        (cl-lblm:os-backend-error (c)
+          (setf snapshots-err (%format-error-summary c)))))
     (handler-case
         (progn
           (setf links (cl-lblm:list-os-network-links backend))
@@ -1305,7 +1312,8 @@ for in-memory mocks or headless tests. Pass :SYNC T or :SYNC NIL to override."
        nil))))
 
 (defmethod initialize-instance :after ((app lilac-os-desk-app) &key (auto-refresh t))
-  (let* (;; Tab 1: Services
+  (let* ((epoch (%desk-epoch-opener))
+         ;; Tab 1: Services
          (services-table
            (make-instance 'ui-table
                           :headers '("Name" "State" "PID" "Restarts" "Slot/Gen")
@@ -1435,9 +1443,15 @@ for in-memory mocks or headless tests. Pass :SYNC T or :SYNC NIL to override."
          (system-page
            (make-instance 'ui-vstack :gap 4 :padding 6 :weight 1
              :children (list (make-instance 'ui-hstack :gap 6 :padding 2
-                               :children (list (make-instance 'ui-button :label "Refresh"
-                                                 :action (lambda (n) (declare (ignore n))
-                                                           (refresh-lilac-os-desk app)))))
+                               :children (append
+                                          (list (make-instance 'ui-button :label "Refresh"
+                                                  :action (lambda (n) (declare (ignore n))
+                                                            (refresh-lilac-os-desk app))))
+                                          (when epoch
+                                            (list (make-instance 'ui-button :label "Generix Epoch…"
+                                                    :id :desk-epoch
+                                                    :action (lambda (n) (declare (ignore n))
+                                                              (funcall epoch :view :local)))))))
                              session-lbl
                              net-lbl
                              power-lbl
@@ -1449,8 +1463,10 @@ for in-memory mocks or headless tests. Pass :SYNC T or :SYNC NIL to override."
          (tabs
            (make-instance 'ui-tab-view
                           :weight 1
-                          :titles '("Services" "Faults" "Logs" "Generations" "System")
-                          :children (list services-page faults-page logs-page generations-page system-page)))
+                          :titles (if epoch '("Services" "Faults" "Logs" "System")
+                                      '("Services" "Faults" "Logs" "Generations" "System"))
+                          :children (if epoch (list services-page faults-page logs-page system-page)
+                                        (list services-page faults-page logs-page generations-page system-page))))
          (body
            (make-instance 'ui-vstack :gap 4 :padding 6 :weight 1
              :children (list tabs (desk-status-label app)))))

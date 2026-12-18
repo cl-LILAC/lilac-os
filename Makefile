@@ -16,6 +16,7 @@ NYXT_APPIMAGE           ?= $(HOME)/Downloads/Nyxt-$(NYXT_VERSION)-x86_64.AppImag
 NYXT_CONFIG_DIR         ?= $(HOME)/.config/nyxt
 HERBARIUM_CA_CERT       ?= $(HOME)/.config/lilac/watson-lan-caddy-ca.crt
 AUTH_BIN     := build/lilac-auth
+APPROVE_BIN  := build/lilac-approve
 LOGD_BIN     := build/lilac-logd
 HOSTD_BIN    := build/lilac-hostd
 CTL_BIN      := build/lilac-ctl
@@ -27,7 +28,7 @@ DESKTOP_GEN := image/desktop/mkosi.extra/var/lib/lilac/generations/desktop/gen-0
 HARDWARE_GEN := image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001
 INITRD_IMG   := build/lilac-initrd.cpio.zst
 
-.PHONY: test test-world-runtime build-auth build-logd build-hostd build-ctl build-install build-builder build-glish build-generix-core build-bins build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial smoke-qemu-install stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop stage-hardware image-hardware image-hardware-fresh qemu-hardware smoke-qemu-hardware image boot-qemu clean
+.PHONY: test test-replica test-world-runtime build-auth build-logd build-hostd build-ctl build-install build-builder build-glish build-generix-core build-bins build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial smoke-qemu-install stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop stage-hardware image-hardware image-hardware-fresh qemu-hardware smoke-qemu-hardware image boot-qemu clean
 
 test: build-auth
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --load tests/run-tests.lisp
@@ -40,13 +41,21 @@ test: build-auth
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-registry-cli.lisp
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-world-storage.lisp
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-world-client.lisp
+	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-epoch.lisp
+	@if command -v age >/dev/null && command -v age-keygen >/dev/null || [ -n "$(LILAC_TEST_AGE_DIR)" ]; then \
+		$(MAKE) test-replica; \
+	else echo "SKIP private envelope tests (install age to run make test-replica)"; fi
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --load tests/test-generix-bridge.lisp
 	./tests/test-sync-kernel.sh
 	./tests/test-pre-upgrade-snapshot.sh
 
+test-replica:
+	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-replica.lisp
+
 build-auth:
 	mkdir -p build
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE c/lilac_auth.c -lpam -o $(AUTH_BIN)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -DLILAC_AUTH_LIBRARY c/lilac_auth.c c/lilac_approve.c -lpam -o $(APPROVE_BIN)
 
 build-logd:
 	mkdir -p build
@@ -170,6 +179,7 @@ stage-minimal: build-bins build-glish build-initrd
 	install -Dm755 $(LILAC_INIT)/build/cl-init image/minimal/mkosi.extra/usr/local/bin/cl-init
 	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/minimal/mkosi.extra/usr/local/libexec/lilac-spawn
 	install -Dm755 $(AUTH_BIN) image/minimal/mkosi.extra/usr/local/libexec/lilac-auth
+	install -Dm755 $(APPROVE_BIN) image/minimal/mkosi.extra/usr/local/libexec/lilac-approve
 	install -Dm755 $(LOGD_BIN) image/minimal/mkosi.extra/usr/local/bin/lilac-logd
 	install -Dm755 $(HOSTD_BIN) image/minimal/mkosi.extra/usr/local/bin/lilac-hostd
 	install -Dm755 $(CTL_BIN) image/minimal/mkosi.extra/usr/local/bin/lilac-ctl
@@ -198,7 +208,7 @@ smoke-qemu-serial:
 smoke-qemu-install:
 	./scripts/smoke-qemu-install.sh
 
-.PHONY: smoke-qemu-world
+.PHONY: smoke-qemu-world smoke-qemu-epoch
 WORLD_LIVE_IMAGE ?= image/hardware/mkosi.output/lilac-hardware.raw
 HERBARIUM_BIN ?=
 smoke-qemu-world: build-bins build-generix-core
@@ -206,10 +216,19 @@ smoke-qemu-world: build-bins build-generix-core
 	python3 scripts/smoke-qemu-world.py "$(WORLD_LIVE_IMAGE)" --lilac-init "$(LILAC_INIT)" \
 		$(if $(HERBARIUM_BIN),--herbarium "$(HERBARIUM_BIN)")
 
+# Isolated two-machine test. The image can supply age or use a local fixture.
+AGE_DIR ?=
+smoke-qemu-epoch: HERBARIUM_BIN = ../herbarium/build/herbariumd
+smoke-qemu-epoch: build-bins build-generix-core
+	$(MAKE) -C "$(LILAC_INIT)" all
+	python3 scripts/smoke-qemu-world.py "$(WORLD_LIVE_IMAGE)" --lilac-init "$(LILAC_INIT)" \
+		--epoch --herbarium "$(HERBARIUM_BIN)" --timeout 620 $(if $(AGE_DIR),--age-dir "$(AGE_DIR)")
+
 stage-desktop: build-bins build-glish build-initrd build-generix-core
 	install -Dm755 $(LILAC_INIT)/build/cl-init image/desktop/mkosi.extra/usr/local/bin/cl-init
 	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/desktop/mkosi.extra/usr/local/libexec/lilac-spawn
 	install -Dm755 $(AUTH_BIN) image/desktop/mkosi.extra/usr/local/libexec/lilac-auth
+	install -Dm755 $(APPROVE_BIN) image/desktop/mkosi.extra/usr/local/libexec/lilac-approve
 	install -Dm755 $(LOGD_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-logd
 	install -Dm755 $(HOSTD_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-hostd
 	install -Dm755 $(CTL_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-ctl
@@ -242,6 +261,7 @@ stage-hardware: build-bins build-glish build-initrd build-generix-core
 	install -Dm755 $(LILAC_INIT)/build/cl-init image/hardware/mkosi.extra/usr/local/bin/cl-init
 	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/hardware/mkosi.extra/usr/local/libexec/lilac-spawn
 	install -Dm755 $(AUTH_BIN) image/hardware/mkosi.extra/usr/local/libexec/lilac-auth
+	install -Dm755 $(APPROVE_BIN) image/hardware/mkosi.extra/usr/local/libexec/lilac-approve
 	install -Dm755 $(LOGD_BIN) image/hardware/mkosi.extra/usr/local/bin/lilac-logd
 	install -Dm755 $(HOSTD_BIN) image/hardware/mkosi.extra/usr/local/bin/lilac-hostd
 	install -Dm755 $(CTL_BIN) image/hardware/mkosi.extra/usr/local/bin/lilac-ctl
@@ -343,6 +363,7 @@ clean:
 		image/minimal/mkosi.extra/usr/local/bin/shutdown \
 		image/minimal/mkosi.extra/usr/local/libexec/lilac-spawn \
 		image/minimal/mkosi.extra/usr/local/libexec/lilac-auth \
+		image/minimal/mkosi.extra/usr/local/libexec/lilac-approve \
 		image/desktop/mkosi.output image/desktop/mkosi.cache image/desktop/mkosi.builddir \
 		image/desktop/mkosi.extra/usr/local/bin/cl-init \
 		image/desktop/mkosi.extra/usr/local/bin/lilac-logd \
@@ -357,6 +378,7 @@ clean:
 		image/desktop/mkosi.extra/usr/local/bin/shutdown \
 		image/desktop/mkosi.extra/usr/local/libexec/lilac-spawn \
 		image/desktop/mkosi.extra/usr/local/libexec/lilac-auth \
+		image/desktop/mkosi.extra/usr/local/libexec/lilac-approve \
 		image/desktop/mkosi.extra/usr/local/bin/lilac-build \
 		$(addprefix $(DESKTOP_GEN)/,$(GENERATION_FILES)) \
 		image/desktop/mkosi.extra/home/lilac/.config/generix/plugins/lilac-os-bridge/plugin.lisp \
@@ -383,6 +405,7 @@ clean:
 		image/hardware/mkosi.extra/usr/local/bin/shutdown \
 		image/hardware/mkosi.extra/usr/local/libexec/lilac-spawn \
 		image/hardware/mkosi.extra/usr/local/libexec/lilac-auth \
+		image/hardware/mkosi.extra/usr/local/libexec/lilac-approve \
 		$(addprefix $(HARDWARE_GEN)/,$(GENERATION_FILES)) \
 		image/hardware/mkosi.extra/etc/skel/.config/generix/plugins/lilac-os-bridge/plugin.lisp \
 		image/hardware/mkosi.extra/etc/skel/.config/generix/plugins/personal-generix-config \

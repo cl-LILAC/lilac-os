@@ -181,3 +181,49 @@ The [Save World guide](save-world.md) describes origin labels, retained archives
 Hostd supplies `LILAC_GENERATION_DIR`, `LILAC_DESKTOP_GENERATION` and `XDG_SESSION_ID` to the managed desktop, adding `LILAC_WORLD_TRIAL=1` during probation. The compositor sends `:world-ready` after the first frame. The ledger’s `:grace-seconds` bounds startup and starts a fresh stability interval at readiness. Surviving that interval promotes the generation automatically. The owner can also confirm a personal trial as soon as it is ready.
 
 A failed launch, readiness timeout or unexpected death during probation charges the matching trial. A normal exit after readiness, explicit logout and hostd shutdown leave the failure count alone. The default limit is two failures. At the limit hostd marks the child unhealthy and selects the previous known-good. Greeter users log in again. Autologin retries only while failures advance this trial’s budget, then attempts the recovered generation once. The host ABI is checked at selection and again at login to catch an intervening OS change.
+
+## Epoch inventory and single-use approval
+
+The desktop uses the ordinary hostd socket. The reader sends
+`:epoch-inventory` with no arguments. Its payload contains `:status`,
+`:forks`, `:snapshots`, `:os-state`, `:volumes`, `:approval` and `:replication`.
+The client adds its own session and checkout details. Inventory is a point
+in time. Preserve the entire `:os-state` value for the next review. An absent
+or unreadable source is never evidence that a pair is safe to remove.
+
+For a machine action the managed compositor sends `:epoch-request` with
+exactly `:session` (the login session ID), `:operation`, `:parameters` and
+`:expected` (the reviewed `:os-state`). Each row lists all required
+parameter keys. Unknown or repeated keys are errors.
+
+| Operation | Parameters | Effect |
+| --- | --- | --- |
+| `:os-create` | `:id :from :identity` | Capture `:running` or clone a named restore point. |
+| `:os-activate` | `:id :identity` | Schedule a one-attempt boot trial. |
+| `:os-confirm` | `:id` | Keep the booted trial. |
+| `:os-rollback` | `:id` | Select the known-good fallback. |
+| `:os-delete` | `:id :identity` | Remove an unprotected pair after a second check under the generation lock. |
+| `:slot-activate`, `:slot-confirm`, `:slot-rollback` | `:slot :id :active :known-good :trial` | Change one non-desktop supervisor slot after verifying its selections. |
+| `:replica-export` | `:desktop :digest :peer :from :home :identity` | Encrypt the retained archive and selected volumes for a pinned peer. `:from :current` takes a new root capture with `:identity nil`. |
+| `:replica-import` | `:file :peer` | Authenticate and receive an inbox file into the sealed store. |
+| `:replica-prepare` | `:replica :peer :id :desktop :digest` | Derive a local boot clone and verify or install the inactive desktop. |
+
+The reply contains `:request`, an eight-character display `:code`, `:state`
+and `:message`. Only the same peer UID and PID may send `:epoch-result`
+or `:epoch-cancel` with `(:request "<full-id>")`. The display code is for
+comparison on the OS console. It does not authorize an action. Hostd
+allows one pending approval or running operation at a time. It checks
+the active session, process, account, group policy, target and reviewed
+state before opening the console and again before executing.
+
+`:pending` expires after 90 seconds and may be cancelled. Approval is
+consumed before provider dispatch. `:running` cannot be cancelled by a
+client. Terminal states are `:done`, `:cancelled`, `:expired`, `:denied`
+and `:failed`. Results are kept in memory for up to ten minutes and
+bounded to the 64 most recent requests. Reconnect and poll the same ID
+if possible. If the ID or outcome is unavailable, refresh inventory and
+verify the result before starting a new review. Never resend a mutation
+automatically. This path never creates a UID-wide ticket or accepts a
+password on the wire.
+
+See the [operator guide](epoch.md) for policy, console and pairing setup.

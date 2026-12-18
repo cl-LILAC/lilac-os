@@ -147,6 +147,43 @@ static int lilac_pam_conv(int num_msg,
     return PAM_SUCCESS;
 }
 
+/* The console helper and the legacy stdin protocol share account checks.
+ * Nothing about this call grants a ticket or selects an operation. */
+int lilac_verify_pam(const char *service, const char *username, const char *password)
+{
+    if (!valid_service_name(service) || !valid_username(username, strlen(username)))
+        return 2;
+    struct conv_ctx ctx = { .password = password };
+    struct pam_conv conv = {
+        .conv = lilac_pam_conv,
+        .appdata_ptr = &ctx
+    };
+
+    pam_handle_t *pamh = NULL;
+    int rc = pam_start(service, username, &conv, &pamh);
+    if (rc != PAM_SUCCESS || !pamh) {
+        if (pamh)
+            pam_end(pamh, rc);
+        return 2;
+    }
+
+    rc = pam_authenticate(pamh, 0);
+    if (rc != PAM_SUCCESS) {
+        pam_end(pamh, rc);
+        return 1;
+    }
+
+    rc = pam_acct_mgmt(pamh, 0);
+    if (rc != PAM_SUCCESS) {
+        pam_end(pamh, rc);
+        return 1;
+    }
+
+    pam_end(pamh, PAM_SUCCESS);
+    return 0;
+
+}
+#ifndef LILAC_AUTH_LIBRARY
 int main(int argc, char **argv)
 {
     const char *service = "lilac-auth";
@@ -207,39 +244,10 @@ int main(int argc, char **argv)
 
     const char *password = (const char *)(buf + rest_offset);
 
-    struct conv_ctx ctx = { .password = password };
-    struct pam_conv conv = {
-        .conv = lilac_pam_conv,
-        .appdata_ptr = &ctx
-    };
-
-    pam_handle_t *pamh = NULL;
-    int rc = pam_start(service, username, &conv, &pamh);
-    if (rc != PAM_SUCCESS || !pamh) {
-        if (pamh)
-            pam_end(pamh, rc);
-        exit_code = 2;
-        goto cleanup;
-    }
-
-    rc = pam_authenticate(pamh, 0);
-    if (rc != PAM_SUCCESS) {
-        pam_end(pamh, rc);
-        exit_code = 1;
-        goto cleanup;
-    }
-
-    rc = pam_acct_mgmt(pamh, 0);
-    if (rc != PAM_SUCCESS) {
-        pam_end(pamh, rc);
-        exit_code = 1;
-        goto cleanup;
-    }
-
-    pam_end(pamh, PAM_SUCCESS);
-    exit_code = 0;
+    exit_code = lilac_verify_pam(service, username, password);
 
 cleanup:
     explicit_bzero(buf, sizeof(buf));
     return exit_code;
 }
+#endif

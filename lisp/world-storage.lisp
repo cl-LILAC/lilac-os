@@ -443,7 +443,7 @@ descriptors without a tree hash remain explicitly untracked."
           :metadata metadata)))
 
 (defun %world-install-locked (slot-dir slot archive id uid peer-uid proof
-                              activate trial set-good on-progress)
+                              activate trial set-good on-progress &key replica)
   (let* ((directory (if uid (%world-private-directory (%world-user-directory slot-dir uid) uid)
                         slot-dir))
          (storage (if (%world-btrfs-p directory) :btrfs :directory)))
@@ -451,6 +451,16 @@ descriptors without a tree hash remain explicitly untracked."
       (%emit-build-progress on-progress :verify-archive 1 3 :running "Checking private bundle copy")
       (let* ((path (%world-stage-delivery archive stage proof peer-uid))
              (verified (verify-world-bundle path proof)))
+        ;; Only the private receiver supplies REPLICA, after authenticating its
+        ;; own sealed input. No public install request accepts this argument.
+        (when replica
+          (unless (and uid (null proof) (null peer-uid)
+                       (equal (getf replica :desktop) id)
+                       (equal (getf verified :bundle-sha256) (getf replica :digest)))
+            (%build-error :install-bundle "Replica archive does not match the signed manifest"))
+          (setf verified (list :origin :replica :slot :desktop :id id
+                               :bundle-sha256 (getf replica :digest)
+                               :peer (getf replica :sender) :replica-id (getf replica :id))))
         (%emit-build-progress on-progress :extract-bundle 2 3 :running "Extracting desktop bundle")
         (%world-create-tree tree storage)
         (sb-posix:chmod tree #o755)
