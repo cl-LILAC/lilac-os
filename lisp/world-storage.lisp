@@ -61,9 +61,15 @@
     (:btrfs (%world-btrfs "subvolume" "create" path))
     (:directory (sb-posix:mkdir path #o755))))
 
-(defun %world-seal-tree (path storage)
-  (when (eq storage :btrfs)
-    (%world-btrfs "property" "set" "-ts" path "ro" "true")))
+(defun %world-publish-sealed (tree destination storage)
+  "Publish under a protected parent. A subvolume already marked read-only
+cannot be moved across directories on every supported kernel. Snapshot
+directly at the final name so there is no writable publication window."
+  (when (%exists-p destination)
+    (%generation-error "World destination already exists: ~A" destination))
+  (ecase storage
+    (:btrfs (%world-btrfs "subvolume" "snapshot" "-r" tree destination))
+    (:directory (sb-posix:rename tree destination))))
 
 (defun %world-delete-tree (path)
   (if (%world-subvolume-p path)
@@ -455,8 +461,7 @@ personal generation when resolving the system ledger, including at root login."
                             (%world-published-state slot target existing activate trial set-good))))
             (%write-data-file (format nil "~A/generation.sexp" tree) desc)
             (%generation-sync-directory tree)
-            (%world-seal-tree tree storage)
-            (sb-posix:rename tree final)
+            (%world-publish-sealed tree final storage)
             (%generation-sync-directory directory)
             (when (and (null uid) (or (null existing) set-good activate))
               (%world-write-ledger directory state))
@@ -550,8 +555,7 @@ personal generation when resolving the system ledger, including at root login."
              (%generation-error "Working copy changed during capture. Retry Save World.")))))
       (%world-check-base tree id digest)
       (sb-posix:chmod tree #o755)
-      (%world-seal-tree tree storage)
-      (sb-posix:rename tree frozen)
+      (%world-publish-sealed tree frozen storage)
       (list :id id :path frozen :digest digest :storage storage :token token))))
 
 (defun %world-thaw (root uid id token)

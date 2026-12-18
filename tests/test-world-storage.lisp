@@ -21,7 +21,11 @@
                             :arch :x86_64 :parent parent :parent-sha256 digest
                             :owner-uid 0 :origin :verified)) ; must never be trusted
     (when extra (funcall extra dir))
-    (%build-pack-tar-zst base id archive)
+    ;; The production packer intentionally dereferences hard links. Build
+    ;; foreign test archives with their original link and FIFO headers intact.
+    (if extra
+        (%build-run "tar" (list "--zstd" "-C" base "-cf" archive "--" id) :stage :pack)
+        (%build-pack-tar-zst base id archive))
     (when (zerop (sb-posix:geteuid)) (sb-posix:chown archive uid uid))
     archive))
 

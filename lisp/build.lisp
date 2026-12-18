@@ -218,7 +218,8 @@ Returns (values exit-code stdout stderr)."
                                             (string-right-trim "/" (sb-posix:getcwd))))))
          (s2 (or side2-bin
                  (%build-detect-file "SIDE2_BIN"
-                                     (list (format nil "~A/Repos/side2/dist/side2d" home)
+                                     (list (format nil "~A/Repos/lilac/side2d/dist/side2d" home)
+                                           (format nil "~A/Repos/side2/dist/side2d" home)
                                            "/usr/local/bin/side2d"))))
          (sb (or sameboy-lib
                  (%build-detect-file "SAMEBOY_LIB"

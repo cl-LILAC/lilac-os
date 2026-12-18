@@ -720,10 +720,13 @@ Minimal images have no desktop. Older images may have no bundle manifest."
                   (getf desc :id) id
                   (getf desc :command) (list (format nil "~A/generix-desktop" installed)))
             (%write-data-file (format nil "~A/generation.sexp" tree) desc))
-          (%world-seal-tree tree :btrfs)
           ;; Only the target copy is replaced. The live image remains intact.
           (sb-posix:rename seed (format nil "~A/original" stage))
-          (sb-posix:rename tree seed))
+          (handler-case (%world-publish-sealed tree seed :btrfs)
+            (error (cause)
+              (unless (%exists-p seed)
+                (sb-posix:rename (format nil "~A/original" stage) seed))
+              (error cause))))
         id))))
 
 ;;; ---------------------------------------------------------------------------
