@@ -130,6 +130,28 @@ Records settled decisions, active proposals with explicit trade-offs, known trap
 
 ---
 
+### ADR-014 — Save World and personal desktop trials
+
+Accepted on 2026-12-17. This extends ADR-012 and ADR-013.
+
+Keep each installed generation as a recovery target. Give the desktop user a
+writable fork with the same sources, toolchain and assets. Explicit reload
+uses the fork while ASDF continues to satisfy plugin dependencies from the
+running core. Save World freezes the files and compiles a new executable in
+a clean user process. Reviewed LIVE definitions enter the build through a
+source journal. This allows clean startup after edits and deletions without
+serializing the compositor's live threads, clients, handles or credentials.
+
+Hostd owns protected metadata, personal selections and the readiness deadline.
+The logged-in user can trial and recover their own desktop without gaining
+PID 1 privileges. Record both origin and installed integrity. A saved child
+has its own digest and links to its parent. Publishing is a separate action.
+
+Each OS restore point has a separate writable boot target. The desktop epoch
+names the OS lineage when known. An OS switch remains an explicit operation
+because it affects the whole machine. Home survives either rollback.
+See [Save World](save-world.md) for the operator workflow.
+
 ## Active Proposals & Open Design Topics
 
 - **Installation Wizard:** Disk partitioning, `btrfs` subvolume layout (`@root`, `@home`, `@var-log`, `@lilac-generations`), ESP setup, user creation, initial hardware/GPU profile, and network bootstrap. (Come back once `btrfs` image boot + `lilac-hostd` + networking are proven in QEMU.)

@@ -1665,7 +1665,7 @@ Returns a plist describing global socket/format options and the parsed command."
   (format stream "  gen promote <from-channel> <to-channel> [--id ID] [--registry NAME] [--no-latest]~%")
   (format stream "  gen gc [--registry NAME] [--keep N] [--grace SECS] [--apply]~%")
   (format stream "  os list~%")
-  (format stream "  os create <id> [--description TEXT] [--pinned]~%")
+  (format stream "  os create <id> [--description TEXT] [--pinned] [--source SUBVOL]~%")
   (format stream "  os activate <id> [--no-trial] [--max-boots N]~%")
   (format stream "  os confirm~%")
   (format stream "  os rollback [id]~%")

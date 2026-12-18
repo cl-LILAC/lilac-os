@@ -40,6 +40,8 @@ Arch gives fast access to current kernels, `linux-firmware`, Mesa/Vulkan, `wlroo
 
 ## Documents
 
+- [Save World](docs/save-world.md) covers editing an installed desktop, saving Lisp and files together, trying a child, and returning to a known-good session.
+- [Desktop runtime](docs/world-runtime.md) describes the SBCL toolchain, source layout, workers and clean rebuild.
 - [docs/objectives-and-architecture.md](docs/objectives-and-architecture.md) — Detailed design of the 4 Pillars, the "wrap first, rewrite selectively" userspace strategy, `os-protocol` seam, and Arch/`mkosi` image model.
 
 ## Building & Testing

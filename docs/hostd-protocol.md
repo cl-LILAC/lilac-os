@@ -99,7 +99,9 @@ Standard error `:type` keywords: `:invalid-args`, `:provider-not-found`, `:unkno
  :pinned-p nil
  :description "Kernel upgrade candidate"
  :created-at 3985000000
- :metadata nil)
+ :metadata (:source-subvol "@root"
+            :restore-subvol "@restore-points/os-002"
+            :restore-id "6CFDFD363AA94777B53BCD0AB72DA730"))
 ```
 
 `status` is `:trial`, `:unhealthy`, `:known-good`, or `:available` (in that order of precedence) and must agree with the boolean flags.
@@ -128,7 +130,7 @@ Standard error `:type` keywords: `:invalid-args`, `:provider-not-found`, `:unkno
 | `:net-set-dns` | `(:nameservers ("1.1.1.1") :search-domains ("lan"))` | Updated DNS configuration plist after atomic `resolv.conf` replacement. |
 | `:net-status` | `nil` | Combined snapshot `(:links (...) :routes (...) :dns (...))`. |
 | `:os-list` | `nil` | List of `os-snapshot` plists sorted by creation time and ID. |
-| `:os-create` | `(:id "os-002" :description "..." :source-subvol nil :pinned nil)` | Newly created writable btrfs `os-snapshot` plist (`@snapshots/<id>`). |
+| `:os-create` | `(:id "os-002" :description "..." :source-subvol nil :pinned nil)` | Read-only `@restore-points/<id>` and writable boot clone `@snapshots/<id>`. Returns the `os-snapshot` plist. |
 | `:os-delete` | `(:id "os-002")` | `(:deleted t :id "os-002")` after deleting subvolume & descriptor (refuses active, known-good, trial, pinned, or `@root`). |
 | `:os-activate` | `(:id "os-002" :trial t :max-trial-boots 2)` | Updated `os-snapshot` plist after staging next-boot activation in `state.sexp`. |
 | `:os-confirm` | `nil` | Updated `os-snapshot` plist after promoting the active OS snapshot to `:known-good`. |
@@ -153,7 +155,7 @@ Desktop users in `seat` or `wheel` can manage their own worlds. Hostd obtains th
 
 | Op | Args | Result |
 | --- | --- | --- |
-| `:world-status` | `nil` | Ledger fields plus `:running`, `:ready-p`, `:ids`, `:user-ids`, `:work-root`, `:user-generation-dir`, `:generations-root` and the running `:os-snapshot` when known. |
+| `:world-status` | `nil` | Ledger fields plus `:running`, `:ready-p`, `:ids`, `:user-ids`, `:work-root`, `:user-generation-dir`, `:generations-root` and the running `:os-snapshot` and `:os-restore-id` when known. |
 | `:world-fork` | `(:id "gen-001")` | `:path` to a writable clone, its parent `:digest`, `:storage` and `:resumed-p`. Repeating the call preserves edits. |
 | `:world-freeze` | `(:id "gen-001")` | A frozen `:path`, `:digest`, `:storage` and a unique `:token` for releasing it. |
 | `:world-thaw` | `(:id "gen-001" :token "...")` | `(:id "gen-001" :released t)`. Release the frozen copy on either success or failure. |
@@ -170,7 +172,9 @@ The default system slot is `/var/lib/lilac/generations/desktop`. Each generation
 
 Each Btrfs generation is a read-only subvolume. A fork from a legacy plain directory copies the source into a new subvolume and preserves the original. A freeze takes an independent snapshot before compilation. On an ordinary filesystem, hostd copies the files and compares inode, size and nanosecond change stamps against a second inventory. A concurrent change aborts the save. The builder always runs as the requesting user.
 
-Hostd verifies the exact bytes in a private staging directory. A local proof binds the child ID and SHA-256 digest to the installed parent ID and digest. A registry proof uses the accompanying `.index.sexp` and `.index.sexp.sig` files. The archive must have a single matching top-level ID and a `bundle-manifest.sexp`. Hostd accepts regular files, directories and the two relative `bin/side2` and `bin/side2ctl` links to `side2d`. It rejects hard links, devices, duplicate entries and path traversal. Publication uses a same-filesystem rename after the tree is complete.
+Hostd verifies the exact bytes in a private staging directory. A local proof binds the child ID and SHA-256 digest to the installed parent ID and digest. A registry proof uses the accompanying `.index.sexp` and `.index.sexp.sig` files. The archive must have a single matching top-level ID and a `bundle-manifest.sexp`. Hostd accepts regular files, directories and the two relative `bin/side2` and `bin/side2ctl` links to `side2d`. It rejects hard links, devices, duplicate entries and path traversal. Hostd publishes the complete tree with a read-only snapshot at the final name on Btrfs or a same-filesystem rename on other filesystems.
+
+The [Save World guide](save-world.md) describes origin labels, retained archives and how the client matches a desktop epoch to a local OS restore point.
 
 ### Trial lifecycle
 
