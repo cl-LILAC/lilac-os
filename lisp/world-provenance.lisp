@@ -105,7 +105,8 @@ Ignore numeric ownership, timestamps and the host-generated generation.sexp."
               (list :origin :local :id (getf proof :id) :slot :desktop
                     :parent (getf proof :parent)
                     :parent-sha256 (getf proof :parent-sha256)
-                    :os-snapshot (getf proof :os-snapshot)))
+                    :os-snapshot (getf proof :os-snapshot)
+                    :os-restore-id (getf proof :os-restore-id)))
              (t (%reg-error :verify "Unknown generation delivery receipt"))))))
 
 (defun world-manifest-metadata (manifest verified-proof)
@@ -114,13 +115,15 @@ Ignore numeric ownership, timestamps and the host-generated generation.sexp."
          (parent (getf manifest :parent))
          (digest (getf manifest :parent-sha256))
          (os (getf manifest :os-snapshot))
+         (restore-id (getf manifest :os-restore-id))
          (sbcl (getf manifest :sbcl-version))
          (abi (or (getf verified-proof :abi-requires) (getf manifest :abi-requires))))
     (unless (and (%reg-unique-plist-p manifest)
                  (or (and (null parent) (null digest))
                      (and (%slug-p parent) (not (equal parent (getf manifest :id)))
                           (%reg-hex64-p digest)))
-                 (or (null os) (%slug-p os))
+                 (or (null os) (%valid-snapshot-id-p os))
+                 (or (null restore-id) (and os (%reg-restore-id-p restore-id)))
                  (or (null sbcl) (and (stringp sbcl) (< 0 (length sbcl) 128))))
       (%reg-error :verify "Invalid generation ancestry or runtime information"))
     (when abi (%reg-validate-abi-requires abi))
@@ -138,11 +141,11 @@ Ignore numeric ownership, timestamps and the host-generated generation.sexp."
         (%reg-error :verify "Manifest ~S does not match verified delivery" field)))
     (let ((lineage (if (eq origin :local) verified-proof (getf verified-proof :world))))
       (when lineage
-        (dolist (key (if (eq origin :local) '(:parent :parent-sha256 :os-snapshot)
-                         '(:parent :parent-sha256 :os-snapshot :sbcl-version)))
+        (dolist (key (if (eq origin :local) '(:parent :parent-sha256 :os-restore-id :os-snapshot)
+                         '(:parent :parent-sha256 :os-restore-id :os-snapshot :sbcl-version)))
           (unless (equal (getf lineage key) (getf manifest key))
             (%reg-error :verify "World ~S disagrees with delivery metadata" key)))))
     (list :origin origin :bundle-sha256 (getf verified-proof :bundle-sha256)
-          :parent parent :parent-sha256 digest :os-snapshot os
+          :parent parent :parent-sha256 digest :os-snapshot os :os-restore-id restore-id
           :sbcl-version sbcl :abi-requires abi
           :registry (getf verified-proof :registry) :channel (getf verified-proof :channel))))

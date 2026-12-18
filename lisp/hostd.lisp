@@ -674,6 +674,8 @@ Returns (values actual-peer policy-peer)."
          (system (%world-listed-ids slot nil))
          (running (when provider (%session-user-world provider uid)))
          (snapshot (find-host-provider srv :snapshot))
+         (os (when (typep snapshot 'btrfs-snapshot-provider) (%btrfs-running-id snapshot)))
+         (os-meta (and os (getf (%btrfs-read-descriptor snapshot os) :metadata)))
          (state (copy-list (%world-selection slot uid))))
     (remf state :trial-token)
     (append (list :generations-root root :user-generation-dir personal
@@ -681,8 +683,7 @@ Returns (values actual-peer policy-peer)."
                   :ids (sort (union local system :test #'equal) #'string<)
                   :user-ids local :running (and running (%session-world-id running))
                   :ready-p (and running (%session-record-trial-ready-p running))
-                  :os-snapshot (when (typep snapshot 'btrfs-snapshot-provider)
-                                 (%btrfs-running-id snapshot)))
+                  :os-snapshot os :os-restore-id (getf os-meta :restore-id))
             state)))
 
 (defun %hostd-world-request (srv op args peer)

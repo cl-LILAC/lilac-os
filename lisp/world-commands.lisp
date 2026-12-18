@@ -7,6 +7,7 @@
     (:discard 0 0 :id :yes)
     (:save 0 0 :id :base :description)
     (:verify 0 1)
+    (:epoch 0 1)
     (:trial 1 1)
     (:confirm 0 0)
     (:rollback 0 1)
@@ -61,6 +62,7 @@
         (:save (save-desktop-world backend :base (getf options :base) :id id
                                    :description (getf options :description)))
         (:verify (verify-desktop-world backend :id id))
+        (:epoch (desktop-world-epoch backend :id id))
         ((:trial :rollback :confirm :discard)
          (change-desktop-world backend sub :id id :confirm (getf options :yes)))
         (:pull (pull-desktop-world backend (provider) :id id :channel (getf options :channel)
@@ -78,6 +80,18 @@
     (:discard (format stream "Working copy set aside at ~A~%" (getf result :path)))
     (:verify (format stream "~A  ~(~A~)  ~A~%" (getf result :id) (getf result :integrity)
                      (getf result :actual)))
+    (:epoch
+     (format stream "Desktop ~A  Origin ~A  Parent ~A~%Bundle ~A~%Installed tree ~A~%"
+             (getf result :id) (%ctl-str (getf result :origin) "legacy")
+             (%ctl-str (getf result :parent)) (%ctl-str (getf result :bundle-sha256))
+             (%ctl-str (getf result :tree-sha256)))
+     (when (getf result :registry)
+       (format stream "Registry ~A/~A~%" (getf result :registry) (getf result :channel)))
+     (format stream "Built on ~A  Running OS ~A  Restore point ~A~@[  ~A~]~%"
+             (%ctl-str (getf result :os-snapshot)) (%ctl-str (getf result :running-os))
+             (%ctl-str (getf result :os-restore-status)) (getf result :os-restore-subvol))
+     (format stream "Current ABI ~:[incompatible~;compatible~]~{  ~A~}~%"
+             (getf result :abi-compatible-p) (getf result :abi-reasons)))
     (:list
      (%ctl-print-table stream '("ID" "SCOPE" "STATE" "ORIGIN" "PARENT" "OS AT SAVE" "DESCRIPTION")
                        (loop for g in result for meta = (getf g :metadata)

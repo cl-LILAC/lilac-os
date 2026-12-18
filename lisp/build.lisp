@@ -485,6 +485,9 @@ desktop installs have a distinct namespace and cannot activate on install."
         (sb (getf plan :sameboy-lib)))
     (%build-ensure-dir dir #o755)
     (%build-copy-source gdir dir '("generix.asd" "lisp" "apps" "assets" "scripts"))
+    (dolist (name '("docs" "handbook"))
+      (when (%build-dir-p (format nil "~A/~A" gdir name))
+        (%build-copy-source gdir dir (list name))))
     (if prebuilt-core
         ;; Compatibility for callers packaging an opaque prebuilt executable.
         ;; Without compiling the staged tree we cannot attest its source paths.
@@ -533,7 +536,7 @@ Reject special files and escaping symlinks before invoking any staged code."
                                                   :directory dir :stage :snapshot))))))
 
 (defun %build-generation-manifest (dir plan &key sbcl-version parent parent-sha256
-                                                 os-snapshot abi-requires)
+                                                 os-snapshot os-restore-id abi-requires)
   (flet ((present (file) (%build-file-p (format nil "~A/~A" dir file))))
     (let ((shims (loop for so in *generix-bundled-shims*
                        when (present (format nil "build/~A" so)) collect so)))
@@ -555,10 +558,11 @@ Reject special files and escaping symlinks before invoking any staged code."
                                          :cl-lblm (format nil "~A/sources/lilac-os/" dir))))
               (when parent (list :parent parent :parent-sha256 parent-sha256))
               (when os-snapshot (list :os-snapshot os-snapshot))
+              (when os-restore-id (list :os-restore-id os-restore-id))
               (when abi-requires (list :abi-requires abi-requires))))))
 
 (defun %build-dump-generation (dir work plan &key expected-version parent parent-sha256
-                                              os-snapshot abi-requires)
+                                              os-snapshot os-restore-id abi-requires)
   "Build in an isolated SBCL process, then verify the packaged worker entry point.
 Return the completed manifest. No live session state crosses this boundary."
   (dolist (file '("generix.asd" "sources/cl-side2/cl-side2.asd" "sources/lilac-os/cl-lblm.asd"
@@ -586,7 +590,8 @@ Return the completed manifest. No live session state crosses this boundary."
                                 :directory dir :env env :stage :toolchain)))
          (manifest (%build-generation-manifest dir plan :sbcl-version version
                                                 :parent parent :parent-sha256 parent-sha256
-                                                :os-snapshot os-snapshot :abi-requires abi-requires)))
+                                                :os-snapshot os-snapshot :os-restore-id os-restore-id
+                                                :abi-requires abi-requires)))
     (when (and parent (not (equal version expected-version)))
       (%build-error :toolchain "Parent requires SBCL ~A. Found ~A. Restore its matching toolchain."
                     (or expected-version "(unknown)") version))
@@ -632,7 +637,7 @@ Return the completed manifest. No live session state crosses this boundary."
         (ignore-errors (sb-posix:unlink tmp))))))
 
 (defun build-world-generation (working-dir id output-path
-                               &key parent parent-sha256 os-snapshot abi-requires description on-progress)
+                               &key parent parent-sha256 os-snapshot os-restore-id abi-requires description on-progress)
   "Save WORKING-DIR as a new local desktop ID and return the archive path.
 The caller supplies lineage from hostd. This unprivileged operation builds
 only, leaving installation, policy and rollback decisions to the host."
@@ -662,9 +667,14 @@ only, leaving installation, policy and rollback decisions to the host."
              (unless (equal (%build-inputs dir) (%build-inputs source))
                (%build-error :snapshot "The working tree changed during capture. Save again."))
              (let* ((manifest (%read-data-file (format nil "~A/bundle-manifest.sexp" dir)))
+                    (revs (copy-tree (getf manifest :git-revs)))
                     (arch #+arm64 :aarch64 #-arm64 :x86_64)
-                    (plan (list :slot :desktop :id id :arch arch :git-revs (getf manifest :git-revs)
+                    (plan (list :slot :desktop :id id :arch arch :git-revs revs
                                 :description (or description (format nil "Local world based on ~A" parent)))))
+               ;; These revisions describe the base. Never claim that a saved
+               ;; user's source still exactly matches those checkouts.
+               (loop for (repo info) on revs by #'cddr
+                     when info do (setf (getf (getf revs repo) :dirty-p) t))
                (unless (and (eq (getf manifest :arch) arch)
                             (stringp (getf manifest :sbcl-version)))
                  (%build-error :snapshot "Missing generation compiler metadata or incompatible architecture"))
@@ -676,7 +686,8 @@ only, leaving installation, policy and rollback decisions to the host."
                (%emit-build-progress on-progress :dump-core 2 3 :running "Compiling the saved world")
                (%build-dump-generation dir work plan :expected-version (getf manifest :sbcl-version)
                                        :parent parent :parent-sha256 parent-sha256
-                                       :os-snapshot os-snapshot :abi-requires abi-requires))
+                                       :os-snapshot os-snapshot :os-restore-id os-restore-id
+                                       :abi-requires abi-requires))
              (%emit-build-progress on-progress :dump-core 2 3 :done "Verified the saved desktop worker")
              (%emit-build-progress on-progress :pack 3 3 :running "Packing the saved world")
              (%build-pack-tar-zst work id output)

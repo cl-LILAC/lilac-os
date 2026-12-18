@@ -70,6 +70,40 @@
     (loop for id in (sort (copy-list (getf status :ids)) #'string<)
           collect (%world-info status id))))
 
+(defun %world-restore-point (metadata snapshots)
+  ;; Two hosts can each have an os-001. A matching name alone neither
+  ;; identifies a recovery point nor authorizes a change to the boot target.
+  (let* ((id (getf metadata :os-snapshot))
+         (tag (getf metadata :os-restore-id))
+         (match (and id (find id snapshots :key #'os-snapshot-id :test #'equal)))
+         (meta (when match (os-snapshot-metadata match)))
+         (subvol (getf meta :restore-subvol)))
+    (cond ((null id) :none)
+          ((null tag) :untracked)
+          ((null match) :missing)
+          ((not (equal tag (getf meta :restore-id))) :different)
+          ((not (%valid-snapshot-subvol-p subvol)) :untracked)
+          (t (values :matched subvol)))))
+
+(defun desktop-world-epoch (backend &key id)
+  "Describe the desktop, signed origin and matching local OS restore point.
+Reporting a match never selects another root or changes the user's home."
+  (let* ((status (desktop-world-status backend))
+         (id (%world-base status id))
+         (info (%world-info status id))
+         (meta (getf info :metadata))
+         (snapshots (when (getf meta :os-restore-id) (list-os-snapshots backend))))
+    (multiple-value-bind (match source) (%world-restore-point meta snapshots)
+      (multiple-value-bind (ok reasons)
+          (check-generation-abi (getf meta :abi-requires) :entry-arch (getf meta :arch))
+        (append (list :id id :os-restore-status match :os-restore-subvol source
+                      :running-os (getf status :os-snapshot)
+                      :abi-compatible-p ok :abi-reasons reasons)
+                (loop for key in '(:origin :parent :parent-sha256 :bundle-sha256 :tree-sha256
+                                   :sbcl-version :arch :abi-requires :registry :channel
+                                   :os-snapshot :os-restore-id)
+                      append (list key (getf meta key))))))))
+
 (defun fork-desktop-world (backend &key id)
   "Fork or resume a private editable copy of ID, defaulting to the running generation."
   (let* ((base (%world-base (desktop-world-status backend) id))
@@ -144,7 +178,8 @@
          (id (%world-id (or id (%next-world-id status))))
          (meta (getf (%world-info status parent) :metadata))
          (digest (or (getf meta :bundle-sha256) (getf meta :tree-sha256)))
-         (os (getf status :os-snapshot)))
+         (os (getf status :os-snapshot))
+         (restore-id (getf status :os-restore-id)))
     (when (member id (getf status :ids) :test #'equal)
       (%generation-error "Generation ~A exists. Choose an unused child id." id))
     (%call-with-world-staging
@@ -159,7 +194,8 @@
                   (%generation-error "The working copy no longer matches parent ~A" parent))
                 (build-world-generation (getf snapshot :path) id archive
                                         :parent parent :parent-sha256 digest
-                                        :os-snapshot os :abi-requires (host-abi-requires)
+                                        :os-snapshot os :os-restore-id restore-id
+                                        :abi-requires (host-abi-requires)
                                         :description (or description (format nil "Saved from ~A" parent))
                                         :on-progress on-progress))
            (%world-rpc backend :world-thaw (list :id parent :token (getf snapshot :token))))
@@ -167,7 +203,7 @@
            (%install-personal-archive
             backend id archive sha
             (list :type :local :id id :sha256 sha :parent parent
-                  :parent-sha256 digest :os-snapshot os))))))))
+                  :parent-sha256 digest :os-snapshot os :os-restore-id restore-id))))))))
 
 (defun pull-desktop-world (backend provider &key id channel expected-sha256 on-progress)
   "Verify a signed desktop and install it privately, without changing any selection."
@@ -193,7 +229,7 @@
          (repo (find "generix" rows :key (lambda (r) (getf r :repo)) :test #'equal)))
     (when (getf metadata :parent)
       (unless repo (push (setf repo (list :repo "generix")) rows))
-      (nconc repo (list :world (loop for key in '(:parent :parent-sha256 :os-snapshot :sbcl-version)
+      (nconc repo (list :world (loop for key in '(:parent :parent-sha256 :os-snapshot :sbcl-version :os-restore-id)
                                      append (list key (getf metadata key))))))
     rows))
 

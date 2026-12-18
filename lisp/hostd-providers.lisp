@@ -1198,6 +1198,15 @@ Returns (VALUES form T) if PATH exists, or (VALUES NIL NIL) if missing."
                             :key #'os-snapshot-subvol :test #'equal)))
         (and snapshot (os-snapshot-id snapshot))))))
 
+(defun %btrfs-restore-subvol (id)
+  (format nil "@restore-points/~A" id))
+
+(defun %btrfs-subvolume (bin &rest args)
+  (multiple-value-bind (code out) (%run-program-capture bin (cons "subvolume" args))
+    (unless (zerop code)
+      (error "btrfs subvolume ~{~A~^ ~} failed (exit ~D): ~A" args code
+             (string-trim '(#\Space #\Tab #\Newline #\Return) out)))))
+
 (defmethod provider-create-snapshot ((provider btrfs-snapshot-provider) id
                                      &key description source-subvol pinned)
   (unless (%valid-snapshot-id-p id)
@@ -1206,47 +1215,47 @@ Returns (VALUES form T) if PATH exists, or (VALUES NIL NIL) if missing."
     (error "Invalid OS snapshot :description ~S" description))
   (when (and source-subvol (not (%valid-snapshot-subvol-p source-subvol)))
     (error "Invalid OS snapshot :source-subvol ~S" source-subvol))
-  (let ((desc-path (%btrfs-descriptor-path provider id)))
-    (when (%exists-p desc-path)
-      (error "OS snapshot ~A already exists" id))
-    (let* ((state (%btrfs-read-state provider))
-           (active-id (getf state :active))
-           (active-desc (and active-id (%btrfs-read-descriptor provider active-id)))
-           (src-subvol (or source-subvol
-                           (%btrfs-running-subvol)
-                           (and active-desc (getf active-desc :subvol))
-                           "@root"))
-           (btrfs-bin (%find-executable '("btrfs"))))
-      (unless btrfs-bin
-        (error "Cannot create OS snapshot ~A: btrfs binary not found" id))
-      (%with-btrfs-top
-       provider
-       (lambda (top)
-         (let ((snaps-root (format nil "~A/@snapshots" top))
-               (src-path (format nil "~A/~A" top src-subvol))
-               (dst-path (format nil "~A/@snapshots/~A" top id)))
-           (unless (%exists-p snaps-root)
-             (multiple-value-bind (code out)
-                 (%run-program-capture btrfs-bin (list "subvolume" "create" snaps-root))
-               (unless (zerop code)
-                 (error "Failed to create @snapshots subvolume (exit ~D): ~A"
-                        code (string-trim '(#\Space #\Tab #\Newline #\Return) out)))))
-           (when (%exists-p dst-path)
-             (error "Target btrfs subvolume @snapshots/~A already exists" id))
-           (multiple-value-bind (code out)
-               (%run-program-capture btrfs-bin (list "subvolume" "snapshot" src-path dst-path))
-             (unless (zerop code)
-               (error "btrfs subvolume snapshot ~A -> ~A failed (exit ~D): ~A"
-                      src-path dst-path code
-                      (string-trim '(#\Space #\Tab #\Newline #\Return) out)))))))
-      (let ((desc (list :id id
-                        :subvol (format nil "@snapshots/~A" id)
-                        :description (or description "")
-                        :created-at (get-universal-time)
-                        :pinned (not (null pinned))
-                        :metadata nil)))
-        (%btrfs-write-sexp-atomic desc-path desc)
-        (%btrfs-hydrate-snapshot id desc state)))))
+  (let* ((path (%btrfs-descriptor-path provider id))
+         (state (%btrfs-read-state provider))
+         (active (getf state :active))
+         (src (or source-subvol (%btrfs-running-subvol)
+                  (and active (getf (%btrfs-read-descriptor provider active) :subvol))
+                  "@root"))
+         (bin (or (%find-executable '("btrfs")) (error "Missing btrfs utility")))
+         (restore (%btrfs-restore-subvol id))
+         (boot (format nil "@snapshots/~A" id))
+         (desc (list :id id :subvol boot :description (or description "")
+                     :created-at (get-universal-time) :pinned (not (null pinned))
+                     :metadata (list :source-subvol src :restore-subvol restore
+                                     :restore-id (%world-token)))))
+    (when (%exists-p path) (error "OS snapshot ~A already exists" id))
+    (%with-btrfs-top
+     provider
+     (lambda (top)
+       (let ((from (format nil "~A/~A" top src))
+             (point (format nil "~A/~A" top restore))
+             (clone (format nil "~A/~A" top boot))
+             (created nil))
+         (dolist (name '("@snapshots" "@restore-points"))
+           (let ((root (format nil "~A/~A" top name)))
+             (unless (%exists-p root) (%btrfs-subvolume bin "create" root))
+             (unless (%world-subvolume-p root)
+               (error "Invalid snapshot namespace ~A" root))))
+         (when (or (%exists-p clone) (%exists-p point))
+           (error "Boot clone or restore point already exists for ~A" id))
+         ;; Keep a pristine recovery point even after the bootable clone
+         ;; acquires logs, package updates and configuration changes.
+         (unwind-protect
+              (progn
+                (%btrfs-subvolume bin "snapshot" "-r" from point)
+                (push point created)
+                (%btrfs-subvolume bin "snapshot" point clone)
+                (push clone created)
+                (%btrfs-write-sexp-atomic path desc)
+                (setf created nil))
+           (dolist (tree created)
+             (ignore-errors (%btrfs-subvolume bin "delete" tree)))))))
+    (%btrfs-hydrate-snapshot id desc state)))
 
 (defmethod provider-activate-snapshot ((provider btrfs-snapshot-provider) id
                                        &key (trial t) (max-trial-boots 2))
@@ -1333,13 +1342,13 @@ Returns (VALUES form T) if PATH exists, or (VALUES NIL NIL) if missing."
         (%with-btrfs-top
          provider
          (lambda (top)
-           (let ((sub-path (format nil "~A/~A" top subvol)))
-             (when (%exists-p sub-path)
-               (multiple-value-bind (code out)
-                   (%run-program-capture btrfs-bin (list "subvolume" "delete" sub-path))
-                 (unless (zerop code)
-                   (error "btrfs subvolume delete ~A failed (exit ~D): ~A"
-                          sub-path code (string-trim '(#\Space #\Tab #\Newline #\Return) out))))))))))
+           ;; Derive the paired path from the checked ID. Metadata alone
+           ;; never authorizes deletion of another subvolume.
+           (let* ((point (%btrfs-restore-subvol id))
+                  (paired (equal point (getf (getf desc :metadata) :restore-subvol))))
+             (dolist (tree (if paired (list subvol point) (list subvol)))
+               (let ((path (format nil "~A/~A" top tree)))
+                 (when (%exists-p path) (%btrfs-subvolume btrfs-bin "delete" path)))))))))
     (let ((dir (%btrfs-descriptor-dir provider id)))
       (when (%exists-p dir)
         (%delete-tree dir)))
@@ -1360,7 +1369,8 @@ Returns (VALUES form T) if PATH exists, or (VALUES NIL NIL) if missing."
   (unless (and (integerp keep) (>= keep 0))
     (error "Invalid :keep ~S (expected non-negative integer)" keep))
   (let* ((all (provider-list-snapshots provider))
-         (candidates (remove-if #'%snapshot-protected-p all))
+         (candidates (remove (%btrfs-running-id provider) (remove-if #'%snapshot-protected-p all)
+                             :key #'os-snapshot-id :test #'equal))
          (to-delete (reverse (nthcdr keep (sort candidates #'%snapshot-newer-p))))
          (deleted nil))
     (when to-delete

@@ -691,7 +691,7 @@ the target mount can be cleanly unmounted at the end of installation."
       (%inst-ensure-dir (%inst-join-path clean-root dir) #o755))
     (%inst-ensure-dir (%inst-join-path clean-root "tmp") #o1777)))
 
-(defun %inst-seal-desktop-seed (mount-root)
+(defun %inst-seal-desktop-seed (mount-root restore-id)
   "Move the live image's desktop into its own read-only subvolume.
 Minimal images have no desktop. Older images may have no bundle manifest."
   (let* ((slot (%inst-join-path mount-root "var/lib/lilac/generations/desktop"))
@@ -715,6 +715,7 @@ Minimal images have no desktop. Older images may have no bundle manifest."
                   (getf metadata :origin) :image
                   (getf metadata :working-dir) installed
                   (getf metadata :os-snapshot) "os-001"
+                  (getf metadata :os-restore-id) restore-id
                   (getf metadata :tree-sha256) (world-tree-sha256 tree)
                   (getf desc :metadata) metadata
                   (getf desc :id) id
@@ -771,6 +772,7 @@ installs systemd-boot + kernel + initrds, creates @snapshots/os-001, and unmount
          (network (getf spec :network))
          (clean-mount-root (%inst-trim-trailing-slash mount-root))
          (top-dir (format nil "~A-btrfs-top" clean-mount-root))
+         (baseline-id (%world-token))
          (mounted-stack nil))
     (flet ((do-mount (fstype options source target)
              (%inst-ensure-dir target #o755)
@@ -854,8 +856,9 @@ installs systemd-boot + kernel + initrds, creates @snapshots/os-001, and unmount
                                           :pinned nil
                                           :metadata (list :profile profile
                                                           :restore-subvol "@snapshots/os-001"
+                                                          :restore-id baseline-id
                                                           :desktop-generation
-                                                          (%inst-seal-desktop-seed clean-mount-root))))
+                                                          (%inst-seal-desktop-seed clean-mount-root baseline-id))))
              (%inst-write-sexp-file (%inst-join-path clean-mount-root "var/lib/lilac/os-generations/state.sexp")
                                     (list :slot :os
                                           :active "os-001"

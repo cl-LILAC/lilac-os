@@ -413,6 +413,7 @@
    #:build-world-generation
    #:world-tree-sha256
    #:desktop-world-status
+   #:desktop-world-epoch
    #:list-desktop-worlds
    #:fork-desktop-world
    #:save-desktop-world

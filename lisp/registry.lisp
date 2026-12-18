@@ -471,6 +471,10 @@ Signals REGISTRY-ERROR on malformed URLs or unsafe characters."
         (%reg-error :index ":wlroots must be a non-empty version string, got ~S" wlr)))
     abi))
 
+(defun %reg-restore-id-p (value)
+  (and (stringp value) (= 32 (length value))
+       (every (lambda (ch) (find ch "0123456789ABCDEF")) value)))
+
 (defun %reg-entry-world (entry)
   "Read the optional lineage attached to Generix's v1 source record."
   (let ((seen nil))
@@ -480,11 +484,14 @@ Signals REGISTRY-ERROR on malformed URLs or unsafe characters."
           (unless (and (not seen) (equal "generix" (getf row :repo))
                        (%reg-unique-plist-p world)
                        (loop for (k nil) on world by #'cddr
-                             always (member k '(:parent :parent-sha256 :os-snapshot :sbcl-version)))
+                             always (member k '(:parent :parent-sha256 :os-snapshot :os-restore-id :sbcl-version)))
                        (%slug-p (getf world :parent))
                        (not (equal (getf entry :id) (getf world :parent)))
                        (%reg-hex64-p (getf world :parent-sha256))
                        (or (null (getf world :os-snapshot)) (%slug-p (getf world :os-snapshot)))
+                       (or (null (getf world :os-restore-id))
+                           (and (getf world :os-snapshot)
+                                (%reg-restore-id-p (getf world :os-restore-id))))
                        (typep (getf world :sbcl-version) '(or null string)))
             (%reg-error :index "Invalid signed world ancestry for ~A" (getf entry :id)))
           (setf seen world))))))

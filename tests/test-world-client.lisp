@@ -28,6 +28,20 @@
 (world-client-check "A running desktop takes precedence over a pending trial"
                     (equal "old" (%world-base '(:running "old" :active "new"))))
 
+(let* ((metadata (list :os-snapshot "os-001" :os-restore-id (%world-token)))
+       (snapshot (make-instance 'os-snapshot :id "os-001" :subvol "@root"
+                                :metadata (list :restore-id (%world-token)
+                                                :restore-subvol "@snapshots/os-001"))))
+  (world-client-check "Never pair a foreign OS with the same numeric ID"
+                      (eq :different (%world-restore-point metadata (list snapshot))))
+  (setf (getf metadata :os-restore-id) (getf (os-snapshot-metadata snapshot) :restore-id))
+  (world-client-check "A matching epoch exposes the read-only restore source"
+                      (equal '(:matched "@snapshots/os-001")
+                             (multiple-value-list (%world-restore-point metadata (list snapshot)))))
+  (world-client-check "Missing and legacy anchors are reported separately"
+                      (and (eq :missing (%world-restore-point metadata nil))
+                           (eq :untracked (%world-restore-point '(:os-snapshot "os-001") nil)))))
+
 (let* ((sandbox (%reg-make-temp-dir "lilac-world-client"))
        (tree (format nil "~A/tree" sandbox))
        (file (format nil "~A/one" tree))
@@ -71,7 +85,8 @@
                                                            :trusted-keys (list wrong public)))
                 (digest (make-string 64 :initial-element #\a))
                 (manifest (list :id "gen-002" :slot :desktop :arch :x86_64 :parent "gen-001"
-                                :parent-sha256 digest :os-snapshot "os-001" :sbcl-version "2.6.11"))
+                                :parent-sha256 digest :os-snapshot "os-001" :os-restore-id (%world-token)
+                                :sbcl-version "2.6.11"))
                 (local (append (list :type :local :sha256 (compute-file-sha256 archive)) manifest))
                 (git (%world-git manifest)))
            (labels ((config (pub)
@@ -108,7 +123,7 @@
                                      (and (eq :verified (getf metadata :origin))
                                           (equal digest (getf metadata :parent-sha256))
                                           (equal (getf plan :sha256) (getf metadata :bundle-sha256))))
-                 (dolist (key '(:id :parent :parent-sha256 :os-snapshot :sbcl-version :arch))
+                 (dolist (key '(:id :parent :parent-sha256 :os-snapshot :os-restore-id :sbcl-version :arch))
                    (let ((changed (copy-list manifest)))
                      (setf (getf changed key) "different")
                      (world-client-check (format nil "Reject mismatched manifest ~S" key)

@@ -5,8 +5,9 @@
 ;;; ---------------------------------------------------------------------------
 
 (defun %ctl-default-hostd-socket-path ()
-  (if (boundp '*default-hostd-socket-path*)
-      (symbol-value '*default-hostd-socket-path*)
+  ;; Match the socket selected by Generix itself for private test sessions.
+  (or (and (plusp (sb-posix:geteuid)) (uiop:getenvp "LILAC_HOSTD_SOCKET"))
+      (and (boundp '*default-hostd-socket-path*) (symbol-value '*default-hostd-socket-path*))
       "/run/lilac/hostd.sock"))
 
 ;;; ---------------------------------------------------------------------------
@@ -1652,7 +1653,7 @@ Returns a plist describing global socket/format options and the parsed command."
   (format stream "  gen activate <slot> <id> [--no-trial] [--grace SECS] [--max-failures N]~%")
   (format stream "  gen rollback <slot> [id]~%")
   (format stream "  gen confirm <slot>~%")
-  (format stream "  world status | list | verify [ID]~%")
+  (format stream "  world status | list | verify [ID] | epoch [ID]~%")
   (format stream "  world fork [--id BASE] | discard [--id BASE] --yes~%")
   (format stream "  world save [--base BASE] [--id ID] [--description TEXT]~%")
   (format stream "  world trial ID | confirm | rollback [ID]~%")
