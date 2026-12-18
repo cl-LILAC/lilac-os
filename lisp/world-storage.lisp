@@ -364,22 +364,35 @@ personal generation when resolving the system ledger, including at root login."
       (%generation-error "No accessible generation ~A" id))
     (values desc slot-dir)))
 
-(defun %world-check-abi (slot-dir uid id &key global)
-  (let* ((descriptor (%world-lookup slot-dir uid id :global global))
-         (metadata (getf descriptor :metadata))
-         (arch (getf metadata :arch))
-         (requires (getf metadata :abi-requires)))
-    (when (or arch requires)
-      (multiple-value-bind (ok reasons)
-          (check-generation-abi requires :entry-arch arch)
-        (unless ok
-          (%generation-error "Desktop ~A is incompatible with this host: ~{~A~^, ~}" id reasons))))
-    id))
+(defun %world-checked-tree (descriptor path id)
+  "A signed delivery and an intact installation are independent facts.
+Check the installed files before launch or deriving a child. Legacy
+descriptors without a tree hash remain explicitly untracked."
+  (let ((expected (getf (getf descriptor :metadata) :tree-sha256)))
+    (when expected
+      (unless (and (%reg-hex64-p expected)
+                   (equal expected (handler-case (world-tree-sha256 path)
+                                     (error () nil))))
+        (%generation-error "Desktop ~A has changed since installation or cannot be verified" id)))))
+
+(defun %world-check-launch (slot-dir uid id &key global)
+  (multiple-value-bind (descriptor directory) (%world-lookup slot-dir uid id :global global)
+    (let* ((metadata (getf descriptor :metadata))
+           (arch (getf metadata :arch))
+           (requires (getf metadata :abi-requires)))
+      (when (or arch requires)
+        (multiple-value-bind (ok reasons)
+            (check-generation-abi requires :entry-arch arch)
+          (unless ok
+            (%generation-error "Desktop ~A is incompatible with this host: ~{~A~^, ~}" id reasons))))
+      (%world-checked-tree descriptor (format nil "~A/~A" directory id) id)
+      id)))
 
 (defun %world-base-identity (slot-dir uid id)
   (multiple-value-bind (desc dir) (%world-lookup slot-dir uid id)
     (let* ((path (format nil "~A/~A" dir id))
            (meta (getf desc :metadata)))
+      (%world-checked-tree desc path id)
       (values (or (getf meta :bundle-sha256) (getf meta :tree-sha256)
                   (world-tree-sha256 path))
               path))))
@@ -631,8 +644,8 @@ a user. Inspect only the hostd-controlled namespace, never the editable tree."
          (good (getf state :known-good)))
     (ecase op
       (:world-trial
-       (%world-check-abi slot-dir uid id)
-       (%world-check-abi slot-dir uid good)
+       (%world-check-launch slot-dir uid id)
+       (%world-check-launch slot-dir uid good)
        (when (or (equal id good) (equal id trial))
          (%generation-error "Generation ~A is already selected" id))
        (setf (getf state :active) id
@@ -645,7 +658,7 @@ a user. Inspect only the hostd-controlled namespace, never the editable tree."
                          (getf (getf (%world-lookup slot-dir uid active) :metadata) :parent))))
          (unless (and target (not (equal target active)))
            (%generation-error "No previous desktop generation selected"))
-         (%world-check-abi slot-dir uid target)
+         (%world-check-launch slot-dir uid target)
          (when (member target (getf state :unhealthy) :test #'equal)
            (%generation-error "Retry unhealthy generation ~A as a trial" target))
          (%world-promote state target))))
@@ -676,13 +689,13 @@ A stale compositor exit, timeout or readiness timer cannot affect a new trial."
       (%world-write-ledger ledger state))))
 
 (defun %world-login-selection (slot-dir uid)
-  "Re-check compatibility at login. OS rollback can change glibc or wlroots
+  "Re-check integrity and compatibility at login. OS rollback can change glibc or wlroots
 without touching desktop generations. Fall back only to an installed,
 compatible known-good and preserve the incompatible tree for inspection."
   (multiple-value-bind (state ledger personal) (%world-selection slot-dir uid)
     (let ((id (getf state :active)))
       (when id
-        (handler-case (%world-check-abi slot-dir uid id :global (not personal))
+        (handler-case (%world-check-launch slot-dir uid id :global (not personal))
           (os-generation-error (cause)
             (let ((fallback
                     (loop for candidate in (list (getf state :known-good)
@@ -690,7 +703,7 @@ compatible known-good and preserve the incompatible tree for inspection."
                                                  (and personal
                                                       (getf (%read-state slot-dir :desktop) :known-good)))
                           when (and candidate (not (equal candidate id))
-                                    (ignore-errors (%world-check-abi slot-dir uid candidate
+                                    (ignore-errors (%world-check-launch slot-dir uid candidate
                                                                      :global (not personal))))
                             return candidate)))
               (unless fallback (error cause))

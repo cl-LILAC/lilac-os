@@ -322,6 +322,16 @@
                              (not (%world-subvolume-p (format nil "~A/gen-legacy" slot))))))
                (install-generation-bundle-archive :desktop (%test-world-pack tmp uid "unused")
                                                   :root root)
+               (let ((path (format nil "~A/unused" slot)))
+                 (if (%world-subvolume-p path)
+                     (check "installed Btrfs tree refuses direct writes"
+                            (handler-case (progn (%test-world-write (format nil "~A/change" path) "x") nil)
+                              (file-error () t)))
+                     (progn
+                       (%test-world-write (format nil "~A/lisp/demo.lisp" path) "edit")
+                       (check "integrity drift prevents trials and new work based on changed bytes"
+                              (and (denied :world-trial '(:id "unused"))
+                                   (denied :world-fork '(:id "unused")))))))
                (stage-os-generation :desktop "gen-003" '("/bin/true") :root root :set-known-good t)
                (check "pruning removes sealed orphans and preserves private parents and forks"
                       (and (equal '("gen-abi" "unused")

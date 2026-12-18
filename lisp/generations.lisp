@@ -317,8 +317,13 @@ skips them. A malformed state.sexp signals OS-GENERATION-ERROR."
             for tombstone = (format nil "~A~~pruning" path)
             unless (or (member id protected :test #'equal)
                        (member id (%pinned-ids directory slot) :test #'equal))
-              do (sb-posix:rename path tombstone)
-                 (%world-delete-tree tombstone)
+              do (if (%world-subvolume-p path)
+                     ;; Btrfs removes the name in one operation, including for
+                     ;; read-only snapshots that the kernel refuses to rename.
+                     (%world-delete-tree path)
+                     (progn
+                       (sb-posix:rename path tombstone)
+                       (%world-delete-tree tombstone)))
               and collect id))))
 
 (defun prune-os-generations (slot &key (root *default-generations-root*) (keep 3))
