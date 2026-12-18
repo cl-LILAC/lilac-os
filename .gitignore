@@ -28,8 +28,8 @@ image/desktop/mkosi.extra/usr/local/bin/halt
 image/desktop/mkosi.extra/usr/local/bin/shutdown
 image/desktop/mkosi.extra/usr/local/libexec/lilac-spawn
 image/desktop/mkosi.extra/usr/local/libexec/lilac-auth
-image/desktop/mkosi.extra/opt/generix/
-image/desktop/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generix-desktop
+image/desktop/mkosi.extra/opt/generix
+image/desktop/mkosi.extra/usr/local/bin/lilac-build
 image/desktop/mkosi.extra/home/lilac/.config/generix/plugins/lilac-os-bridge/plugin.lisp
 image/hardware/mkosi.extra/usr/local/bin/cl-init
 image/hardware/mkosi.extra/usr/local/bin/lilac-logd
@@ -52,15 +52,6 @@ image/hardware/mkosi.extra/usr/local/bin/shutdown
 image/hardware/mkosi.extra/usr/local/libexec/lilac-spawn
 image/hardware/mkosi.extra/usr/local/libexec/lilac-auth
 image/hardware/mkosi.extra/opt/generix
-image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generix-desktop
-image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generix.asd
-image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/lisp/
-image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/apps/
-image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/assets/
-image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/scripts/
-image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/build/
-image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/lib/
-image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/bin/
 image/hardware/mkosi.extra/etc/skel/.config/generix/plugins/lilac-os-bridge/plugin.lisp
 image/hardware/mkosi.extra/etc/skel/.config/generix/plugins/personal-generix-config/
 image/hardware/mkosi.extra/etc/skel/.config/generix/config.lisp
@@ -75,3 +66,7 @@ image/hardware/mkosi.extra/usr/local/bin/nyxt
 *.img
 *~
 .DS_Store
+image/desktop/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/*
+!image/desktop/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generation.sexp
+image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/*
+!image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generation.sexp

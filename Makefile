@@ -3,6 +3,8 @@ CC           ?= cc
 SBCL_HEAP_MB ?= 256
 LILAC_INIT   ?= ../lilac-init
 GENERIX_DIR  ?= ../generix
+CL_SIDE2_DIR ?= $(GENERIX_DIR)/../cl-side2
+REBUILD_SHIMS ?= 1
 GENERIX_FONT_DIR ?= ../generix-font
 GLISH_DIR    ?= ../glish
 SIDE2_BIN    ?= $(HOME)/Repos/side2/dist/side2d
@@ -20,20 +22,23 @@ CTL_BIN      := build/lilac-ctl
 INSTALL_BIN  := build/lilac-install
 BUILD_BIN    := build/lilac-build
 GENERIX_CORE := build/generix-desktop
+GENERATION_FILES := generix-desktop bundle-manifest.sexp generix.asd lisp apps assets scripts build lib bin sources toolchain
+DESKTOP_GEN := image/desktop/mkosi.extra/var/lib/lilac/generations/desktop/gen-001
+HARDWARE_GEN := image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001
 INITRD_IMG   := build/lilac-initrd.cpio.zst
 
-.PHONY: test build-auth build-logd build-hostd build-ctl build-install build-builder build-glish build-generix-core build-bins build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial smoke-qemu-install stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop stage-hardware image-hardware image-hardware-fresh qemu-hardware smoke-qemu-hardware image boot-qemu clean
+.PHONY: test test-world-runtime build-auth build-logd build-hostd build-ctl build-install build-builder build-glish build-generix-core build-bins build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial smoke-qemu-install stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop stage-hardware image-hardware image-hardware-fresh qemu-hardware smoke-qemu-hardware image boot-qemu clean
 
 test: build-auth
-	$(SBCL) --noinform --non-interactive --load tests/run-tests.lisp
-	$(SBCL) --noinform --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-power-audio.lisp
-	$(SBCL) --noinform --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-guests.lisp
-	$(SBCL) --noinform --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-auth-policy.lisp
-	$(SBCL) --noinform --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-session.lisp
-	$(SBCL) --noinform --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-build.lisp
-	$(SBCL) --noinform --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-registry.lisp
-	$(SBCL) --noinform --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-registry-cli.lisp
-	$(SBCL) --noinform --non-interactive --load tests/test-generix-bridge.lisp
+	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --load tests/run-tests.lisp
+	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-power-audio.lisp
+	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-guests.lisp
+	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-auth-policy.lisp
+	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-session.lisp
+	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-build.lisp
+	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-registry.lisp
+	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-registry-cli.lisp
+	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --load tests/test-generix-bridge.lisp
 	./tests/test-sync-kernel.sh
 	./tests/test-pre-upgrade-snapshot.sh
 
@@ -43,7 +48,7 @@ build-auth:
 
 build-logd:
 	mkdir -p build
-	$(SBCL) --dynamic-space-size $(SBCL_HEAP_MB) --noinform --non-interactive \
+	$(SBCL) --dynamic-space-size $(SBCL_HEAP_MB) --noinform --no-sysinit --no-userinit --non-interactive \
 		--eval '(require :asdf)' \
 		--eval '(require :sb-posix)' \
 		--eval '(require :sb-bsd-sockets)' \
@@ -54,7 +59,7 @@ build-logd:
 
 build-hostd:
 	mkdir -p build
-	$(SBCL) --dynamic-space-size $(SBCL_HEAP_MB) --noinform --non-interactive \
+	$(SBCL) --dynamic-space-size $(SBCL_HEAP_MB) --noinform --no-sysinit --no-userinit --non-interactive \
 		--eval '(require :asdf)' \
 		--eval '(require :sb-posix)' \
 		--eval '(require :sb-bsd-sockets)' \
@@ -65,7 +70,7 @@ build-hostd:
 
 build-ctl:
 	mkdir -p build
-	$(SBCL) --dynamic-space-size $(SBCL_HEAP_MB) --noinform --non-interactive \
+	$(SBCL) --dynamic-space-size $(SBCL_HEAP_MB) --noinform --no-sysinit --no-userinit --non-interactive \
 		--eval '(require :asdf)' \
 		--eval '(require :sb-posix)' \
 		--eval '(require :sb-bsd-sockets)' \
@@ -76,7 +81,7 @@ build-ctl:
 
 build-install:
 	mkdir -p build
-	$(SBCL) --dynamic-space-size $(SBCL_HEAP_MB) --noinform --non-interactive \
+	$(SBCL) --dynamic-space-size $(SBCL_HEAP_MB) --noinform --no-sysinit --no-userinit --non-interactive \
 		--eval '(require :asdf)' \
 		--eval '(require :sb-posix)' \
 		--eval '(require :sb-bsd-sockets)' \
@@ -87,7 +92,7 @@ build-install:
 
 build-builder:
 	mkdir -p build
-	$(SBCL) --dynamic-space-size $(SBCL_HEAP_MB) --noinform --non-interactive \
+	$(SBCL) --dynamic-space-size $(SBCL_HEAP_MB) --noinform --no-sysinit --no-userinit --non-interactive \
 		--eval '(require :asdf)' \
 		--eval '(require :sb-posix)' \
 		--eval '(require :sb-bsd-sockets)' \
@@ -105,12 +110,27 @@ build-glish:
 		fi; \
 	fi
 
-build-generix-core:
-	mkdir -p build
-	GENERIX_DIR="$(GENERIX_DIR)" GENERIX_CORE_OUT="$(GENERIX_CORE).tmp" \
-		$(SBCL) --dynamic-space-size 512 --noinform --non-interactive \
-		--load scripts/build-generix-core.lisp
-	mv -f "$(GENERIX_CORE).tmp" "$(GENERIX_CORE)"
+# Build the same source-complete generation for mkosi and registry distribution.
+# Keep the old executable path usable through the link into its complete tree.
+build-generix-core: build-builder
+	CL_SIDE2_DIR="$(abspath $(CL_SIDE2_DIR))" $(BUILD_BIN) desktop \
+		--id gen-001 --output "$(CURDIR)/build/gen-001.tar.zst" \
+		--generix-dir "$(abspath $(GENERIX_DIR))" --lilac-os-dir "$(CURDIR)" \
+		--side2-bin "$(abspath $(SIDE2_BIN))" --sameboy-lib "$(abspath $(SAMEBOY_LIB))" \
+		$(if $(filter 1,$(REBUILD_SHIMS)),--rebuild-shims)
+	rm -rf build/gen-001
+	tar --zstd --no-same-owner -xf build/gen-001.tar.zst -C build
+	ln -sfn gen-001/generix-desktop "$(GENERIX_CORE)"
+
+test-world-runtime: build-generix-core
+	GENERIX_DIR="$(abspath $(GENERIX_DIR))" $(SBCL) --noinform --no-sysinit --no-userinit --script tests/test-world-runtime.lisp
+
+define stage-generation
+	rm -rf $(addprefix $(1)/,$(GENERATION_FILES)) image/$(2)/mkosi.extra/opt/generix
+	mkdir -p $(1) image/$(2)/mkosi.extra/opt
+	cp -a build/gen-001/. $(1)/
+	ln -sfn /var/lib/lilac/generations/desktop/gen-001 image/$(2)/mkosi.extra/opt/generix
+endef
 
 check-image-tools:
 	@missing=0; \
@@ -192,24 +212,9 @@ stage-desktop: build-bins build-glish build-initrd build-generix-core
 	ln -sf lilac-ctl image/desktop/mkosi.extra/usr/local/bin/reboot
 	ln -sf lilac-ctl image/desktop/mkosi.extra/usr/local/bin/halt
 	ln -sf lilac-ctl image/desktop/mkosi.extra/usr/local/bin/shutdown
-	install -Dm755 $(GENERIX_CORE) image/desktop/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generix-desktop
+	install -Dm755 $(BUILD_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-build
 	install -Dm644 plugins/lilac-os-bridge/plugin.lisp image/desktop/mkosi.extra/home/lilac/.config/generix/plugins/lilac-os-bridge/plugin.lisp
-	rm -rf image/desktop/mkosi.extra/opt/generix
-	mkdir -p image/desktop/mkosi.extra/opt/generix/build image/desktop/mkosi.extra/opt/generix/scripts
-	cp -a $(GENERIX_DIR)/generix.asd $(GENERIX_DIR)/lisp $(GENERIX_DIR)/apps $(GENERIX_DIR)/assets image/desktop/mkosi.extra/opt/generix/
-	cp -a $(GENERIX_DIR)/scripts/run-standalone.lisp image/desktop/mkosi.extra/opt/generix/scripts/
-	if [ -f "$(GENERIX_DIR)/Makefile" ]; then \
-		$(MAKE) -C "$(GENERIX_DIR)" -j1 side2; \
-	fi
-	install -Dm755 $(GENERIX_DIR)/build/libhal_wlroots.so image/desktop/mkosi.extra/opt/generix/build/libhal_wlroots.so
-	for so in libgenerix_font.so libgenerix_pty.so libgenerix_term.so libgenerix_ts.so libgenerix_side2.so libgenerix_gamepad.so libgenerix_gbc.so; do \
-		if [ -f "$(GENERIX_DIR)/build/$$so" ]; then \
-			install -Dm755 "$(GENERIX_DIR)/build/$$so" "image/desktop/mkosi.extra/opt/generix/build/$$so"; \
-		fi; \
-	done
-	if [ -d "$(GENERIX_DIR)/build/bootroms" ]; then \
-		cp -a "$(GENERIX_DIR)/build/bootroms" image/desktop/mkosi.extra/opt/generix/build/; \
-	fi
+	$(call stage-generation,$(DESKTOP_GEN),desktop)
 
 image-desktop: check-image-tools stage-desktop
 	cd image/desktop && mkosi -f build
@@ -283,45 +288,15 @@ stage-hardware: build-bins build-glish build-initrd build-generix-core
 			fi; \
 		done; \
 	fi
-	rm -rf image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/build \
-		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/lisp \
-		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/apps \
-		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/assets \
-		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/scripts \
-		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/lib \
-		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/bin \
-		image/hardware/mkosi.extra/opt/generix
-	mkdir -p image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/build \
-		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/scripts \
-		image/hardware/mkosi.extra/opt
-	install -Dm755 $(GENERIX_CORE) image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generix-desktop
-	cp -a $(GENERIX_DIR)/generix.asd $(GENERIX_DIR)/lisp $(GENERIX_DIR)/apps $(GENERIX_DIR)/assets image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/
-	cp -a $(GENERIX_DIR)/scripts/run-standalone.lisp image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/scripts/
-	if [ -f "$(GENERIX_DIR)/Makefile" ]; then \
-		$(MAKE) -C "$(GENERIX_DIR)" -j1 side2; \
+	$(call stage-generation,$(HARDWARE_GEN),hardware)
+	if [ -f "$(HARDWARE_GEN)/lib/libsameboy.so" ]; then \
+		install -Dm755 "$(HARDWARE_GEN)/lib/libsameboy.so" image/hardware/mkosi.extra/usr/local/lib/libsameboy.so; \
 	fi
-	install -Dm755 $(GENERIX_DIR)/build/libhal_wlroots.so image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/build/libhal_wlroots.so
-	for so in libgenerix_font.so libgenerix_pty.so libgenerix_term.so libgenerix_ts.so libgenerix_side2.so libgenerix_gamepad.so libgenerix_gbc.so; do \
-		if [ -f "$(GENERIX_DIR)/build/$$so" ]; then \
-			install -Dm755 "$(GENERIX_DIR)/build/$$so" "image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/build/$$so"; \
-		fi; \
-	done
-	if [ -d "$(GENERIX_DIR)/build/bootroms" ]; then \
-		cp -a "$(GENERIX_DIR)/build/bootroms" image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/build/; \
-	fi
-	if [ -f "$(SAMEBOY_LIB)" ]; then \
-		install -Dm755 "$(SAMEBOY_LIB)" image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/lib/libsameboy.so; \
-		install -Dm755 "$(SAMEBOY_LIB)" image/hardware/mkosi.extra/usr/local/lib/libsameboy.so; \
-	fi
-	if [ -x "$(SIDE2_BIN)" ]; then \
-		install -Dm755 "$(SIDE2_BIN)" image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/bin/side2d; \
-		ln -sf side2d image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/bin/side2; \
-		ln -sf side2d image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/bin/side2ctl; \
-		install -Dm755 "$(SIDE2_BIN)" image/hardware/mkosi.extra/usr/local/bin/side2d; \
+	if [ -x "$(HARDWARE_GEN)/bin/side2d" ]; then \
+		install -Dm755 "$(HARDWARE_GEN)/bin/side2d" image/hardware/mkosi.extra/usr/local/bin/side2d; \
 		ln -sf side2d image/hardware/mkosi.extra/usr/local/bin/side2; \
 		ln -sf side2d image/hardware/mkosi.extra/usr/local/bin/side2ctl; \
 	fi
-	ln -sfn /var/lib/lilac/generations/desktop/gen-001 image/hardware/mkosi.extra/opt/generix
 
 image-hardware: check-image-tools stage-hardware
 	cd image/hardware && mkosi -f build
@@ -372,7 +347,8 @@ clean:
 		image/desktop/mkosi.extra/usr/local/bin/shutdown \
 		image/desktop/mkosi.extra/usr/local/libexec/lilac-spawn \
 		image/desktop/mkosi.extra/usr/local/libexec/lilac-auth \
-		image/desktop/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generix-desktop \
+		image/desktop/mkosi.extra/usr/local/bin/lilac-build \
+		$(addprefix $(DESKTOP_GEN)/,$(GENERATION_FILES)) \
 		image/desktop/mkosi.extra/home/lilac/.config/generix/plugins/lilac-os-bridge/plugin.lisp \
 		image/desktop/mkosi.extra/opt/generix \
 		image/hardware/mkosi.output image/hardware/mkosi.cache image/hardware/mkosi.builddir \
@@ -397,15 +373,7 @@ clean:
 		image/hardware/mkosi.extra/usr/local/bin/shutdown \
 		image/hardware/mkosi.extra/usr/local/libexec/lilac-spawn \
 		image/hardware/mkosi.extra/usr/local/libexec/lilac-auth \
-		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generix-desktop \
-		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generix.asd \
-		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/lisp \
-		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/apps \
-		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/assets \
-		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/scripts \
-		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/build \
-		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/lib \
-		image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/bin \
+		$(addprefix $(HARDWARE_GEN)/,$(GENERATION_FILES)) \
 		image/hardware/mkosi.extra/etc/skel/.config/generix/plugins/lilac-os-bridge/plugin.lisp \
 		image/hardware/mkosi.extra/etc/skel/.config/generix/plugins/personal-generix-config \
 		image/hardware/mkosi.extra/etc/skel/.config/generix/config.lisp \

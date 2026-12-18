@@ -199,7 +199,11 @@ Returns (values exit-code stdout stderr)."
     (when (and cand (%build-file-p cand))
       (return-from %build-detect-file (namestring (truename cand))))))
 
-(defun default-desktop-build-spec (&key id generix-dir lilac-os-dir side2-bin sameboy-lib
+(defun %build-client-dir (gdir)
+  ;; A source build may select a checkout. Saved worlds never call detection.
+  (or (uiop:getenvp "CL_SIDE2_DIR") (format nil "~A/../cl-side2" gdir)))
+
+(defun default-desktop-build-spec (&key id generix-dir lilac-os-dir cl-side2-dir side2-bin sameboy-lib
                                         output-path (generations-root *default-generations-root*)
                                         (rebuild-shims nil) description)
   "Return a default pure-data desktop generation build spec plist."
@@ -226,6 +230,7 @@ Returns (values exit-code stdout stderr)."
           :id id
           :generix-dir gdir
           :lilac-os-dir ldir
+          :cl-side2-dir (or cl-side2-dir (%build-client-dir gdir))
           :side2-bin s2
           :sameboy-lib sb
           :output-path output-path
@@ -260,6 +265,10 @@ Returns (values exit-code stdout stderr)."
         (%build-error :validate ":generix-dir must be a non-empty path string"))
       (unless (and (stringp ldir) (plusp (length ldir)))
         (%build-error :validate ":lilac-os-dir must be a non-empty path string"))
+      (when (and (getf spec :cl-side2-dir)
+                 (not (and (stringp (getf spec :cl-side2-dir))
+                           (plusp (length (getf spec :cl-side2-dir))))))
+        (%build-error :validate ":cl-side2-dir must be a non-empty path string"))
       (unless (stringp desc)
         (%build-error :validate ":description must be a string"))
       (list :version 1
@@ -268,6 +277,7 @@ Returns (values exit-code stdout stderr)."
             :id id
             :generix-dir (string-right-trim "/" gdir)
             :lilac-os-dir (string-right-trim "/" ldir)
+            :cl-side2-dir (or (getf spec :cl-side2-dir) (%build-client-dir gdir))
             :side2-bin s2
             :sameboy-lib sb
             :output-path out
@@ -283,6 +293,7 @@ and build steps. Returns a pure-data plan plist suitable for CLI or GUI preview.
          (slot (getf norm :slot))
          (gdir (getf norm :generix-dir))
          (ldir (getf norm :lilac-os-dir))
+         (client (getf norm :cl-side2-dir))
          (groot (getf norm :generations-root))
          (id (or (getf norm :id) (next-generation-id slot :root groot)))
          (s2 (getf norm :side2-bin))
@@ -306,13 +317,14 @@ and build steps. Returns a pure-data plan plist suitable for CLI or GUI preview.
            (has-side2 (and s2 (%build-file-p s2)))
            (has-sameboy (and sb (%build-file-p sb)))
            (git-revs (list :generix (%build-git-info gdir)
+                           :cl-side2 (%build-git-info client)
                            :lilac-os (%build-git-info ldir)))
            (steps (remove nil
                           (list (when rebuild
                                   (format nil "Compile Generix C shims in ~A" gdir))
-                                (format nil "Dump pre-compiled generix-desktop SBCL core for ~A" id)
                                 (format nil "Assemble self-contained generation tree (~D shims~:[~;, bootroms~]~:[~;, libsameboy~]~:[~;, side2d~])"
                                         (length found-shims) has-bootroms has-sameboy has-side2)
+                                (format nil "Dump generix-desktop from staged sources for ~A" id)
                                 (when (getf norm :output-path)
                                   (format nil "Pack deterministic zstd bundle to ~A" (getf norm :output-path)))))))
       (unless (or has-wlroots rebuild)
@@ -324,6 +336,7 @@ and build steps. Returns a pure-data plan plist suitable for CLI or GUI preview.
             :arch #+arm64 :aarch64 #-arm64 :x86_64
             :generix-dir gdir
             :lilac-os-dir ldir
+            :cl-side2-dir client
             :shims found-shims
             :has-bootroms-p (and has-bootroms t)
             :side2-bin (when has-side2 s2)
@@ -342,6 +355,7 @@ and build steps. Returns a pure-data plan plist suitable for CLI or GUI preview.
   (format stream "  Architecture:   ~(~A~)~%" (getf plan :arch))
   (format stream "  Generix dir:    ~A~%" (getf plan :generix-dir))
   (format stream "  lilac-os dir:   ~A~%" (getf plan :lilac-os-dir))
+  (format stream "  cl-side2 dir:   ~A~%" (getf plan :cl-side2-dir))
   (let* ((revs (getf plan :git-revs))
          (grev (getf revs :generix))
          (lrev (getf revs :lilac-os)))
@@ -516,84 +530,249 @@ or ACTIVATE-P (supporting TRIAL-P probation). Returns the resulting OS-GENERATIO
 ;;; Desktop generation bundle builder (core + shims + assets + optional side2d)
 ;;; ---------------------------------------------------------------------------
 
-(defun %build-assemble-desktop-tree (plan target-dir core-path)
-  "Populate TARGET-DIR with a self-contained Generix desktop generation."
+(defparameter *desktop-source-roots*
+  '(:generix "./" :cl-side2 "sources/cl-side2/" :cl-lblm "sources/lilac-os/"))
+
+(defun %build-private-directory ()
+  ;; Exclusive creation, also when several saves run in the same second.
+  (let ((parent (or (uiop:getenvp "TMPDIR") "/tmp")))
+    (sb-posix:mkdtemp (format nil "~A/lilac-build-XXXXXX"
+                              (string-right-trim "/" (sb-ext:native-namestring
+                                                       (truename (sb-ext:parse-native-namestring parent))))))))
+
+(defun %build-copy-source (from to names)
+  (%build-ensure-dir to #o755)
+  (dolist (name names)
+    (let ((src (format nil "~A/~A" from name)))
+      (unless (%exists-p src)
+        (%build-error :assemble "Missing generation source ~A~A" src
+                      (if (equal name "cl-side2.asd") ". Set CL_SIDE2_DIR to the matching client checkout." "")))
+      (%build-run "cp" (list "-a" "--" src (format nil "~A/" to)) :stage :assemble))))
+
+(defun %build-stage-toolchain (dir)
+  "Pin a clean, matching SBCL compiler, including its shipped contributed systems."
+  (let* ((home (format nil "~A/toolchain/lib/sbcl" dir))
+         (license (find-if #'%build-file-p '("/usr/share/doc/sbcl/COPYING"
+                                             "/usr/share/doc/sbcl/copyright"
+                                             "/usr/share/licenses/sbcl/license.txt"))))
+    (unless (and license (%build-file-p "/usr/bin/sbcl")
+                 (%build-file-p "/usr/lib/sbcl/sbcl.core")
+                 (%build-dir-p "/usr/lib/sbcl/contrib"))
+      (%build-error :toolchain "Install SBCL with its core, contrib and license under /usr"))
+    (%build-copy-file "/usr/bin/sbcl" (format nil "~A/toolchain/bin/sbcl" dir) #o755)
+    (%build-copy-file "/usr/lib/sbcl/sbcl.core" (format nil "~A/sbcl.core" home) #o644)
+    (%build-run "cp" (list "-RL" "--" "/usr/lib/sbcl/contrib" home) :stage :toolchain)
+    (%build-copy-file license (format nil "~A/toolchain/COPYING" dir) #o644)
+    (when (%build-file-p "/usr/share/doc/sbcl/CREDITS")
+      (%build-copy-file "/usr/share/doc/sbcl/CREDITS" (format nil "~A/toolchain/CREDITS" dir) #o644))))
+
+(defun %build-assemble-desktop-tree (plan dir prebuilt-core)
+  "Capture the source and native inputs before compiling from this exact tree."
   (let ((gdir (getf plan :generix-dir))
-        (id (getf plan :id))
+        (os (getf plan :lilac-os-dir))
+        (client (getf plan :cl-side2-dir))
         (s2 (getf plan :side2-bin))
-        (sb (getf plan :sameboy-lib))
-        (bundled-shims nil))
-    (%build-ensure-dir target-dir #o755)
-    (%build-ensure-dir (format nil "~A/build" target-dir) #o755)
-    (%build-ensure-dir (format nil "~A/scripts" target-dir) #o755)
-    ;; 1. Pre-dumped core
-    (unless (string= core-path (format nil "~A/generix-desktop" target-dir))
-      (%build-copy-file core-path (format nil "~A/generix-desktop" target-dir) #o755))
-    (sb-posix:chmod (format nil "~A/generix-desktop" target-dir) #o755)
-    ;; 2. Generix sources, assets & standalone script
-    (%build-copy-file (format nil "~A/generix.asd" gdir)
-                      (format nil "~A/generix.asd" target-dir) #o644)
-    (dolist (sub '("lisp" "apps" "assets"))
-      (let ((src (format nil "~A/~A" gdir sub)))
-        (when (%build-dir-p src)
-          (%build-run "cp" (list "-a" src (format nil "~A/" target-dir)) :stage :assemble))))
-    (let ((rs (format nil "~A/scripts/run-standalone.lisp" gdir)))
-      (when (%build-file-p rs)
-        (%build-copy-file rs (format nil "~A/scripts/run-standalone.lisp" target-dir) #o644)))
-    ;; 3. All built Generix native .so shims + bootroms
+        (sb (getf plan :sameboy-lib)))
+    (%build-ensure-dir dir #o755)
+    (%build-copy-source gdir dir '("generix.asd" "lisp" "apps" "assets" "scripts"))
+    (if prebuilt-core
+        ;; Compatibility for callers packaging an opaque prebuilt executable.
+        ;; Without compiling the staged tree we cannot attest its source paths.
+        (%build-copy-file prebuilt-core (format nil "~A/generix-desktop" dir) #o755)
+        (progn
+          (%build-copy-source os (format nil "~A/sources/lilac-os" dir)
+                              '("cl-lblm.asd" "lisp" "scripts" "plugins"))
+          (%build-copy-source client (format nil "~A/sources/cl-side2" dir)
+                              '("cl-side2.asd" "src"))
+          (%build-stage-toolchain dir)))
     (dolist (so *generix-bundled-shims*)
       (let ((src (format nil "~A/build/~A" gdir so)))
         (when (%build-file-p src)
-          (%build-copy-file src (format nil "~A/build/~A" target-dir so) #o755)
-          (push so bundled-shims))))
-    (setf bundled-shims (nreverse bundled-shims))
-    (unless (member "libhal_wlroots.so" bundled-shims :test #'string=)
-      (%build-error :assemble "Missing required libhal_wlroots.so in ~A/build" gdir))
-    (let ((bdir (format nil "~A/build/bootroms" gdir)))
-      (when (%build-dir-p bdir)
-        (%build-run "cp" (list "-a" bdir (format nil "~A/build/" target-dir)) :stage :assemble)))
-    ;; 4. Optional libsameboy.so
+          (%build-copy-file src (format nil "~A/build/~A" dir so) #o755))))
+    (let ((roms (format nil "~A/build/bootroms" gdir)))
+      (when (%build-dir-p roms)
+        (%build-run "cp" (list "-a" "--" roms (format nil "~A/build/" dir)) :stage :assemble)))
     (when (and sb (%build-file-p sb))
-      (%build-ensure-dir (format nil "~A/lib" target-dir) #o755)
-      (%build-copy-file sb (format nil "~A/lib/libsameboy.so" target-dir) #o755))
-    ;; 5. Optional version-matched side2d + side2/side2ctl symlinks
+      (%build-copy-file sb (format nil "~A/lib/libsameboy.so" dir) #o755))
     (when (and s2 (%build-file-p s2))
-      (let ((bin-dir (%build-ensure-dir (format nil "~A/bin" target-dir) #o755)))
-        (%build-copy-file s2 (format nil "~A/side2d" bin-dir) #o755)
-        (ignore-errors (sb-posix:unlink (format nil "~A/side2" bin-dir)))
-        (ignore-errors (sb-posix:unlink (format nil "~A/side2ctl" bin-dir)))
-        (sb-posix:symlink "side2d" (format nil "~A/side2" bin-dir))
-        (sb-posix:symlink "side2d" (format nil "~A/side2ctl" bin-dir))))
-    ;; 6. Pure-data bundle manifest
-    (let ((manifest (list :format 1
-                          :slot (getf plan :slot)
-                          :id id
-                          :executable "generix-desktop"
-                          :arch (getf plan :arch)
-                          :description (getf plan :description)
-                          :created-at (get-universal-time)
-                          :git-revs (getf plan :git-revs)
-                          :shims bundled-shims
-                          :has-bootroms-p (and (%build-dir-p (format nil "~A/build/bootroms" target-dir)) t)
-                          :has-sameboy-p (and sb (%build-file-p sb) t)
-                          :has-side2-p (and s2 (%build-file-p s2) t))))
-      (%write-data-file (format nil "~A/bundle-manifest.sexp" target-dir) manifest)
-      manifest)))
+      (%build-copy-file s2 (format nil "~A/bin/side2d" dir) #o755)
+      (dolist (name '("side2" "side2ctl"))
+        (sb-posix:symlink "side2d" (format nil "~A/bin/~A" dir name))))))
+
+(defun %build-inputs (dir)
+  "Fingerprint all input bytes, modes, directory names and allowed helper links.
+Reject special files and escaping symlinks before invoking any staged code."
+  (let ((entries nil) (files nil))
+    (labels ((walk (prefix)
+               (dolist (name (sort (%directory-entries (concatenate 'string dir "/" prefix)) #'string<))
+                 (let* ((rel (concatenate 'string prefix name))
+                        (path (concatenate 'string dir "/" rel))
+                        (mode (sb-posix:stat-mode (sb-posix:lstat path))))
+                   (push (cons rel mode) entries)
+                   (cond ((sb-posix:s-isdir mode) (walk (concatenate 'string rel "/")))
+                         ((sb-posix:s-isreg mode) (push rel files))
+                         ((and (sb-posix:s-islnk mode)
+                               (member rel '("bin/side2" "bin/side2ctl") :test #'equal)
+                               (equal "side2d" (sb-posix:readlink path))))
+                         (t (%build-error :snapshot "Unsupported generation entry ~A" rel)))))))
+      (walk ""))
+    (list entries
+          (loop while files
+                for batch = (loop repeat 128 while files collect (pop files))
+                collect (nth-value 1 (%build-run "sha256sum" (list* "--zero" "--" batch)
+                                                  :directory dir :stage :snapshot))))))
+
+(defun %build-generation-manifest (dir plan &key sbcl-version parent parent-sha256
+                                                 os-snapshot abi-requires)
+  (flet ((present (file) (%build-file-p (format nil "~A/~A" dir file))))
+    (let ((shims (loop for so in *generix-bundled-shims*
+                       when (present (format nil "build/~A" so)) collect so)))
+      (dolist (required (if sbcl-version '("libhal_wlroots.so" "libgenerix_side2_grid.so")
+                            '("libhal_wlroots.so")))
+        (unless (member required shims :test #'string=)
+          (%build-error :assemble "Missing required ~A in ~A/build" required dir)))
+      (append (list :format 1 :slot (getf plan :slot) :id (getf plan :id)
+                    :executable "generix-desktop" :arch (getf plan :arch)
+                    :description (getf plan :description) :created-at (get-universal-time)
+                    :git-revs (getf plan :git-revs) :shims shims
+                    :has-bootroms-p (%build-dir-p (format nil "~A/build/bootroms" dir))
+                    :has-sameboy-p (present "lib/libsameboy.so")
+                    :has-side2-p (present "bin/side2d"))
+              (when sbcl-version
+                (list :sbcl-version sbcl-version :source-roots *desktop-source-roots*
+                      :build-roots (list :generix (format nil "~A/" dir)
+                                         :cl-side2 (format nil "~A/sources/cl-side2/" dir)
+                                         :cl-lblm (format nil "~A/sources/lilac-os/" dir))))
+              (when parent (list :parent parent :parent-sha256 parent-sha256))
+              (when os-snapshot (list :os-snapshot os-snapshot))
+              (when abi-requires (list :abi-requires abi-requires))))))
+
+(defun %build-dump-generation (dir work plan &key expected-version parent parent-sha256
+                                              os-snapshot abi-requires)
+  "Build in an isolated SBCL process, then verify the packaged worker entry point.
+Return the completed manifest. No live session state crosses this boundary."
+  (dolist (file '("generix.asd" "sources/cl-side2/cl-side2.asd" "sources/lilac-os/cl-lblm.asd"
+                  "sources/lilac-os/scripts/build-generix-core.lisp"))
+    (unless (%build-file-p (format nil "~A/~A" dir file))
+      (%build-error :snapshot "No development source ~A. Start from a development generation." file)))
+  (unless (%exists-p (format nil "~A/toolchain" dir))
+    ;; Compatibility with a source-complete generation predating toolchain
+    ;; bundling. Never silently rebuild it using a different compiler version.
+    (%build-stage-toolchain dir))
+  (let* ((sbcl (format nil "~A/toolchain/bin/sbcl" dir))
+         (home (sb-posix:mkdtemp (format nil "~A/home-XXXXXX" work)))
+         (exe (format nil "~A/generix-desktop" dir))
+         (env (list "PATH=/usr/bin:/bin" "LANG=C.UTF-8" "LC_ALL=C.UTF-8"
+                    (format nil "HOME=~A" home)
+                    (format nil "TMPDIR=~A" work)
+                    (format nil "SBCL_HOME=~A/toolchain/lib/sbcl" dir)
+                    (format nil "GENERIX_DIR=~A" dir)
+                    (format nil "CL_SIDE2_DIR=~A/sources/cl-side2" dir)
+                    (format nil "GENERIX_CORE_OUT=~A" exe)
+                    (if parent "LILAC_BUILD_WORLD=1" "LILAC_BUILD_WORLD=0")))
+         (flags '("--noinform" "--no-sysinit" "--no-userinit" "--non-interactive"))
+         (version (nth-value 1 (%build-run sbcl
+                                (append flags '("--eval" "(write-string (lisp-implementation-version))"))
+                                :directory dir :env env :stage :toolchain)))
+         (manifest (%build-generation-manifest dir plan :sbcl-version version
+                                                :parent parent :parent-sha256 parent-sha256
+                                                :os-snapshot os-snapshot :abi-requires abi-requires)))
+    (when (and parent (not (equal version expected-version)))
+      (%build-error :toolchain "Parent requires SBCL ~A. Found ~A. Restore its matching toolchain."
+                    (or expected-version "(unknown)") version))
+    (%write-data-file (format nil "~A/bundle-manifest.sexp" dir) manifest)
+    (let ((inputs (%build-inputs dir)))
+      (%build-run sbcl
+                  (append (list "--dynamic-space-size"
+                                (or (and (not parent) (uiop:getenvp "LILAC_BUILD_HEAP_MB")) "512"))
+                          flags '("--eval" "(setf *compile-verbose* nil *load-verbose* nil)"
+                                  "--load" "sources/lilac-os/scripts/build-generix-core.lisp"))
+                  :directory dir :env env :stage :dump-core)
+      (unless (%build-file-p exe)
+        (%build-error :dump-core "Compiler did not produce a fresh generix-desktop"))
+      (sb-posix:chmod exe #o755)
+      (let ((greeting (nth-value 1 (%build-run exe '("--worker") :directory work
+                                                :env env :stage :check-core))))
+        (unless (string= greeting "000008(:READY)")
+          (%build-error :check-core "Invalid desktop worker greeting ~S" greeting)))
+      ;; The compiler or journal must not change its own inputs. Compare the
+      ;; complete tree with only the newly produced executable held aside.
+      (let ((saved (format nil "~A/checked-core" home)))
+        (sb-posix:rename exe saved)
+        (unless (equal inputs (%build-inputs dir))
+          (%build-error :check-core "Generation files changed during compilation"))
+        (sb-posix:rename saved exe)))
+    manifest))
 
 (defun %build-pack-tar-zst (parent-dir entry-name output-path)
-  "Pack PARENT-DIR/ENTRY-NAME into a deterministic zstd tarball at OUTPUT-PATH atomically."
+  "Pack one generation and replace the output atomically after tar succeeds."
   (ensure-directories-exist (sb-ext:parse-native-namestring output-path))
-  (let ((tmp (format nil "~A.tmp.~D" output-path (sb-posix:getpid))))
+  (multiple-value-bind (fd tmp) (sb-posix:mkstemp (format nil "~A.tmp.XXXXXX" output-path))
+    (sb-posix:close fd)
     (unwind-protect
          (progn
            (%build-run "tar"
                        (list "--sort=name" "--owner=0" "--group=0" "--numeric-owner"
-                             "--zstd" "-C" parent-dir "-cf" tmp entry-name)
+                             "--hard-dereference" "--force-local" "--zstd"
+                             "-C" parent-dir "-cf" tmp "--" entry-name)
                        :stage :pack)
            (sb-posix:rename tmp output-path)
            output-path)
       (when (%exists-p tmp)
         (ignore-errors (sb-posix:unlink tmp))))))
+
+(defun build-world-generation (working-dir id output-path
+                               &key parent parent-sha256 os-snapshot abi-requires description on-progress)
+  "Save WORKING-DIR as a new local desktop ID and return the archive path.
+The caller supplies lineage from hostd. This unprivileged operation builds
+only, leaving installation, policy and rollback decisions to the host."
+  (when (zerop (sb-posix:geteuid))
+    (%build-error :snapshot "Save World must run as the desktop user, never root"))
+  (unless (and (%slug-p id) (%slug-p parent) (string/= id parent)
+               (stringp parent-sha256) (= (length parent-sha256) 64)
+               (every (lambda (c) (digit-char-p c 16)) parent-sha256))
+    (%build-error :snapshot "Expected a new generation ID and parent ID with SHA-256"))
+  (let* ((source (sb-ext:native-namestring (truename (uiop:ensure-directory-pathname working-dir))))
+         (output (sb-ext:native-namestring (merge-pathnames (uiop:parse-native-namestring output-path))))
+         (parent-dir (uiop:pathname-directory-pathname (sb-ext:parse-native-namestring output))))
+    (ensure-directories-exist parent-dir)
+    (when (uiop:string-prefix-p source (sb-ext:native-namestring (truename parent-dir)))
+      (%build-error :snapshot "Write the archive outside the working tree"))
+    (let* ((work (%build-private-directory))
+           (dir (format nil "~A/~A" work id)))
+      (unwind-protect
+           (progn
+             (%emit-build-progress on-progress :snapshot 1 3 :running "Capturing the working tree")
+             (%build-ensure-dir dir #o755)
+             (%build-run "cp" (list "-a" "--reflink=auto" "--no-preserve=links" "--"
+                                    (concatenate 'string source ".") (format nil "~A/" dir))
+                         :stage :snapshot)
+             ;; Validate links on the private copy before writing through any
+             ;; staged path. Hostd owns the descriptor and base reference.
+             (unless (equal (%build-inputs dir) (%build-inputs source))
+               (%build-error :snapshot "The working tree changed during capture. Save again."))
+             (let* ((manifest (%read-data-file (format nil "~A/bundle-manifest.sexp" dir)))
+                    (arch #+arm64 :aarch64 #-arm64 :x86_64)
+                    (plan (list :slot :desktop :id id :arch arch :git-revs (getf manifest :git-revs)
+                                :description (or description (format nil "Local world based on ~A" parent)))))
+               (unless (and (eq (getf manifest :arch) arch)
+                            (stringp (getf manifest :sbcl-version)))
+                 (%build-error :snapshot "Missing generation compiler metadata or incompatible architecture"))
+               (dolist (name '("generation.sexp" ".lilac/base.sexp" "generix-desktop"
+                               "bundle-manifest.sexp"))
+                 (let ((path (format nil "~A/~A" dir name)))
+                   (when (%exists-p path) (sb-posix:unlink path))))
+               (%emit-build-progress on-progress :snapshot 1 3 :done "Captured the working tree")
+               (%emit-build-progress on-progress :dump-core 2 3 :running "Compiling the saved world")
+               (%build-dump-generation dir work plan :expected-version (getf manifest :sbcl-version)
+                                       :parent parent :parent-sha256 parent-sha256
+                                       :os-snapshot os-snapshot :abi-requires abi-requires))
+             (%emit-build-progress on-progress :dump-core 2 3 :done "Verified the saved desktop worker")
+             (%emit-build-progress on-progress :pack 3 3 :running "Packing the saved world")
+             (%build-pack-tar-zst work id output)
+             (%emit-build-progress on-progress :pack 3 3 :done "Saved the world archive")
+             output)
+        (ignore-errors (%delete-tree work))))))
 
 (defun build-desktop-generation (plan-or-spec
                                  &key on-progress install-p activate-p (trial-p t)
@@ -608,14 +787,13 @@ Returns a pure-data result plist suitable for CLI --sexp or Generix GUI callers.
          (id (getf plan :id))
          (slot (getf plan :slot))
          (gdir (getf plan :generix-dir))
-         (ldir (getf plan :lilac-os-dir))
+         (client (getf plan :cl-side2-dir))
          (out-path (getf plan :output-path))
          (groot (getf plan :generations-root))
          (rebuild (getf plan :rebuild-shims))
          (total-steps (+ (if rebuild 1 0) 2 (if out-path 1 0) (if install-p 1 0)))
          (step 0)
-         (work-dir (format nil "/tmp/lilac-build-~A-~D-~D"
-                           id (sb-posix:getpid) (get-universal-time)))
+         (work-dir (%build-private-directory))
          (gen-stage (format nil "~A/~A" work-dir id)))
     (unwind-protect
          (progn
@@ -625,88 +803,70 @@ Returns a pure-data result plist suitable for CLI --sexp or Generix GUI callers.
              (incf step)
              (%emit-build-progress on-progress :compile-shims step total-steps :running
                                    (format nil "Compiling Generix C shims in ~A" gdir))
-             (%build-run "make" (list "-C" gdir "hal" "font" "pty" "term" "ts" "side2" "gamepad" "gbc")
-                         :check nil :stage :compile-shims)
+             (%build-run "make" (list "-C" gdir "-j1"
+                                      (format nil "CL_SIDE2_DIR=~A" (truename client))
+                                      "SIDE2_REQUIRE_NATIVE=1" "wlroots" "shader" "font"
+                                      "pty" "term" "ts" "side2" "gamepad" "gbc")
+                         :env (sb-ext:posix-environ) :stage :compile-shims)
              (%emit-build-progress on-progress :compile-shims step total-steps :done
                                    "Compiled Generix C shims"))
-           ;; Step B: dump generix-desktop SBCL core
            (incf step)
-           (let ((core-dst (format nil "~A/generix-desktop" gen-stage)))
-             (if prebuilt-core-path
-                 (progn
-                   (%emit-build-progress on-progress :dump-core step total-steps :running
-                                         (format nil "Using prebuilt desktop core ~A" prebuilt-core-path))
-                   (%build-copy-file prebuilt-core-path core-dst #o755))
-                 (progn
-                   (%emit-build-progress on-progress :dump-core step total-steps :running
-                                         (format nil "Dumping generix-desktop SBCL core for ~A" id))
-                   (%build-run "sbcl"
-                               (list "--dynamic-space-size"
-                                     (let ((mb (sb-ext:posix-getenv "LILAC_BUILD_HEAP_MB")))
-                                       (if (and mb (plusp (length mb))) mb "512"))
-                                     "--noinform" "--non-interactive"
-                                     "--load" (format nil "~A/scripts/build-generix-core.lisp" ldir))
-                               :directory ldir
-                               :env (append (list (format nil "GENERIX_DIR=~A" gdir)
-                                                  (format nil "GENERIX_CORE_OUT=~A" core-dst))
-                                            (remove-if (lambda (kv)
-                                                         (or (and (>= (length kv) 12)
-                                                                  (string= kv "GENERIX_DIR=" :end1 12))
-                                                             (and (>= (length kv) 17)
-                                                                  (string= kv "GENERIX_CORE_OUT=" :end1 17))))
-                                                       (sb-ext:posix-environ)))
-                               :stage :dump-core)))
-             (%emit-build-progress on-progress :dump-core step total-steps :done
-                                   (format nil "Desktop core ready (~D bytes)"
-                                           (or (%build-file-size core-dst) 0)))
-             ;; Step C: assemble self-contained directory tree
-             (incf step)
-             (%emit-build-progress on-progress :assemble step total-steps :running
-                                   (format nil "Assembling self-contained bundle ~A" id))
-             (let ((manifest (%build-assemble-desktop-tree plan gen-stage core-dst))
-                   (archive-path (or out-path (format nil "~A/~A.tar.zst" work-dir id)))
-                   (installed-gen nil))
-               (%emit-build-progress on-progress :assemble step total-steps :done
-                                     (format nil "Assembled ~D shims" (length (getf manifest :shims))))
-               ;; Step D: pack archive (either to requested output-path or temp archive for install)
-               (when (or out-path install-p)
-                 (when out-path
-                   (incf step)
-                   (%emit-build-progress on-progress :pack step total-steps :running
-                                         (format nil "Packing bundle archive ~A" out-path)))
-                 (%build-pack-tar-zst work-dir id archive-path)
-                 (when out-path
-                   (%emit-build-progress on-progress :pack step total-steps :done
-                                         (format nil "Wrote ~A (~D bytes)"
-                                                 out-path (or (%build-file-size out-path) 0)))))
-               ;; Step E: optional install into generations root
-               (when install-p
+           (%emit-build-progress on-progress :assemble step total-steps :running
+                                 (format nil "Staging sources and native files for ~A" id))
+           (%build-assemble-desktop-tree plan gen-stage prebuilt-core-path)
+           (%build-inputs gen-stage)
+           (%emit-build-progress on-progress :assemble step total-steps :done "Staged generation files")
+           (incf step)
+           (%emit-build-progress on-progress :dump-core step total-steps :running
+                                 (if prebuilt-core-path "Using prebuilt desktop core"
+                                     "Compiling staged generation sources"))
+           (let* ((manifest (if prebuilt-core-path
+                                (let ((fields (%build-generation-manifest gen-stage plan)))
+                                  (%write-data-file (format nil "~A/bundle-manifest.sexp" gen-stage) fields)
+                                  fields)
+                                (%build-dump-generation gen-stage work-dir plan)))
+                  (archive-path (or out-path (format nil "~A/~A.tar.zst" work-dir id)))
+                  (installed-gen nil))
+             (%emit-build-progress on-progress :dump-core step total-steps :done "Desktop core ready")
+             ;; Step D: pack archive (either to requested output-path or temp archive for install)
+             (when (or out-path install-p)
+               (when out-path
                  (incf step)
-                 (%emit-build-progress on-progress :install step total-steps :running
-                                       (format nil "Installing ~A into ~A/~(~A~)" id groot slot))
-                 (setf installed-gen
-                       (install-generation-bundle-archive slot archive-path
-                                                          :id id
-                                                          :root groot
-                                                          :activate-p activate-p
-                                                          :trial-p trial-p
-                                                          :set-known-good-p set-known-good-p))
-                 (%emit-build-progress on-progress :install step total-steps :done
-                                       (format nil "Installed ~(~A~)/~A" slot id)))
-               (list :ok t
-                     :slot slot
-                     :id id
-                     :arch (getf plan :arch)
-                     :output-path out-path
-                     :archive-bytes (when out-path (%build-file-size out-path))
-                     :installed-dir (when install-p
-                                      (format nil "~A/~(~A~)/~A" groot slot id))
-                     :active-p (and installed-gen (os-generation-active-p installed-gen))
-                     :trial-p (and installed-gen (os-generation-trial-p installed-gen))
-                     :git-revs (getf plan :git-revs)
-                     :shims (getf manifest :shims)
-                     :has-side2-p (getf manifest :has-side2-p)
-                     :has-sameboy-p (getf manifest :has-sameboy-p)))))
+                 (%emit-build-progress on-progress :pack step total-steps :running
+                                       (format nil "Packing bundle archive ~A" out-path)))
+               (%build-pack-tar-zst work-dir id archive-path)
+               (when out-path
+                 (%emit-build-progress on-progress :pack step total-steps :done
+                                       (format nil "Wrote ~A (~D bytes)"
+                                               out-path (or (%build-file-size out-path) 0)))))
+             ;; Step E: optional install into generations root
+             (when install-p
+               (incf step)
+               (%emit-build-progress on-progress :install step total-steps :running
+                                     (format nil "Installing ~A into ~A/~(~A~)" id groot slot))
+               (setf installed-gen
+                     (install-generation-bundle-archive slot archive-path
+                                                        :id id
+                                                        :root groot
+                                                        :activate-p activate-p
+                                                        :trial-p trial-p
+                                                        :set-known-good-p set-known-good-p))
+               (%emit-build-progress on-progress :install step total-steps :done
+                                     (format nil "Installed ~(~A~)/~A" slot id)))
+             (list :ok t
+                   :slot slot
+                   :id id
+                   :arch (getf plan :arch)
+                   :output-path out-path
+                   :archive-bytes (when out-path (%build-file-size out-path))
+                   :installed-dir (when install-p
+                                    (format nil "~A/~(~A~)/~A" groot slot id))
+                   :active-p (and installed-gen (os-generation-active-p installed-gen))
+                   :trial-p (and installed-gen (os-generation-trial-p installed-gen))
+                   :git-revs (getf plan :git-revs)
+                   :shims (getf manifest :shims)
+                   :has-side2-p (getf manifest :has-side2-p)
+                   :has-sameboy-p (getf manifest :has-sameboy-p))))
       (when (%exists-p work-dir)
         (ignore-errors (%delete-tree work-dir))))))
 

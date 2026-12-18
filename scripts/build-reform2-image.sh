@@ -14,6 +14,7 @@ set -euo pipefail
 #   /out/reform-boot/flash.bin
 #   /src/generix-font/dist/TTF (optional)
 #   /src-lilac-os/plugins/lilac-os-bridge/plugin.lisp
+#   /src-lilac-os/image/hardware/mkosi.extra/etc/lilac/policy.sexp
 #   /host-ssh/authorized_keys (optional)
 #   /host-ca/watson-lan-caddy-ca.crt (optional)
 #
@@ -49,7 +50,7 @@ deb http://deb.debian.org/debian unstable main non-free-firmware
 deb [arch=arm64 trusted=yes] https://mntre.com/reform-debian-repo reform main
 EOF
 
-BASE_CACHE="$OUT_DIR/reform-boot/debian-arm64-base.tar"
+BASE_CACHE="$OUT_DIR/reform-boot/debian-arm64-base-world-v1.tar"
 if [ -f "$BASE_CACHE" ] && [ "${REBUILD_BASE:-0}" != "1" ]; then
   echo "Reusing cached Debian arm64 base rootfs ($BASE_CACHE)..."
   tar -xf "$BASE_CACHE" -C "$ROOTFS"
@@ -68,7 +69,7 @@ else
     # Core Linux userspace (zero systemd PID 1)
     udev dbus dbus-user-session iwd dhcpcd-base iproute2 iputils-ping
     openssh-server chrony opendoas btrfs-progs kmod util-linux
-    passwd login locales tzdata ca-certificates curl zstd git vim-tiny
+    passwd login locales tzdata ca-certificates curl zstd tar coreutils acl libarchive13t64 git vim-tiny
     procps psmisc pciutils usbutils rfkill
     libzstd1 libpam0g libpam-modules libpam-runtime
     # PipeWire audio stack
@@ -113,6 +114,14 @@ done
 # Unpack self-contained desktop/aarch64 generation gen-001
 mkdir -p "$ROOTFS/var/lib/lilac/generations/desktop" "$ROOTFS/opt"
 tar --zstd -xf "$OUT_DIR/gen-001-aarch64.tar.zst" -C "$ROOTFS/var/lib/lilac/generations/desktop/"
+# Use the same pinned development bundle as the mkosi profiles. No cross-arch
+# SBCL reconstruction or implicit reliance on a checkout in the target home.
+gen="$ROOTFS/var/lib/lilac/generations/desktop/gen-001"
+for file in bundle-manifest.sexp generix.asd build/libgenerix_side2_grid.so \
+            sources/cl-side2/cl-side2.asd sources/lilac-os/scripts/build-generix-core.lisp \
+            toolchain/bin/sbcl toolchain/lib/sbcl/sbcl.core; do
+  test -f "$gen/$file" || { echo "Rebuild gen-001 using lilac-build desktop (missing $file)" >&2; exit 1; }
+done
 cat > "$ROOTFS/var/lib/lilac/generations/desktop/state.sexp" << 'EOF'
 (:slot :desktop :active "gen-001" :known-good "gen-001" :trial nil :trial-failures 0 :max-trial-failures 2 :grace-seconds 10.0 :unhealthy nil)
 EOF
@@ -200,16 +209,9 @@ cat > "$ROOTFS/etc/lilac/registries.sexp" << 'EOF'
    :enabled t)))
 EOF
 
-# Authorization policy (wheel/sudo desktop user can manage generations & services cleanly)
-cat > "$ROOTFS/etc/lilac/policy.sexp" << 'EOF'
-;; Pure-data authorization policy for lilac-hostd (ADR-011)
-((:match (:uid 0) :ops :all :action :allow)
- (:match :any :ops (:ping :list-providers :net-links :net-routes :net-dns :net-status :os-list :power-status :audio-status :auth-status :auth-verify :auth-revoke :session-list :session-get :session-login :session-unlock :session-lock :session-logout) :action :allow)
- (:match (:group "seat") :ops (:power-set-backlight :power-set-profile :audio-set-volume :audio-set-mute :audio-set-default) :action :allow)
- (:match (:group "wheel") :ops (:power-set-backlight :power-set-profile :audio-set-volume :audio-set-mute :audio-set-default :gen-install) :action :allow)
- (:match (:group "wheel") :ops (:net-up :net-down :net-dhcp :net-set-dns :os-create :os-delete :os-activate :os-confirm :os-rollback :os-prune :power-suspend :exec-privileged :service-control :system-power) :action :auth-required :ticket-ttl 300)
- (:match :any :ops :all :action :deny))
-EOF
+# Use the same hostd world policy as the hardware mkosi image.
+install -Dm644 /src-lilac-os/image/hardware/mkosi.extra/etc/lilac/policy.sexp \
+  "$ROOTFS/etc/lilac/policy.sexp"
 
 # Session config (Generix on seatd + imx-dcss/etnaviv GLES2)
 cat > "$ROOTFS/etc/lilac/session.sexp" << 'EOF'

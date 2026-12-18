@@ -4,6 +4,8 @@
 ;;;; Environment variables:
 ;;;;   GENERIX_CORE_OUT  Output executable path (default: build/generix-desktop)
 ;;;;   GENERIX_DIR       Path to Generix checkout (default: ../generix)
+;;;;   CL_SIDE2_DIR      Path to cl-side2 (default: sibling of Generix)
+;;;;   LILAC_BUILD_WORLD Apply the staged definition journal when set to 1
 
 (require :asdf)
 (require :sb-posix)
@@ -28,21 +30,54 @@
                   s
                   (concatenate 'string s "/")))))
 
-(let* ((lilac-root (%lilac-repo-root))
-       (generix-env (%lilac-env-nonempty "GENERIX_DIR"))
-       (generix-dir (truename
-                     (if generix-env
-                         (%lilac-ensure-dir-pathname
-                          (merge-pathnames generix-env *default-pathname-defaults*))
-                         (merge-pathnames "../generix/" lilac-root))))
-       (cl-lblm-asd (merge-pathnames "cl-lblm.asd" lilac-root))
-       (generix-asd (merge-pathnames "generix.asd" generix-dir)))
-  (format t "~&[build-generix-core] Loading cl-lblm from ~A~%" cl-lblm-asd)
-  (asdf:load-asd cl-lblm-asd)
+(defun %lilac-system-p (name)
+  (member (subseq name 0 (position #\/ name)) '("generix" "cl-side2" "cl-lblm")
+          :test #'string=))
+
+(defun %lilac-source-roots (root side2 os)
+  "Use one explicit set of origins during both compilation and image startup."
+  ;; generix.asd also supports standalone checkouts. Require the pinned ASD
+  ;; before evaluating it so it cannot fall back to a checkout in $HOME.
+  (let ((client (truename (merge-pathnames "cl-side2.asd" side2)))
+        (desktop (truename (merge-pathnames "generix.asd" root)))
+        (system (truename (merge-pathnames "cl-lblm.asd" os))))
+    (dolist (key '("CL_SOURCE_REGISTRY" "ASDF_OUTPUT_TRANSLATIONS"))
+      (sb-posix:unsetenv key))
+    (sb-posix:setenv "GENERIX_DIR" (sb-ext:native-namestring root) 1)
+    (sb-posix:setenv "CL_SIDE2_DIR" (sb-ext:native-namestring side2) 1)
+    (sb-posix:setenv "LILAC_OS_DIR" (sb-ext:native-namestring os) 1)
+    (asdf:clear-configuration)
+    (setf asdf:*central-registry* nil)
+    (asdf:initialize-source-registry
+     (list :source-registry (list :directory root) (list :directory side2)
+           (list :directory os) :ignore-inherited-configuration))
+    (asdf:initialize-output-translations
+     '(:output-translations (t :user-cache) :ignore-inherited-configuration))
+    (dolist (name (asdf:registered-systems))
+      (when (%lilac-system-p name) (asdf:clear-system name)))
+    (mapc #'asdf:load-asd (list system client desktop))))
+
+(let* ((os (%lilac-repo-root))
+       (root (truename (%lilac-ensure-dir-pathname
+                        (or (%lilac-env-nonempty "GENERIX_DIR")
+                            (merge-pathnames "../generix/" os)))))
+       (side2 (truename (%lilac-ensure-dir-pathname
+                         (or (%lilac-env-nonempty "CL_SIDE2_DIR")
+                             (merge-pathnames "../cl-side2/" root))))))
+  (%lilac-source-roots root side2 os)
+  (format t "~&[build-generix-core] Loading ~A, ~A and ~A~%" os side2 root)
   (asdf:load-system :cl-lblm)
-  (format t "~&[build-generix-core] Loading generix from ~A~%" generix-asd)
-  (asdf:load-asd generix-asd)
-  (asdf:load-system :generix))
+  (asdf:load-system :generix)
+  (let* ((pkg (find-package :generix.world))
+         (prepare (and pkg (find-symbol "PREPARE-IMAGE" pkg))))
+    (when (and prepare (fboundp prepare)) (funcall prepare)))
+  ;; Replay once in a fresh compiler process. Never LOAD writable changes in
+  ;; the session launcher or its sandbox workers.
+  (let ((journal (merge-pathnames ".lilac/changes.lisp" root)))
+    (when (and (equal "1" (%lilac-env-nonempty "LILAC_BUILD_WORLD"))
+               (probe-file journal))
+      (format t "~&[build-generix-core] Replaying ~A~%" journal)
+      (load journal :external-format :utf-8 :verbose nil :print nil))))
 
 (defun %reset-symbol-value-if-bound (package-name symbol-name new-value)
   (let* ((pkg (find-package package-name))
@@ -66,77 +101,59 @@
   (%reset-symbol-value-if-bound :generix.terminal "*TERM-LIB-LOADED*"    nil)
   (%reset-symbol-value-if-bound :generix.syntax "*TS-LIBRARY*"           nil)
   (%reset-symbol-value-if-bound :generix.side2  "*LIBRARY-LOADED*"       nil)
+  (%reset-symbol-value-if-bound :generix.side2  "*GRID-LIBRARY-LOADED*" nil)
+  (%reset-symbol-value-if-bound :generix.side2  "*GRID-SERIAL-SAP*" nil)
+  (%reset-symbol-value-if-bound :generix.shader-hal "*EGL-LIB-LOADED*" nil)
   (%reset-symbol-value-if-bound :generix.side2  "*PENDING-SAP*"          nil)
   (%reset-symbol-value-if-bound :generix.gbc-studio "*GBC-LIBRARY-LOADED*" nil)
   (%reset-symbol-value-if-bound :generix.gbc-studio "*GBC-GAMEPAD-LIBRARY-LOADED*" nil))
 
-(defun %relocate-generix-asdf-systems ()
-  "Re-point ASDF :generix system source directory and cached default icon paths
-to the live runtime checkout so /opt/generix/assets/... is used instead of the
-build host's source tree."
-  (let ((asd (ignore-errors (truename (merge-pathnames "generix.asd" *default-pathname-defaults*)))))
-    (when asd
-      (dolist (name (copy-list (asdf:registered-systems)))
-        (when (or (string= name "generix")
-                  (and (>= (length name) 8)
-                       (string= (subseq name 0 8) "generix/")))
-          (ignore-errors (asdf:clear-system name))))
-      (ignore-errors (asdf:load-asd asd))
-      ;; Mark pre-dumped Generix & cl-lblm systems immutable so external .asd
-      ;; plugins declaring :depends-on ("generix") resolve against the already-
-      ;; loaded image instead of recompiling generix/base at runtime.
-      (dolist (name (copy-list (asdf:registered-systems)))
-        (when (or (string= name "generix")
-                  (string= name "cl-lblm")
-                  (and (>= (length name) 8)
-                       (string= (subseq name 0 8) "generix/")))
-          (ignore-errors (asdf:register-immutable-system name))))
-      ;; Re-register default icon paths against the relocated :generix system root.
-      (let* ((pkg (find-package :generix.icons))
-             (icons-sym (and pkg (find-symbol "*ICONS*" pkg)))
-             (ids-sym (and pkg (find-symbol "*DEFAULT-IDS*" pkg)))
-             (reg-fn (and pkg (find-symbol "REGISTER-ICON-FILE" pkg))))
-        (when (and icons-sym (boundp icons-sym)
-                   ids-sym (boundp ids-sym)
-                   reg-fn (fboundp reg-fn))
-          (clrhash (symbol-value icons-sym))
-          (dolist (id (symbol-value ids-sym))
-            (funcall (symbol-function reg-fn)
-                     id
-                     (asdf:system-relative-pathname
-                      :generix (format nil "assets/icons/~(~A~).png" id)))))))))
-
-(defun %generix-core-directory ()
-  "Return the directory pathname containing the running generix-desktop binary, or NIL."
-  (let ((cand (or (and (boundp 'sb-ext:*core-pathname*) sb-ext:*core-pathname*)
-                  (first sb-ext:*posix-argv*))))
-    (when cand
-      (let ((resolved (ignore-errors (truename cand))))
-        (when resolved
-          (make-pathname :name nil :type nil :defaults resolved))))))
-
 (defun %ensure-generix-runtime-cwd ()
-  "Locate the self-contained Generix runtime directory (preferring the directory
-beside the running generix-desktop binary, then getcwd, $GENERIX_DIR, /opt/generix),
-chdir there, sync *DEFAULT-PATHNAME-DEFAULTS*, and relocate ASDF/icon paths."
-  (setf *default-pathname-defaults* (%lilac-ensure-dir-pathname (sb-posix:getcwd)))
-  (let* ((core-dir (%generix-core-directory))
-         (env-dir (%lilac-env-nonempty "GENERIX_DIR"))
-         (candidates (remove nil
-                             (list (when core-dir (namestring core-dir))
-                                   (namestring *default-pathname-defaults*)
-                                   (when env-dir
-                                     (namestring (%lilac-ensure-dir-pathname env-dir)))
-                                   "/opt/generix/"))))
-    (dolist (dir candidates)
-      (let ((so (merge-pathnames "build/libhal_wlroots.so" (pathname dir))))
-        (when (probe-file so)
-          (let* ((true-dir (truename (pathname dir)))
-                 (dir-str (string-right-trim "/" (namestring true-dir))))
-            (sb-posix:chdir dir-str)
-            (setf *default-pathname-defaults* (%lilac-ensure-dir-pathname true-dir)))
-          (return t)))))
-  (%relocate-generix-asdf-systems))
+  "Relocate to the running image only. A broken generation must fail closed."
+  (let* ((executable (truename sb-ext:*runtime-pathname*))
+         (root (uiop:pathname-directory-pathname executable))
+         (dir (string-right-trim "/" (sb-ext:native-namestring root)))
+         (toolchain (merge-pathnames "toolchain/lib/sbcl/" root))
+         (descriptor (cl-lblm::%read-data-file (format nil "~A/generation.sexp" dir)))
+         (manifest (cl-lblm::%read-data-file (format nil "~A/bundle-manifest.sexp" dir)))
+         (id (or (getf descriptor :id) (getf manifest :id))))
+    (sb-posix:chdir dir)
+    (setf *default-pathname-defaults* root
+          generix.worker::*generation-executable* executable)
+    ;; A shell used to launch the image may itself be a development shell.
+    ;; Prefer this generation's shims, even when such a shell has overrides.
+    (dolist (key '("GENERIX_SIDE2_GRID_LIBRARY" "GENERIX_TS_LIB" "GENERIX_SHADER_LIB"
+                   "GENERIX_GBC_LIBRARY" "GENERIX_GBC_GAMEPAD_LIBRARY"))
+      (sb-posix:unsetenv key))
+    (sb-posix:setenv "GENERIX_ROOT" dir 1)
+    (sb-posix:setenv "LILAC_GENERATION_DIR" dir 1)
+    (if id (sb-posix:setenv "LILAC_DESKTOP_GENERATION" id 1)
+        (sb-posix:unsetenv "LILAC_DESKTOP_GENERATION"))
+    (if (probe-file (merge-pathnames "sbcl.core" toolchain))
+        (sb-posix:setenv "SBCL_HOME" (sb-ext:native-namestring toolchain) 1)
+        (sb-posix:unsetenv "SBCL_HOME"))
+    (%lilac-source-roots root (merge-pathnames "sources/cl-side2/" root)
+                         (merge-pathnames "sources/lilac-os/" root))
+    ;; Plugin :depends-on edges must use the definitions in the dumped image.
+    ;; Explicit development reloads use the working tree, independent of ASDF.
+    (dolist (name (asdf:registered-systems))
+      (when (%lilac-system-p name) (asdf:register-immutable-system name)))
+    (dolist (pkg '(:generix.syntax :generix.shader-hal))
+      (%reset-symbol-value-if-bound pkg "*SOURCE-DIRECTORY*" (merge-pathnames "lisp/" root)))
+    (generix.icons:reload-icons)
+    ;; These defaults are otherwise computed in the private build HOME.
+    (setf generix.workbench::*notes-dir*
+          (merge-pathnames "Documents/SilverBulletAiMemory/" (user-homedir-pathname))
+          generix.workbench::*notes-outbox-dir*
+          (merge-pathnames ".local/state/generix/notes-outbox/" (user-homedir-pathname)))
+    (let ((quota (uiop:ensure-directory-pathname
+                  (or (uiop:getenvp "AI_QUOTA_STATE_DIR")
+                      (merge-pathnames "ai-quota/"
+                                       (uiop:ensure-directory-pathname
+                                        (or (uiop:getenvp "XDG_STATE_HOME")
+                                            (merge-pathnames ".local/state/" (user-homedir-pathname)))))))))
+      (setf generix.ai-quota::*ai-quota-state-dir* quota
+            generix.ai-quota::*default-ai-quota-state-dir* quota))))
 
 (defun %print-generix-desktop-usage (&optional (stream *standard-output*))
   (format stream "Usage: generix-desktop [OPTIONS]~%~%")
@@ -145,6 +162,7 @@ chdir there, sync *DEFAULT-PATHNAME-DEFAULTS*, and relocate ASDF/icon paths."
   (format stream "  -h, --help            Show this usage summary and exit~%")
   (format stream "      --version         Show version information and exit~%")
   (format stream "      --repl-port PORT  TCP port for live REPL server (default: 4005)~%")
+  (format stream "      --worker          Serve framed sandbox requests on stdin/stdout~%")
   (format stream "      --no-terminal     Do not auto-spawn an initial terminal window~%")
   (finish-output stream))
 
@@ -182,6 +200,19 @@ chdir there, sync *DEFAULT-PATHNAME-DEFAULTS*, and relocate ASDF/icon paths."
 
 (defun lilac-generix-desktop-main ()
   "Standalone toplevel entrypoint for the pre-dumped Generix + cl-lblm desktop image."
+  ;; No config, plugins, FFI, display connection, readiness or session for workers.
+  ;; Keep every byte of stdout reserved for the framed transport.
+  (when (equal (rest sb-ext:*posix-argv*) '("--worker"))
+    (handler-case
+        (progn
+          (sb-posix:unsetenv "LILAC_WORLD_TRIAL")
+          (let ((*standard-output* *error-output*)) (%ensure-generix-runtime-cwd))
+          (generix.worker::child-main)
+          (sb-ext:exit :code 0))
+      (error (c)
+        (format *error-output* "generix-desktop --worker: ~A~%" c)
+        (finish-output *error-output*)
+        (sb-ext:exit :code 1))))
   (multiple-value-bind (repl-port spawn-terminal-p)
       (%parse-generix-desktop-args (rest sb-ext:*posix-argv*))
     (handler-case
@@ -210,6 +241,9 @@ chdir there, sync *DEFAULT-PATHNAME-DEFAULTS*, and relocate ASDF/icon paths."
        (out-path (if out-env
                      (merge-pathnames out-env *default-pathname-defaults*)
                      (merge-pathnames "build/generix-desktop" lilac-root))))
+  (when (or generix.session::*active-session* (generix.worker:list-workers)
+            (remove sb-thread:*current-thread* (sb-thread:list-all-threads)))
+    (error "Refusing to save a running desktop, workers or background threads"))
   (ensure-directories-exist out-path)
   (%reset-generix-ffi-state)
   (format t "~&[build-generix-core] Saving executable core to ~A~%" out-path)
