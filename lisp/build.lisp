@@ -417,114 +417,23 @@ under a single valid slug top-level directory. Returns that top-level directory 
 (defun install-generation-bundle-archive (slot bundle-path
                                           &key id (root *default-generations-root*)
                                                activate-p (trial-p t)
-                                               set-known-good-p on-progress)
-  "Safely verify and atomically install a .tar.zst generation bundle archive into
-ROOT/SLOT/ID. Updates state.sexp when first generation in slot, SET-KNOWN-GOOD-P,
-or ACTIVATE-P (supporting TRIAL-P probation). Returns the resulting OS-GENERATION."
-  (multiple-value-bind (slot-dir slot-kw) (%slot-directory root slot)
-    (unless (and (stringp bundle-path) (%build-file-p bundle-path))
-      (%build-error :install-bundle "Bundle archive not found: ~A" bundle-path))
-    (when id
-      (unless (%slug-p id)
-        (%build-error :install-bundle "Invalid target generation id ~S" id)))
-    (%emit-build-progress on-progress :verify-archive 1 3 :running
-                          (format nil "Verifying bundle archive ~A" bundle-path))
-    (multiple-value-bind (_rc out _err)
-        (%build-run "tar" (list "--zstd" "-tf" bundle-path) :stage :verify-archive)
-      (declare (ignore _rc _err))
-      (let* ((entries (loop for line in (%split-char out #\Newline)
-                            when (plusp (length line)) collect line))
-             (top-dir (%validate-archive-entries entries))
-             (target-id (or id top-dir)))
-        (unless (%slug-p target-id)
-          (%build-error :install-bundle "Invalid resolved generation id ~S" target-id))
-        (%build-ensure-dir slot-dir #o755)
-        (let ((final-dir (format nil "~A/~A" slot-dir target-id))
-              (stage-dir (format nil "~A/~~staging-~D-~D" slot-dir (sb-posix:getpid) (get-universal-time))))
-          (when (%exists-p final-dir)
-            (%build-error :install-bundle "Generation ~A already exists in slot ~S" target-id slot-kw))
-          (%emit-build-progress on-progress :extract-bundle 2 3 :running
-                                (format nil "Extracting ~A into hidden staging area" target-id))
-          (unwind-protect
-               (progn
-                 (%build-ensure-dir stage-dir #o755)
-                 (%build-run "tar" (list "--zstd" "--no-same-owner" "-xf" bundle-path "-C" stage-dir)
-                             :stage :extract-bundle)
-                 (let* ((extracted (format nil "~A/~A" stage-dir top-dir))
-                        (manifest-path (format nil "~A/bundle-manifest.sexp" extracted))
-                        (manifest (when (%exists-p manifest-path)
-                                    (%read-data-file manifest-path)))
-                        (exe-name (or (and (listp manifest) (getf manifest :executable))
-                                      "generix-desktop"))
-                        (exe-staged (format nil "~A/~A" extracted exe-name)))
-                   (unless (%build-file-p exe-staged)
-                     (%build-error :extract-bundle
-                                   "Bundle is missing expected executable ~A" exe-name))
-                   (sb-posix:chmod exe-staged #o755)
-                   ;; Ensure bundled side2d helper (if present) is executable
-                   (let ((side2-staged (format nil "~A/bin/side2d" extracted)))
-                     (when (%build-file-p side2-staged)
-                       (sb-posix:chmod side2-staged #o755)))
-                   ;; Write normalized generation.sexp pointing to final absolute paths
-                   (let* ((final-exe (format nil "~A/~A" final-dir exe-name))
-                          (desc (or (and (listp manifest) (getf manifest :description))
-                                    "Installed LILAC generation bundle"))
-                          (created (or (and (listp manifest) (getf manifest :created-at))
-                                       (get-universal-time)))
-                          (meta (list :compositor :generix
-                                      :self-contained t
-                                      :working-dir final-dir
-                                      :arch (or (and (listp manifest) (getf manifest :arch))
-                                                #+arm64 :aarch64 #-arm64 :x86_64)
-                                      :git-revs (and (listp manifest) (getf manifest :git-revs))
-                                      :shims (and (listp manifest) (getf manifest :shims))
-                                      :has-side2-p (and (%build-file-p (format nil "~A/bin/side2d" extracted)) t)
-                                      :has-sameboy-p (and (%build-file-p (format nil "~A/lib/libsameboy.so" extracted)) t)))
-                          (descriptor (list :id target-id
-                                            :command (list final-exe)
-                                            :description desc
-                                            :created-at created
-                                            :metadata meta)))
-                     (%write-data-file (format nil "~A/generation.sexp" extracted) descriptor)
-                     ;; Atomic publish into <slot-dir>/<target-id>
-                     (sb-posix:rename extracted final-dir)
-                     ;; Update state.sexp atomically
-                     (let* ((existing-state (%read-state slot-dir slot-kw))
-                            (new-state
-                              (cond
-                                ((or (null existing-state) set-known-good-p)
-                                 (list :slot slot-kw
-                                       :active target-id
-                                       :known-good target-id
-                                       :trial nil
-                                       :trial-failures 0
-                                       :max-trial-failures 2
-                                       :grace-seconds 10.0
-                                       :unhealthy nil))
-                                (activate-p
-                                 (let ((kg (or (getf existing-state :known-good)
-                                               (getf existing-state :active)
-                                               target-id)))
-                                   (list :slot slot-kw
-                                         :active target-id
-                                         :known-good (if trial-p kg target-id)
-                                         :trial (when trial-p target-id)
-                                         :trial-failures 0
-                                         :max-trial-failures (or (getf existing-state :max-trial-failures) 2)
-                                         :grace-seconds (or (getf existing-state :grace-seconds) 10.0)
-                                         :unhealthy (remove target-id (getf existing-state :unhealthy)
-                                                            :test #'string=))))
-                                (t existing-state))))
-                       (when (or (null existing-state) set-known-good-p activate-p)
-                         (%write-data-file (format nil "~A/state.sexp" slot-dir) new-state))
-                       (%emit-build-progress on-progress :install-bundle 3 3 :done
-                                             (format nil "Installed ~(~A~)/~A~:[~; (active)~]~:[~; [trial]~]"
-                                                     slot-kw target-id
-                                                     (or activate-p (null existing-state))
-                                                     (and activate-p trial-p (not (null existing-state)))))
-                       (%staged-generation slot-kw target-id descriptor new-state)))))
-            (when (%exists-p stage-dir)
-              (ignore-errors (%delete-tree stage-dir)))))))))
+                                               set-known-good-p on-progress
+                                               proof owner-uid peer-uid)
+  "Stage and verify a private copy before publishing a sealed generation.
+ROOT, OWNER-UID and PEER-UID are supplied by trusted local code. Personal
+desktop installs have a distinct namespace and cannot activate on install."
+  (multiple-value-bind (directory slot-key) (%slot-directory root slot)
+    (when id (%world-check-id id))
+    (when (and owner-uid
+               (not (and (typep owner-uid '(integer 1 *)) (eq slot-key :desktop)
+                         (eql owner-uid peer-uid) (not activate-p) (not set-known-good-p)
+                         (member (getf proof :type) '(:registry :local)))))
+      (%build-error :install-bundle "Invalid personal desktop install"))
+    (%world-safe-directory directory)
+    (%call-with-generation-lock directory
+      (lambda ()
+        (%world-install-locked directory slot-key bundle-path id owner-uid peer-uid proof
+                               activate-p trial-p set-known-good-p on-progress)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Desktop generation bundle builder (core + shims + assets + optional side2d)

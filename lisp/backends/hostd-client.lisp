@@ -608,8 +608,10 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
                              :message "Bundle path must be a non-empty string"))
   (let ((res (%hostd-rpc backend :gen-install
                          (list :slot slot
-                               :bundle-path bundle-path
-                               :proof proof :id id
+                               :bundle-path (sb-ext:native-namestring
+                                             (merge-pathnames (sb-ext:parse-native-namestring bundle-path)))
+                               :proof proof
+                               :id id
                                :activate-p (and activate-p t)
                                :trial-p (and trial-p t)))))
     (%hostd-validate-fields backend :gen-install res

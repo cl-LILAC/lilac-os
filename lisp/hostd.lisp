@@ -458,7 +458,7 @@ Returns NIL when allowed, or a hostd error reply plist when denied/auth-required
 
 (defparameter *hostd-readonly-ops*
   '(:ping :list-providers :net-links :net-routes :net-dns :net-status
-    :os-list :power-status :audio-status
+    :os-list :power-status :audio-status :world-status
     :auth-status :auth-verify :auth-revoke
     :session-list :session-get :session-login :session-unlock
     :session-lock :session-logout))
@@ -638,6 +638,96 @@ Returns (values actual-peer policy-peer)."
         (when (find #\Newline raw-err)
           (setf res (append res (list :stderr-lines (%hostd-split-newlines raw-err)))))
         res))))
+
+;;; World RPCs accept IDs, not server directories or identities. The policy
+;;; gate authorizes the operation; SO_PEERCRED selects the only mutable user
+;;; namespace. System-wide :gen-install remains a separate administrative op.
+
+(defun %hostd-world-args (op args)
+  (let ((keys (case op
+                (:gen-install '(:slot :id :bundle-path :activate-p :trial-p :proof))
+                (:world-install '(:id :bundle-path :proof))
+                (:world-ready '(:id :session-id))
+                (:world-thaw '(:id :token))
+                (:world-discard '(:id :confirm))
+                ((:world-status :world-confirm) nil)
+                (t '(:id)))))
+    (unless (and (%proper-list-p args) (%plist-p args)
+                 (loop for (key) on args by #'cddr always (member key keys))
+                 (or (null (getf args :id)) (%slug-p (getf args :id)))
+                 (typep (getf args :activate-p) 'boolean)
+                 (typep (getf args :trial-p) 'boolean))
+      (%session-error :invalid-args "Invalid or unsupported arguments for ~S" op))))
+
+(defun %hostd-generation-result (g)
+  (list :slot (os-generation-slot g) :id (os-generation-id g)
+        :command (os-generation-command g) :description (os-generation-description g)
+        :status (os-generation-status g) :active-p (os-generation-active-p g)
+        :known-good-p (os-generation-known-good-p g) :trial-p (os-generation-trial-p g)
+        :unhealthy-p (os-generation-unhealthy-p g) :created-at (os-generation-created-at g)
+        :metadata (os-generation-metadata g)))
+
+(defun %hostd-world-status (srv provider root uid)
+  (let* ((slot (%slot-directory root :desktop))
+         (personal (%world-user-directory slot uid))
+         (local (%world-listed-ids personal uid))
+         (system (%world-listed-ids slot nil))
+         (running (when provider (%session-user-world provider uid)))
+         (snapshot (find-host-provider srv :snapshot))
+         (state (copy-list (%world-selection slot uid))))
+    (remf state :trial-token)
+    (append (list :generations-root root :user-generation-dir personal
+                  :work-root (%world-work-root root uid)
+                  :ids (sort (union local system :test #'equal) #'string<)
+                  :user-ids local :running (and running (%session-world-id running))
+                  :ready-p (and running (%session-record-trial-ready-p running))
+                  :os-snapshot (when (typep snapshot 'btrfs-snapshot-provider)
+                                 (%btrfs-running-id snapshot)))
+            state)))
+
+(defun %hostd-world-request (srv op args peer)
+  (%hostd-world-args op args)
+  (let* ((uid (getf peer :uid))
+         (id (getf args :id))
+         (sessions (find-host-provider srv :session))
+         (provider (and (typep sessions 'linux-session-provider) sessions))
+         (root (if provider (%session-world-root provider) *default-generations-root*))
+         (slot (%slot-directory root :desktop)))
+    (unless (and (typep uid '(integer 0 *))
+                 (or (plusp uid) (member op '(:gen-install :world-status :world-ready))))
+      (%session-error :permission-denied "A personal world requires a non-root peer"))
+    (case op
+      ((:gen-install :world-install)
+       (let ((personal (eq op :world-install)))
+         (unless (and (stringp (getf args :bundle-path))
+                      (if personal id (getf args :slot)))
+           (%session-error :invalid-args "Install requires a bundle path and valid target"))
+         (%hostd-generation-result
+          (install-generation-bundle-archive
+           (if personal :desktop (getf args :slot)) (getf args :bundle-path)
+           :root root :id id :owner-uid (and personal uid) :peer-uid uid
+           :proof (getf args :proof) :activate-p (getf args :activate-p)
+           :trial-p (getf args :trial-p t)))))
+      (:world-status (%hostd-world-status srv provider root uid))
+      ((:world-ready :world-confirm)
+       (unless provider (%session-error :provider-not-found "No desktop session provider"))
+       (if (eq op :world-ready)
+           (%session-world-ready provider uid (getf peer :pid) id (getf args :session-id))
+           (progn (%session-confirm-world provider slot uid)
+                  (%hostd-world-status srv provider root uid))))
+      (otherwise
+       (unless (and (eq op :world-rollback) (null id)) (%world-check-id id))
+       (%world-safe-directory slot)
+       (%call-with-generation-lock slot
+         (lambda ()
+           (ecase op
+             (:world-fork (%world-fork slot root uid (getf peer :gid) id))
+             (:world-freeze (%world-freeze slot root uid id))
+             (:world-thaw (%world-thaw root uid id (getf args :token)))
+             (:world-discard (%world-discard root uid id (getf args :confirm)))
+             ((:world-trial :world-rollback)
+              (%world-select slot uid op id)
+              (%hostd-world-status srv provider root uid)))))))))
 
 (defun %dispatch-hostd-request (srv req &optional conn)
   (let ((id (getf req :id))
@@ -874,39 +964,9 @@ Returns (values actual-peer policy-peer)."
                             :result (provider-prune-snapshots p :keep keep))
                       (%hostd-error-reply id :invalid-args
                                           ":os-prune :keep must be a non-negative integer")))))))
-          (:gen-install
-           (let ((slot (and (%plist-p args) (getf args :slot)))
-                 (bpath (and (%plist-p args) (getf args :bundle-path)))
-                 (gen-id (and (%plist-p args) (getf args :id)))
-                 (act-p (and (%plist-p args) (getf args :activate-p)))
-                 (trial-p (if (and (%plist-p args) (%hostd-plist-key-present-p args :trial-p))
-                              (getf args :trial-p)
-                              t))
-                 (groot (or (and (%plist-p args) (getf args :root))
-                            *default-generations-root*)))
-             (cond
-               ((or (null args) (not (%plist-p args)) (null slot) (not (stringp bpath)))
-                (%hostd-error-reply id :invalid-args
-                                    ":gen-install requires plist with :slot and :bundle-path"))
-               (t
-                (let ((g (install-generation-bundle-archive
-                          slot bpath
-                          :id gen-id
-                          :root groot
-                          :activate-p (and act-p t)
-                          :trial-p (and trial-p t))))
-                  (list :id id :ok t
-                        :result (list :slot (os-generation-slot g)
-                                      :id (os-generation-id g)
-                                      :command (os-generation-command g)
-                                      :description (os-generation-description g)
-                                      :status (os-generation-status g)
-                                      :active-p (os-generation-active-p g)
-                                      :known-good-p (os-generation-known-good-p g)
-                                      :trial-p (os-generation-trial-p g)
-                                      :unhealthy-p (os-generation-unhealthy-p g)
-                                      :created-at (os-generation-created-at g)
-                                      :metadata (os-generation-metadata g))))))))
+          ((:gen-install :world-install :world-status :world-ready :world-fork :world-freeze
+            :world-thaw :world-discard :world-trial :world-confirm :world-rollback)
+           (list :id id :ok t :result (%hostd-world-request srv op args actual-peer)))
           (:power-status
            (let ((p (%require-power-provider srv)))
              (if p

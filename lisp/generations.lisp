@@ -7,9 +7,9 @@
 ;;;   <root>/<slot>/<id>/generation.sexp  one immutable descriptor per generation
 ;;;   <root>/<slot>/state.sexp            which ids are active, known-good, trial
 ;;;
-;;; cl-init rewrites state.sexp on every transition once it is running. This
-;;; file only creates it, or replaces it when asked for a new known-good, and
-;;; pruning never writes it. Nothing here talks to the supervisor.
+;;; cl-init owns service slot transitions. Hostd keeps independent per-user
+;;; desktop selections in <root>/desktop/~users/<uid>/state.sexp, outside
+;;; all generation snapshots. Pruning never writes any ledger.
 ;;; ---------------------------------------------------------------------------
 
 (defvar *default-generations-root* "/var/lib/lilac/generations"
@@ -89,6 +89,25 @@ upcases the keyword and downcases the directory."
          (sb-posix:rmdir path))
         (t (sb-posix:unlink path))))
 
+(sb-alien:define-alien-routine ("flock" %generation-flock) sb-alien:int
+  (fd sb-alien:int) (operation sb-alien:int))
+
+(defun %call-with-generation-lock (directory function)
+  "Serialize publication, selection, fork and prune against the same slot.
+Use the directory fd so locking does not create a visible generation."
+  (let ((fd (sb-posix:open directory (logior sb-posix:o-directory sb-posix:o-nofollow))))
+    (unwind-protect
+         (progn
+           (unless (zerop (%generation-flock fd 6)) ; LOCK_EX | LOCK_NB
+             (%generation-error "Generation slot busy: ~A" directory))
+           (funcall function))
+      (sb-posix:close fd))))
+
+(defun %generation-sync-directory (directory)
+  (let ((fd (sb-posix:open directory (logior sb-posix:o-directory sb-posix:o-nofollow))))
+    (unwind-protect (sb-posix:fsync fd)
+      (sb-posix:close fd))))
+
 (defvar *data-readtable*
   (let ((readtable (copy-readtable nil)))
     (set-macro-character #\# (lambda (stream char)
@@ -152,10 +171,19 @@ either side has: keywords, T, NIL, strings, finite reals, and conses of those."
 (defun %read-descriptor (directory id)
   "Return the descriptor plist of generation ID, or NIL when it has none that
 cl-init would accept. Such directories are not generations and are left alone."
+  (unless (and (%slug-p id)
+               (ignore-errors
+                 (and (sb-posix:s-isdir
+                       (sb-posix:stat-mode (sb-posix:lstat (format nil "~A/~A" directory id))))
+                      (sb-posix:s-isreg
+                       (sb-posix:stat-mode
+                        (sb-posix:lstat (format nil "~A/~A/generation.sexp" directory id)))))))
+    (return-from %read-descriptor nil))
   (let ((descriptor (handler-case (%read-data-file
                                    (format nil "~A/~A/generation.sexp" directory id))
                       (os-generation-error () nil))))
     (and (consp descriptor) (%proper-list-p descriptor) (%plist-p descriptor)
+         (or (null (getf descriptor :id)) (equal id (getf descriptor :id)))
          (%command-p (getf descriptor :command))
          (typep (getf descriptor :description) '(or null string))
          (typep (getf descriptor :created-at) '(or null (integer 0 *)))
@@ -168,8 +196,8 @@ no state.sexp yet. A state that cannot be trusted signals OS-GENERATION-ERROR."
   (multiple-value-bind (state present) (%read-data-file (format nil "~A/state.sexp" directory))
     (when present
       (unless (and (%proper-list-p state) (%plist-p state)
-                   (every (lambda (key) (typep (getf state key) '(or null string)))
-                          '(:active :known-good :trial))
+                   (every (lambda (key) (or (null (getf state key)) (%slug-p (getf state key))))
+                          '(:active :known-good :trial :previous-good :trial-token))
                    (typep (getf state :trial-failures) '(or null (integer 0 *)))
                    (typep (getf state :max-trial-failures) '(or null (integer 1 *)))
                    (typep (getf state :grace-seconds) '(or null (real (0))))
@@ -179,7 +207,9 @@ no state.sexp yet. A state that cannot be trusted signals OS-GENERATION-ERROR."
             :trial (getf state :trial) :trial-failures (or (getf state :trial-failures) 0)
             :max-trial-failures (or (getf state :max-trial-failures) 2)
             :grace-seconds (or (getf state :grace-seconds) 15.0)
-            :unhealthy (getf state :unhealthy)))))
+            :unhealthy (getf state :unhealthy)
+            :previous-good (getf state :previous-good)
+            :trial-token (getf state :trial-token)))))
 
 (defun %staged-generation (slot id descriptor state)
   "The OS-GENERATION cl-init would report for this descriptor under STATE."
@@ -258,7 +288,8 @@ skips them. A malformed state.sexp signals OS-GENERATION-ERROR."
   (let ((state (or (%read-state directory slot)
                    (%generation-error "Slot ~S has no state.sexp, so its active generation ~
                                        is unknown: refusing to prune" slot))))
-    (remove nil (list (getf state :active) (getf state :known-good) (getf state :trial)))))
+    (remove nil (list (getf state :active) (getf state :known-good) (getf state :trial)
+                      (getf state :previous-good)))))
 
 (defun %newer-p (a b)
   (let ((created-a (or (os-generation-created-at a) 0))
@@ -266,29 +297,37 @@ skips them. A malformed state.sexp signals OS-GENERATION-ERROR."
     (or (> created-a created-b)
         (and (= created-a created-b) (string> (os-generation-id a) (os-generation-id b))))))
 
-(defun prune-os-generations (slot &key (root *default-generations-root*) (keep 3))
-  "Delete all but the KEEP newest generations staged for SLOT under ROOT, by
-creation time, and return the ids removed, oldest first. The active, known-good
-and trial generations are never deleted, whatever their age and whatever KEEP is.
+(defun %prune-slot (directory slot root keep)
+  (let ((generations (read-staged-generations slot :root root)))
+    (when generations (%pinned-ids directory slot))
+    (let ((protected (when (eq slot :desktop) (%world-extra-pins root directory))))
+      ;; Preserve every existing edge. A parent of a newly pruned leaf may
+      ;; become eligible on the next invocation, never before that leaf.
+      (dolist (gen generations)
+        (let ((parent (getf (os-generation-metadata gen) :parent)))
+          (when (%slug-p parent) (pushnew parent protected :test #'equal))))
+      ;; "~" is not a slug character, so tombstones are invisible to readers.
+      (dolist (name (%directory-entries directory))
+        (when (and (> (length name) 8) (string= "~pruning" name :start2 (- (length name) 8))
+                   (%slug-p (subseq name 0 (- (length name) 8))))
+          (%world-delete-tree (format nil "~A/~A" directory name))))
+      (loop for gen in (reverse (nthcdr keep (sort generations #'%newer-p)))
+            for id = (os-generation-id gen)
+            for path = (format nil "~A/~A" directory id)
+            for tombstone = (format nil "~A~~pruning" path)
+            unless (or (member id protected :test #'equal)
+                       (member id (%pinned-ids directory slot) :test #'equal))
+              do (sb-posix:rename path tombstone)
+                 (%world-delete-tree tombstone)
+              and collect id))))
 
-State is read again before each removal, and a slot whose state.sexp is missing
-or malformed is not pruned at all. A generation leaves the slot in one rename
-before its files are deleted, so cl-init never sees half of one. Symbolic links
-are removed, not followed, and state.sexp is not written."
+(defun prune-os-generations (slot &key (root *default-generations-root*) (keep 3))
+  "Remove old unreferenced generations, oldest first. Preserve the KEEP newest,
+all active, known-good and trial selections, ancestors, and desktop workspaces.
+A missing or malformed ledger prevents pruning. Never follow symbolic links."
   (check-type keep (integer 0 *))
   (%with-file-errors
     (multiple-value-bind (directory slot) (%slot-directory root slot)
-      ;; "~" is not a slug character, so these are invisible to every reader.
-      (dolist (name (%directory-entries directory))
-        (when (and (> (length name) 8) (string= "~pruning" name :start2 (- (length name) 8)))
-          (%delete-tree (format nil "~A/~A" directory name))))
-      (let ((generations (read-staged-generations slot :root root)))
-        (when generations
-          (%pinned-ids directory slot)  ; refuse before touching anything
-          (loop for generation in (reverse (nthcdr keep (sort generations #'%newer-p)))
-                for id = (os-generation-id generation)
-                for path = (format nil "~A/~A" directory id)
-                unless (member id (%pinned-ids directory slot) :test #'string=)
-                  do (sb-posix:rename path (format nil "~A~~pruning" path))
-                     (%delete-tree (format nil "~A~~pruning" path))
-                  and collect id))))))
+      (when (%exists-p directory)
+        (%call-with-generation-lock directory
+          (lambda () (%prune-slot directory slot root keep)))))))

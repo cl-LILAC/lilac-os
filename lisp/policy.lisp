@@ -21,10 +21,14 @@
            :session-lock :session-logout)
      :action :allow)
     (:match (:group "seat")
-     :ops (:power-set-backlight :power-set-profile :audio-set-volume :audio-set-mute :audio-set-default)
+     :ops (:power-set-backlight :power-set-profile :audio-set-volume :audio-set-mute :audio-set-default
+           :world-status :world-ready :world-fork :world-freeze :world-thaw
+           :world-install :world-trial :world-confirm :world-rollback :world-discard)
      :action :allow)
     (:match (:group "wheel")
-     :ops (:power-set-backlight :power-set-profile :audio-set-volume :audio-set-mute :audio-set-default)
+     :ops (:power-set-backlight :power-set-profile :audio-set-volume :audio-set-mute :audio-set-default
+           :world-status :world-ready :world-fork :world-freeze :world-thaw
+           :world-install :world-trial :world-confirm :world-rollback :world-discard)
      :action :allow)
     (:match (:group "wheel")
      :ops (:net-up :net-down :net-dhcp :net-set-dns
