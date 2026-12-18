@@ -22,7 +22,7 @@ CTL_BIN      := build/lilac-ctl
 INSTALL_BIN  := build/lilac-install
 BUILD_BIN    := build/lilac-build
 GENERIX_CORE := build/generix-desktop
-GENERATION_FILES := generix-desktop bundle-manifest.sexp generix.asd lisp apps assets scripts build lib bin sources toolchain
+GENERATION_FILES := generix-desktop bundle-manifest.sexp generix.asd lisp apps assets scripts build lib bin sources toolchain docs handbook
 DESKTOP_GEN := image/desktop/mkosi.extra/var/lib/lilac/generations/desktop/gen-001
 HARDWARE_GEN := image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001
 INITRD_IMG   := build/lilac-initrd.cpio.zst
@@ -197,6 +197,14 @@ smoke-qemu-serial:
 
 smoke-qemu-install:
 	./scripts/smoke-qemu-install.sh
+
+.PHONY: smoke-qemu-world
+WORLD_LIVE_IMAGE ?= image/hardware/mkosi.output/lilac-hardware.raw
+HERBARIUM_BIN ?=
+smoke-qemu-world: build-bins build-generix-core
+	$(MAKE) -C "$(LILAC_INIT)" all
+	python3 scripts/smoke-qemu-world.py "$(WORLD_LIVE_IMAGE)" --lilac-init "$(LILAC_INIT)" \
+		$(if $(HERBARIUM_BIN),--herbarium "$(HERBARIUM_BIN)")
 
 stage-desktop: build-bins build-glish build-initrd build-generix-core
 	install -Dm755 $(LILAC_INIT)/build/cl-init image/desktop/mkosi.extra/usr/local/bin/cl-init
