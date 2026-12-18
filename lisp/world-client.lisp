@@ -1,0 +1,221 @@
+(in-package #:cl-lblm)
+
+;;; The operator CLI and desktop share one model. The builder runs as the
+;;; requesting user. hostd owns the stable roots and the selection ledger.
+(defun %world-rpc (backend operation &optional arguments)
+  (let ((host (etypecase backend
+                (hostd-backend backend)
+                (lilac-system-backend (%sys-require-host backend operation)))))
+    (%hostd-rpc host operation arguments)))
+
+(defun %world-id (id)
+  (%world-check-id id))
+
+(defun %world-data-path (leaf)
+  (let ((xdg (sb-ext:posix-getenv "XDG_DATA_HOME"))
+        (home (sb-ext:posix-getenv "HOME")))
+    (flet ((absolute-p (s) (and (plusp (length s)) (char= #\/ (char s 0)))))
+      (format nil "~A/lilac/~A"
+              (string-right-trim "/"
+               (cond ((absolute-p xdg) xdg)
+                     ((absolute-p home) (concatenate 'string home "/.local/share"))
+                     (t (%generation-error "No absolute user data directory"))))
+              leaf))))
+
+(defun %world-pointer (id)
+  (%world-data-path (format nil "worlds/~A" (%world-id id))))
+
+(defun %world-link (id path)
+  ;; A second fork resumes the same workspace. Never replace existing user
+  ;; files or point a different generation at a previous working directory.
+  (let ((link (%world-pointer id)))
+    (ensure-directories-exist (sb-ext:parse-native-namestring link))
+    (cond ((not (%exists-p link)) (sb-posix:symlink path link))
+          ((not (and (sb-posix:s-islnk (sb-posix:stat-mode (sb-posix:lstat link)))
+                     (equal (sb-posix:readlink link) path)))
+           (%generation-error "Existing path ~A does not point to ~A" link path)))
+    link))
+
+(defun desktop-world-status (backend)
+  "Return the current user's selection, probation state and running generation."
+  (%world-rpc backend :world-status))
+
+(defun %world-base (status &optional requested)
+  (let ((env (sb-ext:posix-getenv "LILAC_DESKTOP_GENERATION")))
+    (%world-id (or requested (getf status :running) (and (plusp (length env)) env)
+                   (getf status :active)
+                   (%generation-error "No desktop generation selected")))))
+
+(defun %world-info (status id)
+  (%world-id id)
+  (let* ((personal (member id (getf status :user-ids) :test #'equal))
+         (dir (if personal (getf status :user-generation-dir)
+                  (format nil "~A/desktop" (getf status :generations-root))))
+         (desc (and (member id (getf status :ids) :test #'equal)
+                    (%read-descriptor dir id))))
+    (unless desc (%generation-error "No accessible desktop generation ~A" id))
+    (list :id id :slot :desktop :command (getf desc :command) :path (format nil "~A/~A" dir id)
+          :scope (if personal :user :system)
+          :description (getf desc :description) :created-at (getf desc :created-at)
+          :metadata (getf desc :metadata)
+          :running-p (equal id (getf status :running))
+          :active-p (equal id (getf status :active))
+          :known-good-p (equal id (getf status :known-good))
+          :trial-p (equal id (getf status :trial))
+          :unhealthy-p (not (null (member id (getf status :unhealthy) :test #'equal))))))
+
+(defun list-desktop-worlds (backend)
+  "List the public and private desktop generations selectable by this user."
+  (let ((status (desktop-world-status backend)))
+    (loop for id in (sort (copy-list (getf status :ids)) #'string<)
+          collect (%world-info status id))))
+
+(defun fork-desktop-world (backend &key id)
+  "Fork or resume a private editable copy of ID, defaulting to the running generation."
+  (let* ((base (%world-base (desktop-world-status backend) id))
+         (reply (%world-rpc backend :world-fork (list :id base))))
+    (%world-link base (getf reply :path))
+    reply))
+
+(defun change-desktop-world (backend operation &key id confirm)
+  "Stage a personal trial, confirm, roll back, or explicitly set aside a working copy."
+  (when id (%world-id id))
+  (ecase operation
+    (:trial (%world-rpc backend :world-trial (list :id (%world-id id))))
+    (:confirm (%world-rpc backend :world-confirm))
+    (:rollback (%world-rpc backend :world-rollback (when id (list :id id))))
+    (:discard
+     (unless confirm (%generation-error "Discard requires explicit confirmation"))
+     (let* ((status (desktop-world-status backend))
+            (id (%world-base status id))
+            (link (%world-pointer id))
+            (reply (%world-rpc backend :world-discard (list :id id :confirm t))))
+       ;; A stable discovery symlink resumes working when the next fork is created.
+       (when (and (getf reply :discarded) (%exists-p link)
+                  (sb-posix:s-islnk (sb-posix:stat-mode (sb-posix:lstat link)))
+                  (equal (sb-posix:readlink link) (format nil "~A/~A" (getf status :work-root) id)))
+         (sb-posix:unlink link))
+       reply))))
+
+(defun verify-desktop-world (backend &key id)
+  "Compare the sealed generation contents with the digest recorded at installation."
+  (let* ((status (desktop-world-status backend))
+         (info (%world-info status (%world-base status id)))
+         (expected (getf (getf info :metadata) :tree-sha256))
+         (actual (world-tree-sha256 (getf info :path))))
+    (list :id (getf info :id) :integrity (cond ((null expected) :untracked)
+                                              ((equal actual expected) :intact)
+                                              (t :modified))
+          :expected expected :actual actual)))
+
+(defun %world-archive-path (digest)
+  (unless (%reg-hex64-p digest) (%generation-error "Missing bundle digest"))
+  (%world-data-path (format nil "bundles/~A.tar.zst" digest)))
+
+(defun %call-with-world-staging (function)
+  (let ((dir (%world-data-path (format nil "bundles/.stage-~A" (%reg-next-nonce)))))
+    (ensure-directories-exist (sb-ext:parse-native-namestring dir))
+    (sb-posix:mkdir dir #o700)
+    (unwind-protect (funcall function dir)
+      (when (%exists-p dir) (%delete-tree dir)))))
+
+(defun %install-personal-archive (backend id archive digest proof)
+  ;; Keep exactly these bytes for a subsequent publish. Repacking an installed
+  ;; tree would leak generation.sexp and invalidate its chain of digests.
+  (let ((bundle (%world-archive-path digest)))
+    (let ((result (%world-rpc backend :world-install
+                              (list :id id :bundle-path archive :proof proof))))
+      (unless (equal (getf result :id) id)
+        (%generation-error "Unexpected world install response for ~A" id))
+      (sb-posix:rename archive bundle)
+      (list :id id :sha256 digest :bundle bundle :installed t))))
+
+(defun %next-world-id (status)
+  (format nil "gen-~3,'0D"
+          (1+ (reduce #'max (getf status :ids) :initial-value 0
+                      :key (lambda (id) (or (%parse-gen-number id) 0))))))
+
+(defun save-desktop-world (backend &key base id description on-progress)
+  "Build from a frozen copy. Install as a new selectable child without activating it."
+  (when (zerop (sb-posix:geteuid))
+    (%generation-error "Run Save World from your own login. It compiles personal Lisp code."))
+  (let* ((status (desktop-world-status backend))
+         (parent (%world-base status base))
+         (id (%world-id (or id (%next-world-id status))))
+         (meta (getf (%world-info status parent) :metadata))
+         (digest (or (getf meta :bundle-sha256) (getf meta :tree-sha256)))
+         (os (getf status :os-snapshot)))
+    (when (member id (getf status :ids) :test #'equal)
+      (%generation-error "Generation ~A exists. Choose an unused child id." id))
+    (%call-with-world-staging
+     (lambda (dir)
+       (let* ((archive (format nil "~A/~A.tar.zst" dir id))
+              (snapshot (%world-rpc backend :world-freeze (list :id parent))))
+         (unwind-protect
+              (progn
+                (unless digest (setf digest (getf snapshot :digest)))
+                (unless (and (%reg-hex64-p digest) (equal parent (getf snapshot :id))
+                             (equal digest (getf snapshot :digest)))
+                  (%generation-error "The working copy no longer matches parent ~A" parent))
+                (build-world-generation (getf snapshot :path) id archive
+                                        :parent parent :parent-sha256 digest
+                                        :os-snapshot os :abi-requires (host-abi-requires)
+                                        :description (or description (format nil "Saved from ~A" parent))
+                                        :on-progress on-progress))
+           (%world-rpc backend :world-thaw (list :id parent :token (getf snapshot :token))))
+         (let ((sha (compute-file-sha256 archive)))
+           (%install-personal-archive
+            backend id archive sha
+            (list :type :local :id id :sha256 sha :parent parent
+                  :parent-sha256 digest :os-snapshot os))))))))
+
+(defun pull-desktop-world (backend provider &key id channel expected-sha256 on-progress)
+  "Verify a signed desktop and install it privately, without changing any selection."
+  (let* ((plan (plan-generation-pull provider :channel (or channel (default-registry-channel
+                                                                    :desktop (detect-host-arch)))
+                                     :gen-id id :include-receipt t :on-progress on-progress))
+         (id (%world-id (getf plan :id))))
+    (when (and expected-sha256 (not (equal expected-sha256 (getf plan :sha256))))
+      (%reg-error :verify "Registry entry changed. Review the new digest before downloading."))
+    (unless (eq (getf plan :slot) :desktop)
+      (%reg-error :verify "Expected a desktop channel"))
+    (%call-with-world-staging
+     (lambda (dir)
+       (let ((dest (format nil "~A/~A.tar.zst" dir id)))
+         (fetch-verified-generation-bundle provider plan dest :on-progress on-progress)
+         (%install-personal-archive backend id dest (getf plan :sha256)
+                                    (%write-world-receipt dest plan)))))))
+
+(defun %world-git (metadata)
+  ;; The v1 index already signs open-ended per-repository provenance plists.
+  ;; Keep the top-level schema readable by existing Herbarium clients.
+  (let* ((rows (%build-git-revs-to-registry-git (getf metadata :git-revs)))
+         (repo (find "generix" rows :key (lambda (r) (getf r :repo)) :test #'equal)))
+    (when (getf metadata :parent)
+      (unless repo (push (setf repo (list :repo "generix")) rows))
+      (nconc repo (list :world (loop for key in '(:parent :parent-sha256 :os-snapshot :sbcl-version)
+                                     append (list key (getf metadata key))))))
+    rows))
+
+(defun publish-desktop-world (backend provider id channel &key signing-key on-progress)
+  "Publish a saved, intact world to an explicit channel and verify its signed receipt."
+  (unless (%reg-safe-token-p channel :allow-slash t)
+    (%reg-error :publish "Select a destination channel explicitly"))
+  (let* ((info (%world-info (desktop-world-status backend) id))
+         (meta (getf info :metadata))
+         (digest (getf meta :bundle-sha256))
+         (archive (%world-archive-path digest)))
+    (unless (or signing-key (typep provider 'herbarium-registry-provider))
+      (%reg-error :publish "A signed channel requires Herbarium or --signing-key"))
+    (unless (and (eq (getf (verify-desktop-world backend :id id) :integrity) :intact)
+                 (verify-file-sha256 archive digest))
+      (%reg-error :publish "Installed world or retained archive does not match the saved digest"))
+    (let* ((result (publish-generation-to-registry
+                    provider :bundle-path archive :channel channel :slot :desktop
+                    :gen-id id :arch (getf meta :arch) :description (getf info :description)
+                    :abi-requires (getf meta :abi-requires) :git (%world-git meta)
+                    :signing-key signing-key :on-progress on-progress))
+           (receipt (plan-generation-pull provider :channel channel :gen-id id)))
+      (unless (equal digest (getf receipt :sha256))
+        (%reg-error :verify "Published digest differs from the local generation"))
+      result)))

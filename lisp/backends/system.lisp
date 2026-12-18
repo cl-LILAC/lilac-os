@@ -201,10 +201,10 @@ is supplied."
   (confirm-os-generation-healthy (%sys-require-init backend :confirm-generation-healthy) slot))
 
 (defmethod install-os-generation-bundle ((backend lilac-system-backend) slot bundle-path
-                                         &key id activate-p (trial-p t))
+                                         &key id activate-p (trial-p t) proof)
   (install-os-generation-bundle (%sys-require-host backend :gen-install)
                                 slot bundle-path
-                                :id id
+                                :proof proof :id id
                                 :activate-p activate-p
                                 :trial-p trial-p))
 

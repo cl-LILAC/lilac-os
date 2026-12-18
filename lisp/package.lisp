@@ -410,6 +410,16 @@
    #:render-desktop-build-plan
    #:install-generation-bundle-archive
    #:build-desktop-generation
+   #:build-world-generation
+   #:world-tree-sha256
+   #:desktop-world-status
+   #:list-desktop-worlds
+   #:fork-desktop-world
+   #:save-desktop-world
+   #:verify-desktop-world
+   #:publish-desktop-world
+   #:pull-desktop-world
+   #:change-desktop-world
    #:build-and-push-desktop-generation
    #:parse-build-cli-args
    #:lilac-build-cli-main

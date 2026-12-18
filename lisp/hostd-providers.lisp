@@ -1179,6 +1179,25 @@ Returns (VALUES form T) if PATH exists, or (VALUES NIL NIL) if missing."
             (push (%btrfs-hydrate-snapshot entry desc state) snaps)))))
     (sort snaps #'%snapshot-older-p)))
 
+(defun %btrfs-running-subvol (&optional (path "/proc/self/mountinfo"))
+  "The kernel's root subvolume, independent of a pending next-boot selection."
+  (with-open-file (in path :if-does-not-exist nil)
+    (when in
+      (loop for line = (read-line in nil nil)
+            while line
+            for fields = (%hostd-split-whitespace line)
+            for subvol = (and (equal "/" (fifth fields))
+                              (equal "btrfs" (second (member "-" fields :test #'equal)))
+                              (string-left-trim "/" (fourth fields)))
+            when (%valid-snapshot-subvol-p subvol) return subvol))))
+
+(defun %btrfs-running-id (provider &optional (path "/proc/self/mountinfo"))
+  (let ((subvol (%btrfs-running-subvol path)))
+    (when subvol
+      (let ((snapshot (find subvol (provider-list-snapshots provider)
+                            :key #'os-snapshot-subvol :test #'equal)))
+        (and snapshot (os-snapshot-id snapshot))))))
+
 (defmethod provider-create-snapshot ((provider btrfs-snapshot-provider) id
                                      &key description source-subvol pinned)
   (unless (%valid-snapshot-id-p id)
@@ -1194,6 +1213,7 @@ Returns (VALUES form T) if PATH exists, or (VALUES NIL NIL) if missing."
            (active-id (getf state :active))
            (active-desc (and active-id (%btrfs-read-descriptor provider active-id)))
            (src-subvol (or source-subvol
+                           (%btrfs-running-subvol)
                            (and active-desc (getf active-desc :subvol))
                            "@root"))
            (btrfs-bin (%find-executable '("btrfs"))))
@@ -1294,6 +1314,8 @@ Returns (VALUES form T) if PATH exists, or (VALUES NIL NIL) if missing."
          (desc (%btrfs-read-descriptor provider id)))
     (unless desc
       (error "OS snapshot ~A not found" id))
+    (when (equal id (%btrfs-running-id provider))
+      (error "Refusing to delete running OS snapshot ~A" id))
     (when (and (stringp (getf state :active)) (string= id (getf state :active)))
       (error "Refusing to delete active OS snapshot ~A" id))
     (when (and (stringp (getf state :known-good)) (string= id (getf state :known-good)))

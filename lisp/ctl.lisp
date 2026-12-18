@@ -1389,6 +1389,7 @@ Returns a plist describing global socket/format options and the parsed command."
           (:fault      (%ctl-parse-fault tail base))
           (:logs       (%ctl-parse-logs tail base))
           (:log-submit (%ctl-parse-log-submit tail base))
+          (:world      (%ctl-parse-world tail base))
           (:gen        (%ctl-parse-gen tail base))
           (:os         (%ctl-parse-os tail base))
           (:mounts     (%ctl-parse-no-arg-command :mounts tail base))
@@ -1651,6 +1652,12 @@ Returns a plist describing global socket/format options and the parsed command."
   (format stream "  gen activate <slot> <id> [--no-trial] [--grace SECS] [--max-failures N]~%")
   (format stream "  gen rollback <slot> [id]~%")
   (format stream "  gen confirm <slot>~%")
+  (format stream "  world status | list | verify [ID]~%")
+  (format stream "  world fork [--id BASE] | discard [--id BASE] --yes~%")
+  (format stream "  world save [--base BASE] [--id ID] [--description TEXT]~%")
+  (format stream "  world trial ID | confirm | rollback [ID]~%")
+  (format stream "  world pull [--id ID] [--sha256 DIGEST] [--channel CH] [--registry NAME] [--registries-config FILE]~%")
+  (format stream "  world publish ID --channel CH [--registry NAME] [--registries-config FILE] [--signing-key FILE]~%")
   (format stream "  gen install <slot> <bundle.tar.zst> [--id ID] [--activate] [--no-trial]~%")
   (format stream "  gen remote-list [slot] [--registry NAME|URL] [--channel CH] [--arch ARCH] [--unsigned]~%")
   (format stream "  gen pull <slot> [--id ID] [--registry NAME|URL] [--channel CH] [--activate] [--no-trial] [--plan]~%")
@@ -2466,6 +2473,11 @@ output to STREAM. Returns (values structured-result exit-code)."
                            (%ctl-str (os-log-subsystem rec))
                            (os-log-message rec))))))
 
+        (:world
+         (let ((result (%ctl-execute-world backend parsed-opts)))
+           (emit result (lambda () (%ctl-print-world sub result stream))
+                 (if (and (eq sub :verify) (not (eq (getf result :integrity) :intact))) 1 0))))
+
         (:gen
          (ecase sub
            (:list
@@ -2508,7 +2520,7 @@ output to STREAM. Returns (values structured-result exit-code)."
             (let ((gen (install-os-generation-bundle
                         backend
                         (getf parsed-opts :slot)
-                        (getf parsed-opts :bundle-path)
+                        (sb-ext:native-namestring (truename (getf parsed-opts :bundle-path)))
                         :id (getf parsed-opts :id)
                         :activate-p (getf parsed-opts :activate-p)
                         :trial-p (getf parsed-opts :trial-p))))
@@ -2544,6 +2556,7 @@ output to STREAM. Returns (values structured-result exit-code)."
                           :channel channel
                           :gen-id (getf parsed-opts :id)
                           :require-signature (getf parsed-opts :require-signature)
+                          :include-receipt (not (getf parsed-opts :plan-only))
                           :allow-abi-mismatch (getf parsed-opts :allow-abi-mismatch))))
               (if (getf parsed-opts :plan-only)
                   (emit plan (lambda () (%ctl-print-pull-plan plan stream)))
@@ -2556,6 +2569,7 @@ output to STREAM. Returns (values structured-result exit-code)."
                                        backend
                                        slot
                                        dest
+                                       :proof (%write-world-receipt dest plan)
                                        :id (getf plan :id)
                                        :activate-p (getf parsed-opts :activate-p)
                                        :trial-p (getf parsed-opts :trial-p))))

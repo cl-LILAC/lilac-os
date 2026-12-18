@@ -325,12 +325,13 @@ The result is a plist (:SLOT keyword :FROM id-or-NIL :TO id :ROLLED-BACK T).")
     (declare (ignore slot))
     (%unsupported backend :confirm-generation-healthy)))
 
-(defgeneric install-os-generation-bundle (backend slot bundle-path &key id activate-p trial-p)
+(defgeneric install-os-generation-bundle (backend slot bundle-path &key id activate-p trial-p proof)
   (:documentation "Safely verify and atomically install a self-contained .tar.zst generation
 bundle at BUNDLE-PATH into SLOT, returning the resulting OS-GENERATION.
+PROOF identifies an optional detached registry receipt to verify at installation.
 When ACTIVATE-P is true, activates the new generation (in TRIAL-P probation by default).")
-  (:method ((backend os-backend) slot bundle-path &key id activate-p (trial-p t))
-    (declare (ignore slot bundle-path id activate-p trial-p))
+  (:method ((backend os-backend) slot bundle-path &key id activate-p (trial-p t) proof)
+    (declare (ignore slot bundle-path id activate-p trial-p proof))
     (%unsupported backend :gen-install)))
 
 (defclass os-event-stream () ()

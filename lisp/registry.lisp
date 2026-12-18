@@ -145,7 +145,7 @@
 
 (defun %reg-make-temp-dir (prefix)
   (let ((dir (format nil "/tmp/~A-~A" prefix (%reg-next-nonce))))
-    (%build-ensure-dir dir #o700)
+    (sb-posix:mkdir dir #o700)
     dir))
 
 (defun %reg-remove-tree (path)
@@ -293,12 +293,17 @@ INPUT may be NIL or a native file path string redirected to stdin."
        (loop for (k nil) on form by #'cddr
              always (keywordp k))))
 
+(defun %reg-unique-plist-p (form)
+  (and (%reg-plist-p form)
+       (loop for (key nil . rest) on form by #'cddr
+             never (loop for (other nil) on rest by #'cddr thereis (eq key other)))))
+
 (defun %reg-plist-has-key-p (plist key)
   (loop for (k nil) on plist by #'cddr
         thereis (eq k key)))
 
 (defun %reg-check-known-keys (plist allowed stage context)
-  (unless (%reg-plist-p plist)
+  (unless (%reg-unique-plist-p plist)
     (%reg-error stage "~A must be a keyword plist, got ~S" context plist))
   (loop for (k nil) on plist by #'cddr
         unless (member k allowed :test #'eq)
@@ -466,6 +471,24 @@ Signals REGISTRY-ERROR on malformed URLs or unsafe characters."
         (%reg-error :index ":wlroots must be a non-empty version string, got ~S" wlr)))
     abi))
 
+(defun %reg-entry-world (entry)
+  "Read the optional lineage attached to Generix's v1 source record."
+  (let ((seen nil))
+    (dolist (row (getf entry :git) seen)
+      (let ((world (getf row :world)))
+        (when world
+          (unless (and (not seen) (equal "generix" (getf row :repo))
+                       (%reg-unique-plist-p world)
+                       (loop for (k nil) on world by #'cddr
+                             always (member k '(:parent :parent-sha256 :os-snapshot :sbcl-version)))
+                       (%slug-p (getf world :parent))
+                       (not (equal (getf entry :id) (getf world :parent)))
+                       (%reg-hex64-p (getf world :parent-sha256))
+                       (or (null (getf world :os-snapshot)) (%slug-p (getf world :os-snapshot)))
+                       (typep (getf world :sbcl-version) '(or null string)))
+            (%reg-error :index "Invalid signed world ancestry for ~A" (getf entry :id)))
+          (setf seen world))))))
+
 (defun %reg-validate-index-entry (entry)
   (%reg-check-known-keys entry
                          '(:id :created-at :description :blob :sha256 :size-bytes :abi-requires :git)
@@ -491,8 +514,9 @@ Signals REGISTRY-ERROR on malformed URLs or unsafe characters."
     (unless (and (integerp size-bytes) (>= size-bytes 0))
       (%reg-error :index "Entry ~A :size-bytes must be a non-negative integer" id))
     (%reg-validate-abi-requires abi)
-    (when (and git (not (and (listp git) (every #'%reg-plist-p git))))
+    (when (and git (not (and (listp git) (every #'%reg-unique-plist-p git))))
       (%reg-error :index "Entry ~A :git must be a list of plists" id))
+    (%reg-entry-world entry)
     (append (list :id id
                   :created-at created-at
                   :description (or description "")
@@ -617,6 +641,11 @@ Signals REGISTRY-ERROR on malformed URLs or unsafe characters."
           (when (and arch (not (eq arch (getf existing-ch :arch))))
             (%reg-error :index "Channel ~A has :arch ~S, cannot publish :arch ~S"
                         channel (getf existing-ch :arch) arch))
+          (let ((prior (registry-index-find-entry existing-ch entry-id)))
+            (when (and prior (or (%reg-entry-world prior) (%reg-entry-world norm-entry))
+                       (or (not (equal (getf prior :sha256) (getf norm-entry :sha256)))
+                           (not (equal (%reg-entry-world prior) (%reg-entry-world norm-entry)))))
+              (%reg-error :publish "A saved world id cannot be reassigned. Publish a new id.")))
           (let* ((filtered (remove entry-id (getf existing-ch :entries)
                                    :key (lambda (e) (getf e :id))
                                    :test #'string=))
@@ -1465,6 +1494,7 @@ annotated with :registry, :channel, :slot, :arch, :latest-p, :abi-compatible-p, 
                               :abi-requires (getf entry :abi-requires)
                               :abi-compatible-p compat-p
                               :abi-reasons reasons
+                              :world (%reg-entry-world entry)
                               :git (getf entry :git))
                         rows))))))
         (values (nreverse rows) sig-result index)))))
@@ -1652,7 +1682,7 @@ Returns a pure-data summary plist."))
                                   (host-abi (detect-host-abi))
                                   (require-signature t)
                                   (allow-abi-mismatch nil)
-                                  on-progress)
+                                  include-receipt on-progress)
   "Fetch index, verify Ed25519 signature (fail-closed by default), select entry,
 and run ABI compatibility preflight. Returns a pure-data pull plan plist."
   (let ((total 3))
@@ -1709,6 +1739,11 @@ and run ABI compatibility preflight. Returns a pure-data pull plan plist."
                     :abi-compatible-p compat-p
                     :abi-reasons reasons
                     :signature sig-result
+                    :receipt (when (and include-receipt sig-result)
+                               (let* ((principal (getf sig-result :principal))
+                                      (n (parse-integer principal :start (length "lilac-signer-"))))
+                                 (list :index index-text :signature sig-text
+                                       :key (nth (1- n) (registry-trusted-keys provider)))))
                     :entry entry))))))))
 
 (defun fetch-verified-generation-bundle (provider plan dest-path &key on-progress)

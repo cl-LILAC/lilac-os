@@ -691,6 +691,41 @@ the target mount can be cleanly unmounted at the end of installation."
       (%inst-ensure-dir (%inst-join-path clean-root dir) #o755))
     (%inst-ensure-dir (%inst-join-path clean-root "tmp") #o1777)))
 
+(defun %inst-seal-desktop-seed (mount-root)
+  "Move the live image's desktop into its own read-only subvolume.
+Minimal images have no desktop. Older images may have no bundle manifest."
+  (let* ((slot (%inst-join-path mount-root "var/lib/lilac/generations/desktop"))
+         (id "gen-001")
+         (seed (format nil "~A/~A" slot id))
+         (installed "/var/lib/lilac/generations/desktop/gen-001"))
+    (when (%exists-p seed)
+      (let ((desc (%read-descriptor slot id)))
+        (unless (and desc (%build-file-p (format nil "~A/generix-desktop" seed)))
+          (%install-error "Incomplete desktop seed in the live image"))
+        (%with-world-staging (stage tree slot)
+          (%world-create-tree tree :btrfs)
+          (%world-walk-tree seed :copy-to tree)
+          (let* ((manifest (when (%build-file-p (format nil "~A/bundle-manifest.sexp" tree))
+                             (%world-read-manifest tree :desktop id)))
+                 (metadata (getf desc :metadata)))
+            (when manifest
+              (dolist (key '(:arch :git-revs :shims :sbcl-version :abi-requires))
+                (setf (getf metadata key) (getf manifest key))))
+            (setf (getf metadata :storage) :btrfs
+                  (getf metadata :origin) :image
+                  (getf metadata :working-dir) installed
+                  (getf metadata :os-snapshot) "os-001"
+                  (getf metadata :tree-sha256) (world-tree-sha256 tree)
+                  (getf desc :metadata) metadata
+                  (getf desc :id) id
+                  (getf desc :command) (list (format nil "~A/generix-desktop" installed)))
+            (%write-data-file (format nil "~A/generation.sexp" tree) desc))
+          (%world-seal-tree tree :btrfs)
+          ;; Only the target copy is replaced. The live image remains intact.
+          (sb-posix:rename seed (format nil "~A/original" stage))
+          (sb-posix:rename tree seed))
+        id))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Plan execution engine
 ;;; ---------------------------------------------------------------------------
@@ -814,7 +849,10 @@ installs systemd-boot + kernel + initrds, creates @snapshots/os-001, and unmount
                                           :description "Initial LILAC OS installation"
                                           :created-at (get-universal-time)
                                           :pinned nil
-                                          :metadata (list :profile profile)))
+                                          :metadata (list :profile profile
+                                                          :restore-subvol "@snapshots/os-001"
+                                                          :desktop-generation
+                                                          (%inst-seal-desktop-seed clean-mount-root))))
              (%inst-write-sexp-file (%inst-join-path clean-mount-root "var/lib/lilac/os-generations/state.sexp")
                                     (list :slot :os
                                           :active "os-001"
