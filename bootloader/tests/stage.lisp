@@ -1,0 +1,20 @@
+;;;; Run from the smoke test's private build/smoke.* directory.
+(load "../../manifest.lisp")
+(in-package #:lilac-boot)
+
+(defun stage (path text)
+  (with-open-file (s path :direction :output :if-exists :error)
+    (write-string text s)))
+
+(let* ((sample (with-open-file (s "../../boot.sexp")
+                 (with-output-to-string (out)
+                   (loop for c = (read-char s nil) while c do (write-char c out)))))
+       (manifest (parse-manifest sample))
+       (trial (getf manifest :trial))
+       (record (trial-record manifest)))
+  (stage "boot.sexp" (render-manifest manifest))
+  (stage "armed.dat" record)
+  (stage "spent.dat" (nth-value 1 (choose-boot manifest record)))
+  (stage "confirmed.sexp" (render-manifest (confirm-trial manifest (first trial) (second trial))))
+  (setf (getf (second (getf manifest :entries)) :kernel) "/EFI/lilac/images/absent.efi")
+  (stage "missing.sexp" (render-manifest manifest)))
