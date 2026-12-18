@@ -20,6 +20,7 @@ image/desktop/mkosi.extra/usr/local/bin/cl-init
 image/desktop/mkosi.extra/usr/local/bin/lilac-logd
 image/desktop/mkosi.extra/usr/local/bin/lilac-hostd
 image/desktop/mkosi.extra/usr/local/bin/lilac-ctl
+image/desktop/mkosi.extra/usr/local/bin/lilac-splash
 image/desktop/mkosi.extra/usr/local/bin/lilac-install
 image/desktop/mkosi.extra/usr/local/bin/glish
 image/desktop/mkosi.extra/usr/local/lib/libglish_spawn.so
@@ -37,6 +38,7 @@ image/hardware/mkosi.extra/usr/local/bin/cl-init
 image/hardware/mkosi.extra/usr/local/bin/lilac-logd
 image/hardware/mkosi.extra/usr/local/bin/lilac-hostd
 image/hardware/mkosi.extra/usr/local/bin/lilac-ctl
+image/hardware/mkosi.extra/usr/local/bin/lilac-splash
 image/hardware/mkosi.extra/usr/local/bin/lilac-install
 image/hardware/mkosi.extra/usr/local/bin/lilac-build
 image/hardware/mkosi.extra/usr/local/bin/lilac-sync-kernel

@@ -20,6 +20,7 @@ APPROVE_BIN  := build/lilac-approve
 LOGD_BIN     := build/lilac-logd
 HOSTD_BIN    := build/lilac-hostd
 CTL_BIN      := build/lilac-ctl
+SPLASH_BIN   := build/lilac-splash
 INSTALL_BIN  := build/lilac-install
 BUILD_BIN    := build/lilac-build
 GENERIX_CORE := build/generix-desktop
@@ -31,6 +32,7 @@ INITRD_IMG   := build/lilac-initrd.cpio.zst
 .PHONY: test test-replica test-world-runtime build-auth build-logd build-hostd build-ctl build-install build-builder build-glish build-generix-core build-bins build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial smoke-qemu-install stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop stage-hardware image-hardware image-hardware-fresh qemu-hardware smoke-qemu-hardware image boot-qemu clean
 
 test: build-auth
+	$(MAKE) test-splash
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --load tests/run-tests.lisp
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-power-audio.lisp
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-guests.lisp
@@ -51,6 +53,25 @@ test: build-auth
 
 test-replica:
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-replica.lisp
+
+.PHONY: build-splash demo-splash preview-splash test-splash
+SPLASH_LISP = $(SBCL) --dynamic-space-size $(SBCL_HEAP_MB) --noinform --no-sysinit --no-userinit --non-interactive --load splash/load.lisp
+
+build-splash:
+	mkdir -p build
+	$(SPLASH_LISP) --eval '(sb-ext:save-lisp-and-die "$(SPLASH_BIN).tmp" :toplevel (function lilac-splash:main) :executable t :save-runtime-options t :compression (if (member :sb-core-compression *features*) t nil))'
+	mv -f "$(SPLASH_BIN).tmp" "$(SPLASH_BIN)"
+
+demo-splash: build-splash
+	$(SPLASH_BIN) --demo
+
+preview-splash:
+	mkdir -p build
+	$(SPLASH_LISP) --load splash/preview.lisp
+
+test-splash:
+	mkdir -p build
+	$(SPLASH_LISP) --load tests/test-boot-splash.lisp
 
 build-auth:
 	mkdir -p build
@@ -224,7 +245,7 @@ smoke-qemu-epoch: build-bins build-generix-core
 	python3 scripts/smoke-qemu-world.py "$(WORLD_LIVE_IMAGE)" --lilac-init "$(LILAC_INIT)" \
 		--epoch --herbarium "$(HERBARIUM_BIN)" --timeout 620 $(if $(AGE_DIR),--age-dir "$(AGE_DIR)")
 
-stage-desktop: build-bins build-glish build-initrd build-generix-core
+stage-desktop: build-bins build-splash build-glish build-initrd build-generix-core
 	install -Dm755 $(LILAC_INIT)/build/cl-init image/desktop/mkosi.extra/usr/local/bin/cl-init
 	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/desktop/mkosi.extra/usr/local/libexec/lilac-spawn
 	install -Dm755 $(AUTH_BIN) image/desktop/mkosi.extra/usr/local/libexec/lilac-auth
@@ -232,6 +253,7 @@ stage-desktop: build-bins build-glish build-initrd build-generix-core
 	install -Dm755 $(LOGD_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-logd
 	install -Dm755 $(HOSTD_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-hostd
 	install -Dm755 $(CTL_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-ctl
+	install -Dm755 $(SPLASH_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-splash
 	install -Dm755 $(INSTALL_BIN) image/desktop/mkosi.extra/usr/local/bin/lilac-install
 	if [ -x "$(GLISH_DIR)/build/glish" ]; then \
 		install -Dm755 "$(GLISH_DIR)/build/glish" image/desktop/mkosi.extra/usr/local/bin/glish; \
@@ -257,7 +279,7 @@ qemu-desktop:
 smoke-qemu-desktop:
 	./scripts/smoke-qemu-desktop.sh
 
-stage-hardware: build-bins build-glish build-initrd build-generix-core
+stage-hardware: build-bins build-splash build-glish build-initrd build-generix-core
 	install -Dm755 $(LILAC_INIT)/build/cl-init image/hardware/mkosi.extra/usr/local/bin/cl-init
 	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/hardware/mkosi.extra/usr/local/libexec/lilac-spawn
 	install -Dm755 $(AUTH_BIN) image/hardware/mkosi.extra/usr/local/libexec/lilac-auth
@@ -265,6 +287,7 @@ stage-hardware: build-bins build-glish build-initrd build-generix-core
 	install -Dm755 $(LOGD_BIN) image/hardware/mkosi.extra/usr/local/bin/lilac-logd
 	install -Dm755 $(HOSTD_BIN) image/hardware/mkosi.extra/usr/local/bin/lilac-hostd
 	install -Dm755 $(CTL_BIN) image/hardware/mkosi.extra/usr/local/bin/lilac-ctl
+	install -Dm755 $(SPLASH_BIN) image/hardware/mkosi.extra/usr/local/bin/lilac-splash
 	install -Dm755 $(INSTALL_BIN) image/hardware/mkosi.extra/usr/local/bin/lilac-install
 	install -Dm755 $(BUILD_BIN) image/hardware/mkosi.extra/usr/local/bin/lilac-build
 	install -Dm755 scripts/lilac-sync-kernel image/hardware/mkosi.extra/usr/local/bin/lilac-sync-kernel
@@ -369,6 +392,7 @@ clean:
 		image/desktop/mkosi.extra/usr/local/bin/lilac-logd \
 		image/desktop/mkosi.extra/usr/local/bin/lilac-hostd \
 		image/desktop/mkosi.extra/usr/local/bin/lilac-ctl \
+		image/desktop/mkosi.extra/usr/local/bin/lilac-splash \
 		image/desktop/mkosi.extra/usr/local/bin/lilac-install \
 		image/desktop/mkosi.extra/usr/local/bin/glish \
 		image/desktop/mkosi.extra/usr/local/lib/libglish_spawn.so \
@@ -388,6 +412,7 @@ clean:
 		image/hardware/mkosi.extra/usr/local/bin/lilac-logd \
 		image/hardware/mkosi.extra/usr/local/bin/lilac-hostd \
 		image/hardware/mkosi.extra/usr/local/bin/lilac-ctl \
+		image/hardware/mkosi.extra/usr/local/bin/lilac-splash \
 		image/hardware/mkosi.extra/usr/local/bin/lilac-install \
 		image/hardware/mkosi.extra/usr/local/bin/lilac-build \
 		image/hardware/mkosi.extra/usr/local/bin/lilac-sync-kernel \

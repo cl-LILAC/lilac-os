@@ -1,5 +1,5 @@
 ;; Declarative boot manifest for LILAC Bare-Metal Hardware Desktop
-;; Boot chain: udevd -> udev-trigger -> (dbus -> iwd, chronyd, lilac-hostd, seatd) -> VT1 :greeter + VT2 rescue
+;; Login requires: udevd -> udev-trigger -> (dbus -> iwd, chronyd, lilac-hostd, seatd) -> VT1 :greeter + VT2 rescue
 ;; Read by lilac-init with *read-eval* strictly NIL.
 
 (:name :lilac-logd
@@ -93,8 +93,9 @@
  :description "Lightweight DRM/input seat daemon (no systemd-logind)")
 
 (:name :greeter
- :command ("/usr/local/bin/lilac-ctl" "greeter" "--seat" "seat0" "--vt" "1" "--loop")
- :dependencies (:lilac-hostd :seatd)
+ :command ("/usr/local/bin/lilac-splash" "--vt1")
+ ;; Paint during coldplug. Consult PID 1 for hostd and seatd readiness before login.
+ :dependencies (:udevd)
  :wants (:lilac-logd)
  :user "greeter"
  :stdio (:tty "/dev/tty1")
