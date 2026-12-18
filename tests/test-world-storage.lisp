@@ -46,7 +46,7 @@
          (home (format nil "~A/home" tmp))
          (sentinel (format nil "~A/precious" home))
          (socket (format nil "~A/hostd.sock" tmp))
-         (env nil) (proc nil) (failed-spawn nil)
+         (env nil) (proc nil) (failed-spawn nil) (quit-on-eof nil) (launches 0)
          (provider (make-linux-session-provider
                     :passwd-path passwd :runtime-dir-root (format nil "~A/run" tmp)
                     :generations-root root :chown-p nil :user-supervisor-cmd nil
@@ -54,8 +54,11 @@
                     :spawn-fn (lambda (cmd &rest args)
                                 (declare (ignore cmd))
                                 (setf env (getf args :env))
-                                (unless failed-spawn
-                                  (setf proc (sb-ext:run-program "/bin/sleep" '("60") :wait nil))))))
+                                (incf launches)
+                                (unless (and failed-spawn (member "LILAC_WORLD_TRIAL=1" env :test #'equal))
+                                  (setf proc (if quit-on-eof
+                                                 (sb-ext:run-program "/bin/cat" nil :input :stream :wait nil)
+                                                 (sb-ext:run-program "/bin/sleep" '("60") :wait nil)))))))
          (server (make-hostd-server :providers (list provider) :socket-path socket
                                     :passwd-path passwd :group-path (format nil "~A/group" tmp)
                                     :policy-rules *default-hostd-policy* :owner-is-admin-p nil
@@ -100,6 +103,13 @@
              (%test-world-write sentinel "keep")
              (setf (%session-provider-config provider)
                    (list :generation-slot :desktop :manage-compositor t))
+             (let ((log (format nil "~A/compositor.log" tmp)))
+               (sb-posix:symlink sentinel log)
+               (with-open-stream (stream (%session-open-log log uid gid))
+                 (write-byte 1 stream))
+               (check "opening the compositor log cannot truncate an unrelated file"
+                      (and (equal "keep" (with-open-file (in sentinel) (read-line in)))
+                           (= 1 (sb-posix:stat-size (sb-posix:stat log))))))
              (let* ((bundle (%test-world-pack tmp uid "gen-001"))
                     (gen (install-generation-bundle-archive :desktop bundle :root root))
                     (meta (os-generation-metadata gen))
@@ -257,10 +267,63 @@
                  (check "trial owner can explicitly confirm after first frame"
                         (equal "gen-002" (getf (request :world-confirm) :known-good)))
                  (provider-logout-session provider (%session-record-id rec)))
+               (request :world-rollback)
+               (setf (getf (%session-provider-config provider) :mode) :autologin
+                     (getf (%session-provider-config provider) :autologin-user) "tester")
+               (trial)
+               (%session-start-autologin provider)
+               (crash)
+               (check "autologin retries a trial once following early compositor death"
+                      (and (equal "gen-002" (getf (status) :running))
+                           (= 1 (getf (status) :trial-failures))))
+               (crash)
+               (check "second autologin failure launches the known-good"
+                      (and (equal "gen-001" (getf (status) :running))
+                           (null (getf (status) :trial))))
+               (crash)
+               (check "failure of the known-good never loops"
+                      (null (provider-list-sessions provider)))
+               (trial)
+               (setf failed-spawn t launches 0)
+               (let ((session (%session-start-autologin provider)))
+                 (check "immediate spawn errors are bounded to two attempts and one recovery"
+                        (and (= launches 3) (equal "gen-001" (getf (status) :running))))
+                 (provider-logout-session provider (os-session-id session)))
+               (setf failed-spawn nil quit-on-eof t)
+               (trial)
+               (let ((rec (login)))
+                 (ready rec)
+                 (close (sb-ext:process-input proc))
+                 (sb-ext:process-wait proc)
+                 (provider-reap-sessions provider)
+                 (check "zero exit after readiness is deliberate even in autologin mode"
+                        (and (zerop (getf (status) :trial-failures))
+                             (null (provider-list-sessions provider)))))
+               (request :world-rollback)
+               (stage-os-generation :desktop "gen-abi" '("/bin/true") :root root
+                                    :metadata '(:abi-requires (:glibc-min "999.0")))
+               (check "incompatible generation cannot be selected for trial"
+                      (denied :world-trial '(:id "gen-abi")))
+               (let ((drift (%read-state user-dir :desktop)))
+                 (setf (getf drift :active) "gen-abi" (getf drift :trial) "gen-abi")
+                 (%world-write-ledger user-dir drift)
+                 (check "login catches ABI drift after selection and falls back safely"
+                        (and (equal "gen-001" (nth-value 3 (%session-resolve-compositor-spec
+                                                            provider (%session-provider-config provider) uid)))
+                             (member "gen-abi" (getf (status) :unhealthy) :test #'equal))))
+               (stage-os-generation :desktop "gen-legacy" '("/bin/true") :root root)
+               (let ((legacy (request :world-fork '(:id "gen-legacy"))))
+                 (check "legacy plain generation forks without changing the original"
+                        (and (%reg-hex64-p (getf legacy :digest))
+                             (not (%world-subvolume-p (format nil "~A/gen-legacy" slot))))))
+               (install-generation-bundle-archive :desktop (%test-world-pack tmp uid "unused")
+                                                  :root root)
                (stage-os-generation :desktop "gen-003" '("/bin/true") :root root :set-known-good t)
-               (check "pruning preserves public parents referenced by a private child"
-                      (and (null (prune-os-generations :desktop :root root :keep 0))
-                           (%exists-p base)))
+               (check "pruning removes sealed orphans and preserves private parents and forks"
+                      (and (equal '("gen-abi" "unused")
+                                  (sort (prune-os-generations :desktop :root root :keep 0) #'string<))
+                           (%exists-p base)
+                           (%exists-p (format nil "~A/gen-legacy" slot))))
                (check "selection and recovery never overwrite user data"
                       (equal "keep" (with-open-file (in sentinel) (read-line in))))
                (format t "~&World storage: ~D passed.~%" count)))

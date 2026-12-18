@@ -660,6 +660,24 @@ command, cwd, environment, id, slot directory, ledger directory and state."
              (list (format nil "XDG_VTNR=~D" vt))))
    extra-env))
 
+(defun %session-open-log (path uid gid)
+  "Replace only the directory entry. Never let root open an existing object
+through a user-controlled compositor.log link or truncate a hard link."
+  (when path
+    (unless (%valid-session-abs-path-p path)
+      (%session-error :operation-failed "Invalid compositor log path"))
+    (when (%exists-p path) (sb-posix:unlink path))
+    (let ((fd (sb-posix:open path (logior sb-posix:o-creat sb-posix:o-excl
+                                          sb-posix:o-wronly sb-posix:o-nofollow)
+                             #o600)))
+      (handler-case
+          (progn
+            (when (zerop (sb-posix:geteuid)) (sb-posix:fchown fd uid gid))
+            (sb-sys:make-fd-stream fd :output t :element-type '(unsigned-byte 8)))
+        (error (cause)
+          (sb-posix:close fd)
+          (error cause))))))
+
 (defun %session-spawn-child (provider cmd &key username uid gid home shell runtime-dir
                                                session-id seat vt working-dir
                                                extra-env log-path)
@@ -691,35 +709,29 @@ Returns (values process-or-nil pid-or-nil)."
                             (ignore-errors (zerop (sb-posix:access spawn sb-posix:x-ok)))))
              (use-spawn (and spawn-ok
                              (or (zerop (sb-posix:geteuid))
-                                 (string/= spawn *default-session-spawn-helper*))))
-             (out-target (and log-path (%valid-session-abs-path-p log-path) log-path)))
+                                 (string/= spawn *default-session-spawn-helper*)))))
         (when (and (zerop (sb-posix:geteuid)) (not use-spawn))
           (%session-error :operation-failed "Missing session privilege-drop helper"))
-        (let ((proc (if use-spawn
-                       (let ((args (list "--null-stdin" "--clear-env" "--user" username)))
-                         (when chdir
-                           (setf args (append args (list "--chdir" chdir))))
-                         (dolist (kv env)
-                           (setf args (append args (list "--env" kv))))
-                         (setf args (append args (list "--" exe) (rest cmd)))
-                         (sb-ext:run-program spawn args
-                                             :input nil
-                                             :output out-target
-                                             :if-output-exists :supersede
-                                             :error :output
-                                             :search nil :wait nil))
-                       (sb-ext:run-program exe (rest cmd)
-                                           :input nil
-                                           :output out-target
-                                           :if-output-exists :supersede
-                                           :error :output
-                                           :environment env
-                                           :directory (when chdir
-                                                        (sb-ext:parse-native-namestring
-                                                         chdir nil *default-pathname-defaults*
-                                                         :as-directory t))
-                                           :search nil :wait nil))))
-          (values proc (sb-ext:process-pid proc)))))))
+        (let ((out (%session-open-log log-path uid gid)))
+          (unwind-protect
+               (let* ((args (when use-spawn
+                              (append (list "--null-stdin" "--clear-env" "--user" username)
+                                      (when chdir (list "--chdir" chdir))
+                                      (loop for kv in env append (list "--env" kv))
+                                      (list "--" exe) (rest cmd))))
+                      (proc (if use-spawn
+                                (sb-ext:run-program spawn args :input nil :output out
+                                                    :error :output :search nil :wait nil)
+                                (sb-ext:run-program exe (rest cmd)
+                                                    :input nil :output out :error :output
+                                                    :environment env
+                                                    :directory (when chdir
+                                                                 (sb-ext:parse-native-namestring
+                                                                  chdir nil *default-pathname-defaults*
+                                                                  :as-directory t))
+                                                    :search nil :wait nil))))
+                 (values proc (sb-ext:process-pid proc)))
+            (when out (close out))))))))
 
 (defun %session-proc-alive-p (proc)
   (and (sb-ext:process-p proc)
@@ -820,23 +832,46 @@ Returns (values process-or-nil pid-or-nil)."
                          :active-sessions (hash-table-count (%session-records provider))
                          :runtime-dir-root (%session-effective-runtime-root provider)))))
 
+(defun %session-advanced-after-failure-p (before after)
+  "A retry must consume a failure from this exact trial or switch to its
+known-good. A failed known-good, unrelated error or stale trial stops here."
+  (and (getf before :trial)
+       (or (and (equal (getf before :trial) (getf after :trial))
+                (equal (getf before :trial-token) (getf after :trial-token))
+                (= (1+ (getf before :trial-failures)) (getf after :trial-failures)))
+           (and (null (getf after :trial))
+                (equal (getf after :active) (getf before :known-good))
+                (member (getf before :trial) (getf after :unhealthy) :test #'equal)))))
+
+(defun %session-start-autologin (provider)
+  (let* ((cfg (%session-provider-config provider))
+         (user (getf cfg :autologin-user))
+         (uid (and user (resolve-user-passwd-entry
+                         user :passwd-path (session-provider-passwd-path provider))))
+         (slot (when (eq :desktop (getf cfg :generation-slot))
+                 (%slot-directory (%session-world-root provider) :desktop))))
+    (when (and uid (eq (getf cfg :mode) :autologin))
+      ;; Handle immediate spawn failures as well as deaths reaped later.
+      ;; Every iteration must advance the persisted budget. Once it runs
+      ;; out there is exactly one attempt at the recovered known-good.
+      (loop for before = (and slot (%world-selection slot uid))
+            do (handler-case
+                   (return (provider-login-session provider user ""
+                                                   :seat (or (getf cfg :seat) "seat0")
+                                                   :vt (getf cfg :vt) :skip-auth t))
+                 (error (cause)
+                   (unless (and (getf before :trial)
+                                (%session-advanced-after-failure-p before (%world-selection slot uid)))
+                     (error cause))))))))
+
 (defmethod provider-start ((provider linux-session-provider))
   (let* ((raw-cfg (handler-case
                       (load-session-config :path (session-provider-config-path provider))
                     (error () (%default-disabled-session-config))))
          (cfg (%session-apply-cmdline-overrides provider raw-cfg)))
     (setf (%session-provider-config provider) cfg)
-    (when (and (eq (getf cfg :mode) :autologin)
-               (getf cfg :autologin-user))
-      (let ((user (getf cfg :autologin-user)))
-        (multiple-value-bind (uid _gid _home _shell)
-            (resolve-user-passwd-entry user :passwd-path (session-provider-passwd-path provider))
-          (declare (ignore _gid _home _shell))
-          (when uid
-            (provider-login-session provider user ""
-                                    :seat (or (getf cfg :seat) "seat0")
-                                    :vt (getf cfg :vt)
-                                    :skip-auth t)))))
+    (when (eq (getf cfg :mode) :autologin)
+      (%session-start-autologin provider))
     t))
 
 (defmethod provider-list-sessions ((provider linux-session-provider))
@@ -1132,10 +1167,17 @@ notifications never extend a grace window or affect a subsequent trial."
                   (t (setf (%session-record-trial-deadline rec) nil)))))))
      (%session-records provider))
     (loop for (rec . reason) in to-close
-          do (unless (eq reason :logout)
-               (%session-record-world-outcome provider rec nil reason))
-             (%session-close-record provider rec :reason reason)
-             (incf reaped))
+          for outcome = (unless (eq reason :logout)
+                          (%session-record-world-outcome provider rec nil reason))
+          do (%session-close-record provider rec :reason reason)
+             (incf reaped)
+             (when (and outcome (getf (%session-record-metadata rec) :autologin)
+                        (eq :autologin (getf (%session-provider-config provider) :mode))
+                        (equal (%session-record-user rec)
+                               (getf (%session-provider-config provider) :autologin-user))
+                        (not (%session-other-active-for-uid-p provider (%session-record-uid rec)
+                                                             (%session-record-id rec))))
+               (%session-start-autologin provider)))
     ;; Check per-user supervisor processes
     (maphash (lambda (uid sup)
                (let ((sproc (getf sup :proc)))
