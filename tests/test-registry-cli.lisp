@@ -58,6 +58,7 @@
          (tmp (format nil "/tmp/lilac-reg-cli-test-~D" pid))
          (mock-generix (format nil "~A/generix" tmp))
          (mock-lilac (format nil "~A/lilac-os" tmp))
+         (mock-client (format nil "~A/cl-side2" tmp))
          (reg-dir (format nil "~A/registry" tmp))
          (cfg-path (format nil "~A/registries.sexp" tmp))
          (groot (format nil "~A/generations" tmp))
@@ -136,8 +137,15 @@
            (%write-file (format nil "~A/assets/icon.txt" mock-generix) "icon\n")
            (%write-file (format nil "~A/scripts/run-standalone.lisp" mock-generix) "(format t \"hi\")\n")
            (%write-file (format nil "~A/build/libhal_wlroots.so" mock-generix) "ELF-FAKE-WLROOTS" #o755)
+           (%write-file (format nil "~A/build/libgenerix_side2_grid.so" mock-generix) "GRID" #o755)
+           (%write-file (format nil "~A/cl-side2.asd" mock-client) "; client")
+           (%write-file (format nil "~A/src/client.lisp" mock-client) "; client")
+           (%write-file (format nil "~A/cl-lblm.asd" mock-lilac) "; os")
+           (%write-file (format nil "~A/lisp/package.lisp" mock-lilac) "; os")
+           (%write-file (format nil "~A/plugins/bridge.lisp" mock-lilac) "; bridge")
            (%write-file (format nil "~A/scripts/build-generix-core.lisp" mock-lilac)
-                        (format nil "(require :sb-posix)~%(let ((out (sb-ext:posix-getenv \"GENERIX_CORE_OUT\")))~%  (with-open-file (s out :direction :output :if-exists :supersede)~%    (format s \"#!/bin/sh~~%echo mock-generix-core~~%\"))~%  (sb-posix:chmod out #o755))~%"))
+                        "(with-open-file (s (sb-ext:posix-getenv \"GENERIX_CORE_OUT\") :direction :output)
+                           (format s \"#!/bin/sh~%printf '000008(:READY)'~%\"))")
 
            (multiple-value-bind (priv-key pub-key)
                (%gen-ed25519 (format nil "~A/builder_ed25519" tmp) "builder@steam-machine1")
@@ -161,6 +169,7 @@
                            :id "gen-001"
                            :generix-dir mock-generix
                            :lilac-os-dir mock-lilac
+                           :cl-side2-dir mock-client
                            :generations-root groot
                            :description "Slice 3 signed desktop build"))
                     (plan (plan-desktop-build spec))
