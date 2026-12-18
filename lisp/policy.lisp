@@ -15,18 +15,18 @@
   '((:match (:uid 0) :ops :all :action :allow)
     (:match :any
      :ops (:ping :list-providers :net-links :net-routes :net-dns :net-status
-           :os-list :power-status :audio-status
+           :os-list :power-status :power-policy :power-inhibitors :power-watch :audio-status
            :auth-status :auth-verify :auth-revoke
            :session-list :session-get :session-login :session-unlock
            :session-lock :session-logout)
      :action :allow)
     (:match (:group "seat")
-     :ops (:power-set-backlight :power-set-profile :audio-set-volume :audio-set-mute :audio-set-default
+     :ops (:power-inhibit :power-release :power-set-backlight :power-set-profile :audio-set-volume :audio-set-mute :audio-set-default
            :world-status :epoch-inventory :epoch-request :epoch-result :epoch-cancel :world-ready :world-fork :world-freeze :world-thaw
            :world-install :world-trial :world-confirm :world-rollback :world-discard)
      :action :allow)
     (:match (:group "wheel")
-     :ops (:power-set-backlight :power-set-profile :audio-set-volume :audio-set-mute :audio-set-default
+     :ops (:power-inhibit :power-release :power-set-backlight :power-set-profile :audio-set-volume :audio-set-mute :audio-set-default
            :world-status :epoch-inventory :epoch-request :epoch-result :epoch-cancel :world-ready :world-fork :world-freeze :world-thaw
            :world-install :world-trial :world-confirm :world-rollback :world-discard)
      :action :allow)
@@ -34,7 +34,7 @@
      :ops (:net-up :net-down :net-dhcp :net-set-dns
            :replica-export :replica-import :replica-prepare :slot-activate :slot-confirm :slot-rollback :os-create :os-delete :os-activate :os-confirm :os-rollback :os-prune
            :gen-install
-           :power-suspend
+           :power-suspend :power-set-policy :power-event
            :exec-privileged :service-control :system-power)
      :action :auth-required
      :ticket-ttl 300)

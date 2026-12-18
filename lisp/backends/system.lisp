@@ -181,7 +181,11 @@ is supplied."
   (invoke-os-restart (%sys-require-init backend :invoke-restart) fault-id restart))
 
 (defmethod request-os-power ((backend lilac-system-backend) action)
-  (request-os-power (%sys-require-init backend :system-power) action))
+  (case action
+    ((:suspend :hibernate :freeze :hybrid-sleep)
+     (let ((state (case action (:suspend :mem) (:hibernate :disk) (t action))))
+       (list* :action action (suspend-os backend :state state))))
+    (otherwise (request-os-power (%sys-require-init backend :system-power) action))))
 
 (defmethod list-os-generations ((backend lilac-system-backend) &key slot)
   (list-os-generations (%sys-require-init backend :list-generations) :slot slot))
@@ -361,8 +365,29 @@ is supplied."
 (defmethod set-os-power-profile ((backend lilac-system-backend) profile)
   (set-os-power-profile (%sys-require-host backend :power-set-profile) profile))
 
-(defmethod suspend-os ((backend lilac-system-backend) &key (state :mem))
-  (suspend-os (%sys-require-host backend :power-suspend) :state state))
+(defmethod suspend-os ((backend lilac-system-backend) &key (state :mem) force)
+  (suspend-os (%sys-require-host backend :power-suspend) :state state :force force))
+
+(defmethod list-os-sleep-inhibitors ((backend lilac-system-backend))
+  (list-os-sleep-inhibitors (%sys-require-host backend :power-inhibitors)))
+
+(defmethod acquire-os-sleep-inhibitor ((backend lilac-system-backend) reason &key (seconds 300))
+  (acquire-os-sleep-inhibitor (%sys-require-host backend :power-inhibit) reason :seconds seconds))
+
+(defmethod release-os-sleep-inhibitor ((backend lilac-system-backend) id)
+  (release-os-sleep-inhibitor (%sys-require-host backend :power-release) id))
+
+(defmethod get-os-power-policy ((backend lilac-system-backend))
+  (get-os-power-policy (%sys-require-host backend :power-policy)))
+
+(defmethod set-os-power-policy ((backend lilac-system-backend) changes)
+  (set-os-power-policy (%sys-require-host backend :power-set-policy) changes))
+
+(defmethod handle-os-power-event ((backend lilac-system-backend) event &key idle-seconds)
+  (handle-os-power-event (%sys-require-host backend :power-event) event :idle-seconds idle-seconds))
+
+(defmethod watch-os-power ((backend lilac-system-backend) callback &key session stop-p)
+  (watch-os-power (%sys-require-host backend :power-watch) callback :session session :stop-p stop-p))
 
 (defmethod get-os-audio-status ((backend lilac-system-backend) &key runtime-dir)
   (get-os-audio-status (%sys-require-host backend :audio-status) :runtime-dir runtime-dir))

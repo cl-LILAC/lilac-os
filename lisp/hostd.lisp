@@ -23,6 +23,7 @@
    (peer-pid :initarg :peer-pid :reader   %hostd-client-peer-pid :initform nil)
    (peer-uid :initarg :peer-uid :reader   %hostd-client-peer-uid :initform nil)
    (peer-gid :initarg :peer-gid :reader   %hostd-client-peer-gid :initform nil)
+   (power-watch :accessor %power-watch :initform nil)
    (buffer   :initarg :buffer   :accessor %hostd-client-buffer
              :initform (make-array 256 :element-type '(unsigned-byte 8)
                                    :adjustable t :fill-pointer 0))
@@ -35,6 +36,9 @@
                        :initform *default-hostd-policy-path*)
    (policy-rules       :initarg :policy-rules       :accessor hostd-server-policy-rules
                        :initform nil)
+   (power-policy-path :initarg :power-policy-path :reader %power-policy-path :initform nil)
+   (power-policy :accessor %power-policy :initform (copy-list *default-power-policy*))
+   (inhibitors :accessor %inhibitors :initform nil)
    (epoch-requests :initform nil :accessor %epoch-requests)
    (ticket-store       :initarg :ticket-store       :reader   hostd-server-ticket-store
                        :initform (make-auth-ticket-store))
@@ -97,6 +101,7 @@
                             (session-config-path *default-session-config-path*)
                             (auto-dhcp t)
                             (dhcp-timeout 15)
+                            power-policy-path
                             (policy-path *default-hostd-policy-path*)
                             (policy-rules nil policy-rules-supplied-p)
                             (ticket-store nil)
@@ -119,6 +124,7 @@ LINUX-AUDIO-PROVIDER, and LINUX-SESSION-PROVIDER instances."
                         (copy-tree *default-hostd-policy*))))
          (srv (make-instance 'hostd-server
                              :socket-path socket-path
+                             :power-policy-path power-policy-path
                              :policy-path policy-path
                              :policy-rules rules
                              :ticket-store (or ticket-store (make-auth-ticket-store))
@@ -130,6 +136,16 @@ LINUX-AUDIO-PROVIDER, and LINUX-SESSION-PROVIDER instances."
                              :logd-socket-path logd-socket-path
                              :enforce-policy-p (and enforce-policy-p t)
                              :owner-is-admin-p (and owner-is-admin-p t))))
+    (when power-policy-path
+      ;; A bad power file must not prevent login or enable unattended sleep.
+      (handler-case
+          (multiple-value-bind (settings present) (%btrfs-read-sexp-file power-policy-path)
+            (when present
+              (unless (%valid-power-changes-p settings) (error "Invalid policy fields"))
+              (loop for (key value) on settings by #'cddr
+                    do (setf (getf (%power-policy srv) key) value))))
+        (error (e) (format *error-output* "~&Ignoring ~A, automatic sleep disabled (~A)~%"
+                           power-policy-path e))))
     (if providers-supplied-p
         (dolist (p providers)
           (register-host-provider srv p))
@@ -331,6 +347,8 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
         :batteries (os-power-batteries status)
         :sleep-states (os-power-sleep-states status)
         :sleep-mode (os-power-sleep-mode status)
+        :sleep-capabilities (os-power-sleep-capabilities status)
+        :last-wake (os-power-last-wake status)
         :backlights (os-power-backlights status)
         :cpu-governor (os-power-cpu-governor status)
         :profile (os-power-profile status)))
@@ -459,7 +477,7 @@ Returns NIL when allowed, or a hostd error reply plist when denied/auth-required
 
 (defparameter *hostd-readonly-ops*
   '(:ping :list-providers :net-links :net-routes :net-dns :net-status
-    :os-list :power-status :audio-status :world-status :epoch-inventory :epoch-result
+    :os-list :power-status :power-policy :power-inhibitors :power-watch :audio-status :world-status :epoch-inventory :epoch-result
     :auth-status :auth-verify :auth-revoke
     :session-list :session-get :session-login :session-unlock
     :session-lock :session-logout))
@@ -730,6 +748,141 @@ Returns (values actual-peer policy-peer)."
              ((:world-trial :world-rollback)
               (%world-select slot uid op id)
               (%hostd-world-status srv provider root uid)))))))))
+
+;;; Sleep is serialized with synchronous snapshot/world writes by hostd's
+;;; single dispatch loop. Epoch also has background workers, so consult their
+;;; live state even when the caller may override application inhibitors.
+
+(defun %active-inhibitors (srv &optional (now (monotonic-seconds)))
+  (setf (%inhibitors srv)
+        (delete-if (lambda (i) (<= (getf i :deadline) now)) (%inhibitors srv))))
+
+(defun %public-inhibitor (item now)
+  (list :id (getf item :id) :uid (getf item :uid) :reason (getf item :reason)
+        :seconds (ceiling (- (getf item :deadline) now)) :hard nil))
+
+(defun %sleep-inhibitors (srv)
+  (let* ((now (monotonic-seconds))
+         (items (mapcar (lambda (i) (%public-inhibitor i now)) (%active-inhibitors srv now))))
+    (if (%epoch-busy-p srv)
+        (cons '(:reason "Epoch approval or storage operation" :hard t) items)
+        items)))
+
+(defun %acquire-inhibitor (srv uid reason seconds)
+  (unless (and (typep uid '(integer 0 *)) (%valid-inhibitor-p reason seconds))
+    (%session-error :invalid-args "Expected peer UID, printable reason (1..160) and seconds (1..86400)"))
+  (let* ((now (monotonic-seconds))
+         (active (%active-inhibitors srv now)))
+    (when (or (>= (length active) 128)
+              (>= (count uid active :key (lambda (i) (getf i :uid))) 16))
+      (%session-error :limit-exceeded "Too many sleep inhibitors"))
+    (let ((item (list :id (%world-token) :uid uid :reason reason :deadline (+ now seconds))))
+      (push item (%inhibitors srv))
+      (%public-inhibitor item now))))
+
+(defun %release-inhibitor (srv uid id)
+  (let ((item (find id (%active-inhibitors srv) :test #'equal :key (lambda (i) (getf i :id)))))
+    (unless (and item (or (eql uid 0) (eql uid (getf item :uid))))
+      (%session-error :permission-denied "No such sleep inhibitor owned by this peer"))
+    (setf (%inhibitors srv) (delete item (%inhibitors srv)))
+    (list :released t :id id)))
+
+(defun %compositor-peer-p (conn session)
+  (and session (os-session-compositor-pid session)
+       (eql (%hostd-client-peer-pid conn) (os-session-compositor-pid session))
+       (eql (%hostd-client-peer-uid conn) (os-session-uid session))))
+
+(defun %watch-power (srv conn session-id)
+  (unless (and conn (or (null session-id) (%valid-session-id-p session-id)))
+    (%session-error :invalid-args "Expected a live connection and optional session ID"))
+  (when session-id
+    (let ((sp (%require-session-provider srv)))
+      (unless (and sp (%compositor-peer-p conn (provider-get-session sp session-id)))
+        (%session-error :permission-denied "Only the session compositor can acknowledge locks")))
+    ;; A plugin reload can briefly overlap the old connection.
+    (dolist (old (%hostd-clients srv))
+      (when (equal session-id (%power-watch old)) (setf (%power-watch old) nil))))
+  (setf (%power-watch conn) (or session-id t))
+  (list :watching t))
+
+(defun %await-sleep-lock (conn token deadline)
+  ;; Read only a bounded acknowledgement on this connection. Never re-enter
+  ;; dispatch (which could start new work or another suspend during prepare).
+  (ignore-errors
+    (let ((line (%hostd-read-line nil :power-watch (%hostd-client-socket conn) deadline 128)))
+      (equal (list :locked token)
+             (%hostd-safe-read-request (sb-ext:octets-to-string line :external-format :utf-8))))))
+
+(defun %broadcast-power (srv event)
+  (let* ((prepare (eq (getf event :event) :prepare-sleep))
+         (sp (and prepare (%require-session-provider srv)))
+         (sessions (when sp (provider-list-sessions sp)))
+         (token (when sessions (%world-token)))
+         (locks nil))
+    (dolist (conn (%hostd-clients srv))
+      (let ((watch (%power-watch conn)))
+        (when (and watch (not (%hostd-client-closed-p conn)))
+          (let* ((session (find watch sessions :key #'os-session-id :test #'equal))
+                 (lock (%compositor-peer-p conn session)))
+            (when lock (push (cons session conn) locks))
+            (%hostd-send-conn conn (list :id 0 :ok t :result
+                                         (if lock (list* :lock-token token event) event)))))))
+    ;; The hostd session :locked flag alone does not hide windows or grab
+    ;; input. Require the compositor itself, even if that flag was set earlier.
+    ;; Drain every acknowledgement, even if another desktop vetoes sleep.
+    (let ((deadline (%hostd-deadline 3)) (failed nil))
+      (dolist (session sessions)
+        (when (os-session-compositor-pid session)
+          (let ((conn (cdr (assoc session locks))))
+            (unless (and conn (%await-sleep-lock conn token deadline))
+              (push (os-session-id session) failed)))))
+      (when failed
+        (%session-error :lock-failed "No lock acknowledgement for ~{~A~^, ~}" failed)))))
+
+(defun %hostd-sleep (srv provider target force)
+  (unless (%valid-suspend-state-p target)
+    (%session-error :invalid-args "Invalid sleep target ~S" target))
+  (let ((blocker (find-if (lambda (i) (or (not force) (getf i :hard))) (%sleep-inhibitors srv))))
+    (when blocker
+      (%session-error :inhibited "Sleep inhibited by ~A" (getf blocker :reason))))
+  (provider-suspend provider :state target :notify (lambda (event) (%broadcast-power srv event))))
+
+(defun %hostd-sleep-request (srv op args peer conn)
+  (let ((p (%require-power-provider srv))
+        (uid (getf peer :uid)))
+    (unless p (%session-error :provider-not-found "No :power provider registered"))
+    (flet ((fields (&rest keys)
+             (unless (and (%plist-p args) (loop for (k) on args by #'cddr always (member k keys)))
+               (%session-error :invalid-args "Invalid fields for ~S" op))))
+      (ecase op
+        (:power-watch (fields :session) (%watch-power srv conn (getf args :session)))
+        (:power-inhibitors (fields) (%sleep-inhibitors srv))
+        (:power-inhibit
+         (fields :reason :seconds)
+         (%acquire-inhibitor srv uid (getf args :reason) (getf args :seconds 300)))
+        (:power-release
+         (fields :id)
+         (unless (stringp (getf args :id)) (%session-error :invalid-args "Expected inhibitor ID"))
+         (%release-inhibitor srv uid (getf args :id)))
+        (:power-policy (fields) (%power-policy srv))
+        (:power-set-policy
+         (unless (%valid-power-changes-p args) (%session-error :invalid-args "Invalid sleep policy"))
+         (let ((policy (copy-list (%power-policy srv))))
+           (loop for (key value) on args by #'cddr do (setf (getf policy key) value))
+           (when (%power-policy-path srv) (%write-data-file (%power-policy-path srv) policy))
+           (setf (%power-policy srv) policy)))
+        (:power-event
+         (fields :event :idle-seconds)
+         (let ((event (getf args :event)) (seconds (getf args :idle-seconds)))
+           (unless (%valid-power-event-p event seconds) (%session-error :invalid-args "Invalid power event"))
+           (when (typep p 'linux-power-provider) (%invalidate-power-cache p))
+           (let ((target (power-policy-action (%power-policy srv) event
+                                              (os-power-ac-online-p (provider-power-status p))
+                                              :idle-seconds seconds)))
+             (if (eq target :ignore) '(:ignored t) (%hostd-sleep srv p target nil)))))
+        ((:power-suspend :power-suspend-force)
+         (fields :state)
+         (%hostd-sleep srv p (getf args :state :mem) (eq op :power-suspend-force)))))))
 
 (defun %dispatch-hostd-request (srv req &optional conn)
   (let ((id (getf req :id))
@@ -1008,18 +1161,9 @@ Returns (values actual-peer policy-peer)."
                (t
                 (list :id id :ok t
                       :result (provider-set-power-profile p (getf args :profile)))))))
-          (:power-suspend
-           (let ((p (%require-power-provider srv)))
-             (cond
-               ((null p)
-                (%hostd-error-reply id :provider-not-found "No :power provider registered"))
-               ((and args (not (%plist-p args)))
-                (%hostd-error-reply id :invalid-args ":power-suspend args must be NIL or a plist"))
-               ((and args (getf args :state) (not (%valid-suspend-state-p (getf args :state))))
-                (%hostd-error-reply id :invalid-args ":power-suspend :state must be :mem or :freeze"))
-               (t
-                (list :id id :ok t
-                      :result (provider-suspend p :state (or (and args (getf args :state)) :mem)))))))
+          ((:power-suspend :power-suspend-force :power-watch :power-policy :power-set-policy
+            :power-event :power-inhibitors :power-inhibit :power-release)
+           (list :id id :ok t :result (%hostd-sleep-request srv op args actual-peer conn)))
           (:audio-status
            (let ((p (%require-audio-provider srv)))
              (cond
@@ -1561,6 +1705,7 @@ LILAC_NOTIFY_FD readiness."
                                      :network-config-path (getf opts :network-config)
                                      :os-generations-dir (getf opts :os-generations-dir)
                                      :session-config-path (getf opts :session-config)
+                                     :power-policy-path "/etc/lilac/power.sexp"
                                      :policy-path (getf opts :policy-path)
                                      :auth-helper (getf opts :auth-helper)
                                      :pam-service (getf opts :pam-service)

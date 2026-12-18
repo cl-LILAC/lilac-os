@@ -801,32 +801,58 @@
                (%ctl-parse-error base "Unknown power profile ~S (expected power-saver, balanced, or performance)"
                                  (first args))))
            (append base (list :command :power :subcommand :profile :profile prof)))))
-      (:suspend
-       (let ((state :mem)
-             (sexp (getf base :sexp))
-             (cur tail))
-         (loop while cur do
-           (let ((tok (pop cur)))
-             (cond
-               ((string= tok "--sexp") (setf sexp t))
-               ((string= tok "--state")
-                (unless cur
-                  (return-from %ctl-parse-power
-                    (%ctl-parse-error base "Missing value for --state")))
-                (let ((st (%ctl-to-keyword (pop cur))))
-                  (unless (member st '(:mem :freeze) :test #'eq)
-                    (return-from %ctl-parse-power
-                      (%ctl-parse-error base "Invalid suspend state ~S (expected mem or freeze)" st)))
-                  (setf state st)))
-               (t
-                (return-from %ctl-parse-power
-                  (%ctl-parse-error base "Unknown power suspend option: ~A" tok))))))
-         (let ((opts (copy-list base)))
-           (setf (getf opts :sexp) sexp)
-           (append opts (list :command :power :subcommand :suspend :state state)))))
+      ((:suspend :hibernate :hybrid-sleep :freeze :inhibitors :inhibit :release :policy :event)
+       (multiple-value-bind (args opts) (%ctl-extract-trailing-sexp tail base)
+         (flet ((parsed (&rest values)
+                  (append opts (list :command :power :subcommand sub) values))
+                (bad (usage)
+                  (return-from %ctl-parse-power (%ctl-parse-error opts "Usage: power ~A" usage))))
+           (ecase sub
+             ((:suspend :hibernate :hybrid-sleep :freeze)
+              (let ((state (case sub (:suspend nil) (:hibernate :disk) (t sub)))
+                    (force nil))
+                (loop while args for arg = (pop args) do
+                  (cond
+                    ((and (string= arg "--force") (not force)) (setf force t))
+                    ((and (string= arg "--state") (null state)
+                          (%valid-suspend-state-p (%ctl-to-keyword (first args))))
+                     (setf state (%ctl-to-keyword (pop args))))
+                    (t (bad "suspend [--state mem|s2idle|deep|freeze|disk|hybrid-sleep] [--force]"))))
+                (parsed :state (or state :mem) :force force)))
+             (:inhibitors
+              (when args (bad "inhibitors"))
+              (parsed))
+             (:inhibit
+              (let ((seconds (cond ((= 1 (length args)) 300)
+                                   ((and (= 3 (length args)) (string= "--seconds" (second args)))
+                                    (%ctl-parse-int (third args))))))
+                (unless (%valid-inhibitor-p (first args) seconds)
+                  (bad "inhibit REASON [--seconds 1..86400]"))
+                (parsed :reason (first args) :seconds seconds)))
+             (:release
+              (unless (= 1 (length args)) (bad "release ID"))
+              (parsed :id (first args)))
+             (:policy
+              (when (null args) (return-from %ctl-parse-power (parsed)))
+              (unless (and (string-equal "set" (pop args)) args (evenp (length args)))
+                (bad "policy [set KEY VALUE ...]"))
+              (let ((changes (loop for (name raw) on args by #'cddr
+                                   for key = (%ctl-to-keyword name)
+                                   append (list key (if (member key '(:idle-ac :idle-battery))
+                                                        (%ctl-parse-int raw)
+                                                        (%ctl-to-keyword raw))))))
+                (unless (%valid-power-changes-p changes)
+                  (bad "policy set {lid|button|idle-action}-{ac|battery} STATE|ignore or idle-{ac|battery} SECONDS"))
+                (parsed :changes changes)))
+             (:event
+              (let* ((event (%ctl-to-keyword (first args)))
+                     (seconds (%ctl-parse-int (second args))))
+                (unless (and (= (length args) (if (eq event :idle) 2 1))
+                             (%valid-power-event-p event seconds))
+                  (bad "event lid-close|power-button|idle SECONDS"))
+                (parsed :event event :idle-seconds seconds)))))))
       (otherwise
-       (%ctl-parse-error base "Unknown power action ~S (expected status, backlight, profile, suspend, poweroff, reboot, halt, or stop)"
-                         (first rest))))))
+       (%ctl-parse-error base "Unknown power action ~S" (first rest))))))
 
 (defun %ctl-parse-audio-node-id (raw)
   (cond
@@ -1500,14 +1526,7 @@ Returns a plist describing global socket/format options and the parsed command."
            :description (os-snapshot-description obj)
            :created-at (os-snapshot-created-at obj)
            :metadata (os-snapshot-metadata obj)))
-    (os-power-status
-     (list :ac-online-p (os-power-ac-online-p obj)
-           :batteries (os-power-batteries obj)
-           :sleep-states (os-power-sleep-states obj)
-           :sleep-mode (os-power-sleep-mode obj)
-           :backlights (os-power-backlights obj)
-           :cpu-governor (os-power-cpu-governor obj)
-           :profile (os-power-profile obj)))
+    (os-power-status (%power-status->plist obj))
     (os-audio-node
      (list :id (os-audio-node-id obj)
            :name (os-audio-node-name obj)
@@ -1675,7 +1694,11 @@ Returns a plist describing global socket/format options and the parsed command."
   (format stream "  mounts~%")
   (format stream "  net [status|links|routes|dns|up <iface>|down <iface>|dhcp <iface>|set-dns <ip>...]~%")
   (format stream "  providers~%")
-  (format stream "  power [status|backlight <0..100> [--device DEV]|profile <power-saver|balanced|performance>|suspend [--state mem|freeze]|poweroff|reboot|halt|stop]~%")
+  (format stream "  power [status|backlight <0..100> [--device DEV]|profile <power-saver|balanced|performance>|poweroff|reboot|halt|stop]~%")
+  (format stream "  power suspend [--state mem|s2idle|deep|freeze|disk|hybrid-sleep] [--force]~%")
+  (format stream "  power hibernate|hybrid-sleep|freeze [--force]~%")
+  (format stream "  power inhibitors | inhibit REASON [--seconds 1..86400] | release ID~%")
+  (format stream "  power policy [set KEY VALUE ...] | event lid-close|power-button|idle SECONDS~%")
   (format stream "  audio [status|volume <node-id> <0..150|0.0..1.5>|mute <node-id> <on|off|toggle>|default <node-id>]~%")
   (format stream "  guest [list [--dir DIR]|plan [--dir DIR] <name> [-- args...]|run [--dir DIR] <name> [-- args...]|tiers]~%")
   (format stream "  auth [status|login [--password-stdin] [--ttl SECS]|revoke]~%")
@@ -1934,6 +1957,17 @@ Returns a plist describing global socket/format options and the parsed command."
               (%ctl-join-strings (mapcar #'%ctl-str (os-power-sleep-states ps)) ", ")
               "none")
           (when (os-power-sleep-mode ps) (%ctl-str (os-power-sleep-mode ps))))
+  (let ((caps (os-power-sleep-capabilities ps)))
+    (when caps
+      (flet ((choices (key)
+               (let ((modes (getf caps key)))
+                 (if modes (%ctl-join-strings (mapcar #'%ctl-str modes) ", ") "none"))))
+        (format stream "  Sleep via ~(~A~)  ~A~%" (getf caps :backend) (choices :targets))
+        (format stream "  Memory modes  ~A~%" (choices :mem-modes))
+        (format stream "  Disk modes    ~A~@[ (active ~(~A~))~]~%" (choices :disk-modes)
+                (getf caps :disk-mode)))
+      (format stream "  Resume device ~A~%" (or (getf caps :resume-device) "unavailable"))))
+  (format stream "  Last wake (UTC)  ~A~%" (%ctl-format-timestamp (os-power-last-wake ps)))
   (if (os-power-batteries ps)
       (dolist (b (os-power-batteries ps))
         (format stream "  Battery ~A: ~A~@[, ~D%~]~%"
@@ -2776,12 +2810,43 @@ output to STREAM. Returns (values structured-result exit-code)."
                               (%ctl-str (getf res :profile))
                               (%ctl-str (getf res :mechanism))
                               (getf res :governor))))))
-           (:suspend
-            (let ((res (suspend-os backend :state (getf parsed-opts :state))))
-              (emit res
+           ((:suspend :hibernate :hybrid-sleep :freeze :event)
+            (let ((res (if (eq sub :event)
+                           (handle-os-power-event backend (getf parsed-opts :event)
+                                                  :idle-seconds (getf parsed-opts :idle-seconds))
+                           (suspend-os backend :state (getf parsed-opts :state)
+                                               :force (getf parsed-opts :force)))))
+              (emit res (lambda ()
+                          (if (getf res :ignored)
+                              (format stream "No action under current power policy.~%")
+                              (format stream "Sleep (~A) accepted.~@[ Woke at ~A UTC.~]~%"
+                                      (%ctl-str (getf res :state))
+                                      (when (getf res :wake-time)
+                                        (%ctl-format-timestamp (getf res :wake-time)))))))))
+           (:inhibitors
+            (let ((items (list-os-sleep-inhibitors backend)))
+              (emit items
                     (lambda ()
-                      (format stream "Suspend (~A) accepted.~%"
-                              (%ctl-str (or (getf res :state) (getf parsed-opts :state))))))))))
+                      (unless items (format stream "No sleep inhibitors.~%"))
+                      (dolist (item items)
+                        (if (getf item :hard)
+                            (format stream "System (cannot override)  ~A~%" (getf item :reason))
+                            (format stream "~A  uid ~D  ~Ds  ~A~%" (getf item :id) (getf item :uid)
+                                    (getf item :seconds) (getf item :reason))))))))
+           (:inhibit
+            (let ((item (acquire-os-sleep-inhibitor backend (getf parsed-opts :reason)
+                                                    :seconds (getf parsed-opts :seconds))))
+              (emit item (lambda () (format stream "~A~%" (getf item :id))))))
+           (:release
+            (let ((res (release-os-sleep-inhibitor backend (getf parsed-opts :id))))
+              (emit res (lambda () (format stream "Released ~A~%" (getf res :id))))))
+           (:policy
+            (let* ((changes (getf parsed-opts :changes))
+                   (policy (if changes (set-os-power-policy backend changes)
+                               (get-os-power-policy backend))))
+              (emit policy (lambda ()
+                             (loop for (key value) on policy by #'cddr
+                                   do (format stream "~(~A~)  ~(~A~)~%" key value))))))))
 
         (:audio
          (ecase sub

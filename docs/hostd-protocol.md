@@ -227,3 +227,133 @@ automatically. This path never creates a UID-wide ticket or accepts a
 password on the wire.
 
 See the [operator guide](epoch.md) for policy, console and pairing setup.
+
+## Sleep and resume
+
+Use `lilac-ctl power status` first. Add `--sexp` to any power command for
+the wire data. The default policy lets everyone inspect status, policy and
+inhibitors or watch events. Root may request sleep. Wheel members need a
+current `lilac-ctl auth login` ticket. Deploy the updated policy, hostd,
+desktop core and bridge together. Upgrade existing users' copies of the
+bridge as well as the skeleton.
+
+| Command after `lilac-ctl power` | Effect |
+| --- | --- |
+| `suspend` | Write `mem` with the current kernel choice |
+| `suspend --state s2idle` or `suspend --state deep` | Select the requested `mem_sleep` mode for this transition |
+| `freeze` | Write `freeze` directly |
+| `hibernate` | Write `disk` using platform or shutdown |
+| `hybrid-sleep` | Select suspend in `disk`, then write `disk` to `state` |
+| `inhibit "local build" --seconds 900` | Print a temporary inhibitor ID |
+| `inhibitors` or `release ID` | Inspect active inhibitors or release one |
+| `policy` | Show lid, button and idle settings |
+
+`:power-status` retains `:sleep-states` and `:sleep-mode`. Use
+`:sleep-capabilities` for the backend, kernel states, memory and disk
+choices, current selections, resume device and usable `:targets`. See
+[Linux system sleep states](https://docs.kernel.org/admin-guide/pm/sleep-states.html)
+for the selector semantics. Disk operations require a configured resume
+device in `/sys/power/resume`. Verify persistent swap, capacity, any swap
+file offset and early boot image restoration separately before enabling
+hibernation. The stock installer does not provision that setup.
+
+Send `:power-suspend` with `(:state :mem)` or another advertised target.
+The Linux provider uses sysfs directly under lilac-init. It never calls
+loginctl or retries through PID 1. Hostd checks inhibitors, re-probes the
+kernel, requests screen locks, calls sync and performs the blocking write.
+It restores any temporary selector even on a failed state write, clears the
+power cache and sends a terminal event. A successful reply includes
+`:accepted t`, `:state` and `:wake-time`. Both that time and the latest
+`:last-wake` in status use Common Lisp universal time. Check status after a
+transport timeout before issuing another request.
+
+### Inhibitors and event policy
+
+Seat and wheel clients can use `:power-inhibit` with
+`(:reason "media playback" :seconds 300)`. Use a public reason of 1–160
+printable characters. The default lifetime is 300 monotonic seconds,
+with a range of 1–86400. Hostd keeps at most 16 per UID and 128 total in
+memory. Use `:power-release` with `(:id "…")` from the owner UID or root.
+Clients should release in cleanup and acquire a replacement before expiry
+for longer operations. Restarting hostd clears these inhibitors.
+
+`:power-inhibitors` also shows hard blockers. Hostd serializes synchronous
+Btrfs mutations with sleep. Pending Epoch approval and running operations,
+including replica workers, block sleep even with `--force`. That flag uses
+the separate `:power-suspend-force` operation, root-only by default. It
+overrides application inhibitors only. Other programs writing outside
+hostd need to acquire their own inhibitors.
+
+Wheel with a ticket or root can apply partial changes via
+`:power-set-policy`. The daemon saves the validated plist atomically in
+`/etc/lilac/power.sexp`. Missing or malformed configuration disables
+automatic sleep. Read the full policy with `:power-policy`.
+
+```sh
+lilac-ctl power policy set lid-battery mem lid-ac ignore button-battery freeze
+lilac-ctl power policy set idle-battery 600 idle-action-battery s2idle idle-ac 0
+```
+
+Each of `lid`, `button` and `idle-action` takes a suffix of `-ac` or
+`-battery` and a target or `ignore`. Idle thresholds are in seconds
+(0 disables, maximum 86400). A trusted input service must report edges to
+`:power-event` with `(:event :lid-close)`, `(:event :power-button)` or
+`(:event :idle :idle-seconds 600)`. The CLI equivalent is
+`power event lid-close`, `power event power-button` or `power event idle 600`.
+**These commands can put the host to sleep.** They use the same default
+permissions as sleep. Hostd samples AC itself, ignores unknown power
+sources and applies the normal inhibitor and lock checks. The event source
+owns input monitoring, debouncing and resetting idle time on resume.
+Hostd does not open input devices.
+
+### Session and service notifications
+
+`watch-os-power` uses a dedicated connection. Send `:power-watch` with
+no arguments for passive events. After the `(:watching t)` result, each
+event is a success envelope with ID 0 and a result containing `:event`
+(`:prepare-sleep`, `:resume` or `:sleep-failed`), `:state` and `:time`.
+Reconnect after a disconnect. The stream has no replay.
+
+A managed compositor supplies `(:session "sess-1")` using its
+`XDG_SESSION_ID`. Hostd checks both UID and PID against the session. On
+prepare, only this connection receives the additional `:lock-token`.
+Reply on the same connection with a single line `(:locked "TOKEN")` after
+locking, or `(:locked nil)` to veto. Hostd waits up to three seconds total.
+Every managed compositor must acknowledge, including when the session
+record already says locked. A missing bridge or failed lock aborts sleep.
+Avoid any synchronous hostd calls from the callback.
+
+The LILAC bridge routes Settings sleep actions through a worker, engages
+the Generix lock on the desktop thread, checks the lock texture and requests
+a redraw on resume. It leaves unlocking to the user. **Configure a Generix
+lock passphrase** if authentication is required. The stock empty passphrase
+allows Return to unlock. The compositor lock is independent of hostd's PAM
+session state.
+
+### Companion changes for existing checkouts
+
+The current lilac-init `:system-power :suspend` path latches a shutdown
+action and falls through to power-off in `lisp/linux.lisp`. The LILAC
+composite backend routes sleep to hostd and the direct init client
+rejects it. Avoid Service Manager's direct sleep button until its separate
+backend is updated.
+
+* In lilac-init `lisp/protocol.lisp`, change the `:system-power` allowlist
+  to `(:stop :reboot :poweroff :halt)`. Remove `:suspend` from the table in
+  `docs/control-protocol.md`. Test that suspend returns
+  `:invalid-power-action` and leaves `supervisor-shutdown-action` unchanged.
+* In Generix `lisp/session.lisp`, make `%lilac-init-system-power` immediately
+  return `(values nil "Sleep requires a sleep backend")` for suspend and
+  hibernate, before opening the init socket. The installed bridge already
+  intercepts these actions in `trigger-session-power`.
+* In Generix `apps/service-manager/backends.lisp`, insert this guard after
+  `validate-power-action` in the `lilac-init-backend` method of
+  `svc-system-power`. It uses the same asynchronous hook as Settings.
+
+```lisp
+(when (member action '(:suspend :hibernate))
+  (return-from svc-system-power
+    (if session:*session-power-backend-fn*
+        (session:trigger-session-power action)
+        (values nil "LILAC sleep bridge unavailable"))))
+```

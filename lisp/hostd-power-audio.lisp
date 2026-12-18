@@ -46,7 +46,47 @@ no '/', no '..', not '.', and no leading '-'."
   (not (null (member profile '(:power-saver :balanced :performance) :test #'eq))))
 
 (defun %valid-suspend-state-p (state)
-  (not (null (member state '(:mem :freeze) :test #'eq))))
+  (not (null (member state '(:mem :freeze :deep :s2idle :disk :hybrid-sleep) :test #'eq))))
+
+(defparameter *default-power-policy*
+  '(:lid-ac :ignore :lid-battery :ignore :button-ac :ignore :button-battery :ignore
+    :idle-ac 0 :idle-battery 0 :idle-action-ac :mem :idle-action-battery :mem))
+
+(defun %valid-power-changes-p (changes)
+  (and changes (%plist-p changes)
+       (loop for (key value) on changes by #'cddr
+             always (case key
+                      ((:idle-ac :idle-battery) (typep value '(integer 0 86400)))
+                      ((:lid-ac :lid-battery :button-ac :button-battery
+                        :idle-action-ac :idle-action-battery)
+                       (or (eq value :ignore) (%valid-suspend-state-p value)))))))
+
+(defun %valid-power-event-p (event seconds)
+  (case event
+    (:idle (typep seconds '(integer 0 *)))
+    ((:lid-close :power-button) (null seconds))))
+
+(defun power-policy-action (policy event ac-online-p &key idle-seconds)
+  "Pure decision for an edge or elapsed idle time. Unknown power source and
+zero timeouts disable automatic sleep. No caller-supplied AC hint crosses IPC."
+  (unless (and (%valid-power-changes-p policy) (%valid-power-event-p event idle-seconds))
+    (error "Invalid power policy or event"))
+  (when (eq ac-online-p :unknown) (return-from power-policy-action :ignore))
+  (check-type ac-online-p boolean)
+  (flet ((setting (ac battery) (getf policy (if ac-online-p ac battery) :ignore)))
+    (ecase event
+      (:lid-close (setting :lid-ac :lid-battery))
+      (:power-button (setting :button-ac :button-battery))
+      (:idle
+       (let ((limit (getf policy (if ac-online-p :idle-ac :idle-battery) 0)))
+         (if (and (plusp limit) (>= idle-seconds limit))
+             (setting :idle-action-ac :idle-action-battery)
+             :ignore))))))
+
+(defun %valid-inhibitor-p (reason seconds)
+  (and (stringp reason) (<= 1 (length reason) 160)
+       (every #'graphic-char-p reason) (some (lambda (c) (char/= c #\Space)) reason)
+       (typep seconds '(integer 1 86400))))
 
 (defun %runtime-dir-char-p (ch)
   (or (%ascii-alnum-p ch)
@@ -213,12 +253,23 @@ Returns plist (:PROFILE kw :MECHANISM :PLATFORM-PROFILE|:CPUFREQ :GOVERNOR str-o
     (declare (ignore profile))
     (%provider-unsupported provider :provider-set-power-profile)))
 
-(defgeneric provider-suspend (provider &key state)
-  (:documentation "Initiate kernel sleep transition to STATE (:MEM or :FREEZE).
-Returns plist (:ACCEPTED T :STATE kw).")
-  (:method ((provider power-provider) &key state)
-    (declare (ignore state))
+(defgeneric provider-suspend (provider &key state notify)
+  (:documentation "Call NOTIFY with a :prepare-sleep event before sync and a :resume
+or :sleep-failed event on return. A preparation error aborts sleep.")
+  (:method ((provider power-provider) &key state notify)
+    (declare (ignore state notify))
     (%provider-unsupported provider :provider-suspend)))
+
+(defun %write-sleep-attribute (path mode)
+  ;; Open the existing attribute in place. Never create, rename or retry a
+  ;; partial state write. The write itself blocks until the kernel resumes.
+  (let* ((bytes (sb-ext:string-to-octets (format nil "~(~A~)~%" mode)))
+         (fd (sb-posix:open path (logior sb-posix:o-wronly sb-posix:o-trunc))))
+    (unwind-protect
+         (sb-sys:with-pinned-objects (bytes)
+           (unless (= (length bytes) (sb-posix:write fd (sb-sys:vector-sap bytes) (length bytes)))
+             (error "Short write to ~A" path)))
+      (sb-posix:close fd))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Concrete Linux Power Provider
@@ -231,6 +282,9 @@ Returns plist (:ACCEPTED T :STATE kw).")
                           :initform "/sys/class/backlight")
    (sys-power-dir         :initarg :sys-power-dir         :reader linux-power-sys-power-dir
                           :initform "/sys/power")
+   (sleep-sync :initarg :sleep-sync :reader %sleep-sync :initform #'sb-posix:sync)
+   (sleep-writer :initarg :sleep-writer :reader %sleep-writer :initform #'%write-sleep-attribute)
+   (last-wake :accessor %power-last-wake :initform nil)
    (platform-profile-path :initarg :platform-profile-path :reader linux-power-platform-profile-path
                           :initform "/sys/firmware/acpi/platform_profile")
    (cpufreq-dir           :initarg :cpufreq-dir           :reader linux-power-cpufreq-dir
@@ -250,6 +304,8 @@ Returns plist (:ACCEPTED T :STATE kw).")
     (&key (power-supply-dir "/sys/class/power_supply")
           (backlight-dir "/sys/class/backlight")
           (sys-power-dir "/sys/power")
+          (sleep-sync #'sb-posix:sync)
+          (sleep-writer #'%write-sleep-attribute)
           (platform-profile-path "/sys/firmware/acpi/platform_profile")
           (cpufreq-dir "/sys/devices/system/cpu/cpu0/cpufreq")
           (command-runner nil)
@@ -258,6 +314,8 @@ Returns plist (:ACCEPTED T :STATE kw).")
   (check-type power-supply-dir string)
   (check-type backlight-dir string)
   (check-type sys-power-dir string)
+  (check-type sleep-sync function)
+  (check-type sleep-writer function)
   (check-type platform-profile-path string)
   (check-type cpufreq-dir string)
   (check-type command-runner (or null function))
@@ -266,6 +324,7 @@ Returns plist (:ACCEPTED T :STATE kw).")
                  :power-supply-dir power-supply-dir
                  :backlight-dir backlight-dir
                  :sys-power-dir sys-power-dir
+                 :sleep-sync sleep-sync :sleep-writer sleep-writer
                  :platform-profile-path platform-profile-path
                  :cpufreq-dir cpufreq-dir
                  :command-runner command-runner
@@ -314,7 +373,7 @@ Returns plist (:ACCEPTED T :STATE kw).")
     (dolist (name (%pa-list-sysfs-subdirs base))
       (let ((ptype (%pa-read-trimmed-file (format nil "~A/~A/type" base name))))
         (cond
-          ((and ptype (or (string-equal ptype "Mains") (string-equal ptype "USB")))
+          ((member ptype '("Mains" "USB" "USB_C" "USB_PD" "USB_PD_DRP") :test #'string-equal)
            (let ((online (%pa-read-trimmed-file (format nil "~A/~A/online" base name))))
              (cond
                ((and online (string= online "1"))
@@ -346,24 +405,54 @@ Returns plist (:ACCEPTED T :STATE kw).")
     (values (if saw-ac (and any-ac-online t) :unknown)
             (nreverse batteries))))
 
-(defun %read-sleep-states (sys-power-dir)
-  (let* ((path (format nil "~A/state" (%pa-trim-dir sys-power-dir)))
-         (raw (%pa-read-trimmed-file path)))
-    (when (and raw (> (length raw) 0))
-      (loop for tok in (%hostd-split-whitespace raw)
-            when (> (length tok) 0)
-              collect (intern (string-upcase tok) :keyword)))))
+(defun %sleep-options (dir file allowed)
+  "Read a kernel choice list, including its optional [active] choice.
+Only known tokens become keywords. Never turn diagnostic modes into actions."
+  (let ((line (%pa-read-trimmed-file (format nil "~A/~A" dir file)))
+        (choices nil) (active nil))
+    (dolist (token (and line (%hostd-split-whitespace line)))
+      (let* ((selected (and (> (length token) 2) (char= (char token 0) #\[)
+                            (char= (char token (1- (length token))) #\])))
+             (name (if selected (subseq token 1 (1- (length token))) token))
+             (mode (find name allowed :test #'string-equal)))
+        (when mode
+          (pushnew mode choices)
+          (when selected (setf active mode)))))
+    (values (nreverse choices) active)))
 
-(defun %read-sleep-mode (sys-power-dir)
-  (let* ((path (format nil "~A/mem_sleep" (%pa-trim-dir sys-power-dir)))
-         (raw (%pa-read-trimmed-file path)))
-    (when (and raw (> (length raw) 0))
-      (let* ((open (position #\[ raw))
-             (close (and open (position #\] raw :start (1+ open)))))
-        (when (and open close (> close (1+ open)))
-          (let ((inner (string-trim '(#\Space #\Tab) (subseq raw (1+ open) close))))
-            (when (> (length inner) 0)
-              (intern (string-upcase inner) :keyword))))))))
+(defun %hibernate-mode (modes active)
+  (or (and (member active '(:platform :shutdown)) active)
+      (find :platform modes) (find :shutdown modes)))
+
+(defun %configured-resume-device-p (device)
+  (let ((colon (and device (position #\: device))))
+    (and colon (< 0 colon (1- (length device)))
+         (every #'%ascii-digit-p (subseq device 0 colon))
+         (every #'%ascii-digit-p (subseq device (1+ colon)))
+         (plusp (parse-integer device :end colon)))))
+
+(defun %sleep-capabilities (dir)
+  (multiple-value-bind (mem-modes mem-mode)
+      (%sleep-options dir "mem_sleep" '(:s2idle :shallow :deep))
+    (multiple-value-bind (disk-modes disk-mode)
+        (%sleep-options dir "disk" '(:platform :shutdown :suspend :reboot :test_resume))
+      (let* ((states (%sleep-options dir "state" '(:freeze :standby :mem :disk)))
+             (resume (%pa-read-trimmed-file (format nil "~A/resume" dir)))
+             (targets
+               (append (when (member :freeze states) '(:freeze))
+                       (when (member :mem states)
+                         (cons :mem (when mem-mode
+                                      (remove :shallow mem-modes))))
+                       ;; Without a configured restore device a successful
+                       ;; power-off could still lose the user's session.
+                       (when (and (member :disk states) disk-mode
+                                  (%configured-resume-device-p resume))
+                         (append (when (%hibernate-mode disk-modes disk-mode) '(:disk))
+                                 (when (and (member :mem states) (member :suspend disk-modes))
+                                   '(:hybrid-sleep)))))))
+        (list :backend :sysfs :states states :mem-modes mem-modes :mem-mode mem-mode
+              :disk-modes disk-modes :disk-mode disk-mode :resume-device resume
+              :targets targets)))))
 
 (defun %read-backlights (backlight-dir)
   (let ((base (%pa-trim-dir backlight-dir))
@@ -455,8 +544,7 @@ platform_profile_choices when present (e.g. ASUS Z13 uses 'quiet' rather than
                 (%linux-power-status-cache provider)))))))
     (multiple-value-bind (ac-online batteries)
         (%read-power-supplies (linux-power-supply-dir provider))
-      (let* ((sleep-states (%read-sleep-states (linux-power-sys-power-dir provider)))
-             (sleep-mode (%read-sleep-mode (linux-power-sys-power-dir provider)))
+      (let* ((caps (%sleep-capabilities (%pa-trim-dir (linux-power-sys-power-dir provider))))
              (backlights (%read-backlights (linux-power-backlight-dir provider)))
              (governor (%read-cpu-governor (linux-power-cpufreq-dir provider)))
              (plat-raw (%pa-read-trimmed-file (linux-power-platform-profile-path provider)))
@@ -465,8 +553,10 @@ platform_profile_choices when present (e.g. ASUS Z13 uses 'quiet' rather than
              (status (make-instance 'os-power-status
                                     :ac-online-p ac-online
                                     :batteries batteries
-                                    :sleep-states sleep-states
-                                    :sleep-mode sleep-mode
+                                    :sleep-states (getf caps :states)
+                                    :sleep-mode (getf caps :mem-mode)
+                                    :sleep-capabilities caps
+                                    :last-wake (%power-last-wake provider)
                                     :backlights backlights
                                     :cpu-governor governor
                                     :profile profile)))
@@ -531,18 +621,47 @@ platform_profile_choices when present (e.g. ASUS Z13 uses 'quiet' rather than
        (error "No writable platform_profile (~A) or cpufreq governor (~A) found"
               plat-path gov-path)))))
 
-(defmethod provider-suspend ((provider linux-power-provider) &key state)
-  (let ((target (or state :mem)))
-    (unless (%valid-suspend-state-p target)
-      (error "Invalid suspend state ~S (expected :MEM or :FREEZE)" target))
-    (let* ((sys-dir (%pa-trim-dir (linux-power-sys-power-dir provider)))
-           (state-path (format nil "~A/state" sys-dir))
-           (available (%read-sleep-states sys-dir)))
-      (unless (member target available :test #'eq)
-        (error "Sleep state ~S is not supported (available: ~S)" target available))
-      (%pa-write-sysfs-value state-path (format nil "~A~%" (string-downcase (symbol-name target))))
-      (%invalidate-power-cache provider)
-      (list :accepted t :state target))))
+(defun %sleep-plan (target caps)
+  "Return the kernel state and optional selector, requested and original modes."
+  (unless (member target (getf caps :targets))
+    (error "Sleep target ~S unavailable (supported ~S~A)" target (getf caps :targets)
+           (if (member target '(:disk :hybrid-sleep))
+               ", check disk modes and the configured resume device" "")))
+  (ecase target
+    ((:mem :freeze) target)
+    ((:s2idle :deep) (values :mem "mem_sleep" target (getf caps :mem-mode)))
+    ((:disk :hybrid-sleep)
+     (let ((active (getf caps :disk-mode)))
+       (values :disk "disk" (if (eq target :disk)
+                                (%hibernate-mode (getf caps :disk-modes) active)
+                                :suspend)
+               active)))))
+
+(defmethod provider-suspend ((provider linux-power-provider) &key (state :mem) notify)
+  (let ((dir (%pa-trim-dir (linux-power-sys-power-dir provider)))
+        (wake nil))
+    ;; Bypass the status TTL. Check the current kernel choices before locking.
+    (multiple-value-bind (kernel selector mode previous)
+        (%sleep-plan state (%sleep-capabilities dir))
+      (flet ((write-mode (file value)
+               (funcall (%sleep-writer provider) (format nil "~A/~A" dir file) value))
+             (announce (event)
+               (when notify
+                 (funcall notify (list :event event :state state
+                                       :time (or wake (get-universal-time)))))))
+        (unwind-protect
+             (progn
+               (announce :prepare-sleep)
+               (funcall (%sleep-sync provider))
+               (when (and selector (not (eq mode previous))) (write-mode selector mode))
+               (unwind-protect
+                    (progn
+                      (write-mode "state" kernel)
+                      (setf wake (get-universal-time) (%power-last-wake provider) wake))
+                 (when (and selector (not (eq mode previous))) (write-mode selector previous)))
+               (list :accepted t :state state :wake-time wake))
+          (%invalidate-power-cache provider)
+          (announce (if wake :resume :sleep-failed)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Audio Provider Protocol

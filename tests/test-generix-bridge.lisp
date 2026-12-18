@@ -750,5 +750,71 @@
     (dolist (g prev-guests)
       (setf (gethash (guest-name g) cl-lblm::*foreign-guests*) g))))
 
+;;; Optional end-to-end mock HAL smoke. The session hook, lock overlay and
+;;; wire protocol are real. Neither PID 1 nor a host power file is involved.
+(defclass test-sleep-session (session-provider) ()
+  (:default-initargs :name :sleep-session))
+
+(defmethod provider-list-sessions ((provider test-sleep-session))
+  (list (make-instance 'os-session :id "sess-test" :state :active
+                       :uid (sb-posix:geteuid) :compositor-pid (sb-posix:getpid))))
+
+(defmethod provider-get-session ((provider test-sleep-session) id)
+  (find id (provider-list-sessions provider) :key #'os-session-id :test #'equal))
+
+(defun test-bridge-sleep (library)
+  (let* ((dir (sb-posix:mkdtemp "/tmp/lilac-lock-XXXXXX"))
+         (socket (format nil "~A/hostd.sock" dir))
+         (state (format nil "~A/state" dir))
+         (generix.hostd:*hostd-socket-path* socket)
+         (old-id (uiop:getenv "XDG_SESSION_ID"))
+         (session nil) (locked nil) (worker nil)
+         (provider (make-linux-power-provider
+                    :sys-power-dir dir :power-supply-dir dir :cpufreq-dir dir
+                    :platform-profile-path state :backlight-dir dir
+                    :sleep-sync
+                    (lambda ()
+                      (let ((engine (generix.session:session-engine session)))
+                        (setf locked (and (generix.tier1:engine-locked-p engine)
+                                          (/= 0 (generix.tier1:engine-lock-texture engine))))))))
+         (srv (make-hostd-server :providers (list provider (make-instance 'test-sleep-session))
+                                 :socket-path socket :policy-path nil
+                                 :logd-socket-path (format nil "~A/missing.sock" dir))))
+    (unwind-protect
+         (progn
+           (with-open-file (out state :direction :output) (write-line "freeze mem" out))
+           (start-hostd-server srv)
+           (setf worker (sb-thread:make-thread (lambda () (run-hostd srv :tick-seconds 0.01))))
+           (sb-posix:setenv "XDG_SESSION_ID" "sess-test" 1)
+           (setf session (generix.session:make-workspace-session
+                          :library library :nested-p nil :headless-p t :width 800 :height 600
+                          :launch-listener-p nil :launch-inspector-p nil))
+           (lilac.generix-bridge::%start-power-bridge)
+           (loop repeat 200 until (some #'cl-lblm::%power-watch (cl-lblm::%hostd-clients srv))
+                 do (sleep 0.01) finally (assert (some #'cl-lblm::%power-watch (cl-lblm::%hostd-clients srv))))
+           ;; Call ONLY the installed bridge hook, never Generix's system fallback.
+           (assert (and lilac.generix-bridge::*power-handler*
+                        (eq generix.session:*session-power-backend-fn*
+                            lilac.generix-bridge::*power-handler*)))
+           (funcall lilac.generix-bridge::*power-handler* :suspend)
+           (loop repeat 150 until (cl-lblm::%power-last-wake provider)
+                 do (generix.session:session-step session :timeout-ms 10) (sleep 0.01))
+           (check "managed desktop renders the lock before sync and remains locked after mock wake"
+                  (and locked (cl-lblm::%power-last-wake provider)
+                       (equal "mem" (with-open-file (in state) (read-line in)))
+                       (generix.tier1:engine-locked-p (generix.session:session-engine session)))))
+      (lilac.generix-bridge::%stop-power-bridge)
+      (when session (generix.session:destroy-desktop-session session))
+      (if old-id (sb-posix:setenv "XDG_SESSION_ID" old-id 1) (sb-posix:unsetenv "XDG_SESSION_ID"))
+      (setf (hostd-server-running-p srv) nil)
+      (when worker (sb-thread:join-thread worker :timeout 2 :default nil))
+      (stop-hostd-server srv)
+      (sb-ext:delete-directory (format nil "~A/" dir) :recursive t))))
+
+(let ((library (probe-file (merge-pathnames "build/libhal_mock.so"
+                                            (asdf:system-source-directory "generix/core")))))
+  (if library (test-bridge-sleep library)
+      (format t "~&SKIP compositor lock test (Generix mock HAL unavailable)~%")))
+
 (format t "~&~%Summary: ~D passed, ~D failed~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))

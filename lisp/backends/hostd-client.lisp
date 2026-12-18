@@ -116,14 +116,24 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
           (t (error 'os-connection-error :backend backend :operation op
                                          :message "Socket closed during write to lilac-hostd")))))))
 
-(defun %hostd-read-line (backend op sock deadline max-bytes)
-  (let ((buf (make-array 256 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+(defun %hostd-line-buffer ()
+  (make-array 256 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+
+(defun %hostd-read-line (backend op sock deadline max-bytes &optional pending)
+  (let ((buf (or pending (%hostd-line-buffer)))
         (chunk (make-array 4096 :element-type '(unsigned-byte 8)))
         (prev-len 0))
     (loop
       (let ((nl (position 10 buf :start prev-len)))
+        (when (> (if nl (1+ nl) (length buf)) max-bytes)
+          (error 'os-protocol-error :backend backend :operation op
+                                    :message "lilac-hostd reply exceeded max-response-bytes"))
         (when nl
-          (return (subseq buf 0 nl))))
+          ;; A watch can receive multiple frames in one socket read.
+          (return (prog1 (subseq buf 0 nl)
+                    (when pending
+                      (replace buf buf :start2 (1+ nl))
+                      (decf (fill-pointer buf) (1+ nl)))))))
       (setf prev-len (fill-pointer buf))
       (unless (%hostd-wait-ready sock :input deadline)
         (error 'os-connection-error :backend backend :operation op
@@ -142,9 +152,6 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
            (error 'os-connection-error :backend backend :operation op
                                        :message "lilac-hostd closed socket before newline"))
           (t
-           (when (> (+ prev-len len) max-bytes)
-             (error 'os-protocol-error :backend backend :operation op
-                                       :message "lilac-hostd reply exceeded max-response-bytes"))
            (dotimes (i len)
              (vector-push-extend (aref chunk i) buf))))))))
 
@@ -200,7 +207,7 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
                    :message (getf err :message)
                    :restarts nil))))))
 
-(defun %hostd-rpc (backend op &optional args)
+(defun %hostd-rpc (backend op &optional args stream-fn)
   (let* ((id (%hostd-next-id backend))
          (deadline (%hostd-deadline (hostd-timeout-seconds backend)))
          (req (list :id id :op op :args args))
@@ -229,9 +236,11 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
                (error 'os-connection-error :backend backend :operation op
                                            :message (princ-to-string c))))
            (%hostd-send-all backend op sock octets deadline)
-           (let ((line (%hostd-read-line backend op sock deadline
-                                         (hostd-max-response-bytes backend))))
-             (%hostd-parse-reply backend op id line)))
+           (let* ((pending (when stream-fn (%hostd-line-buffer)))
+                  (line (%hostd-read-line backend op sock deadline
+                                          (hostd-max-response-bytes backend) pending))
+                  (result (%hostd-parse-reply backend op id line)))
+             (if stream-fn (funcall stream-fn sock pending result) result)))
       (ignore-errors (sb-bsd-sockets:socket-close sock)))))
 
 ;;; ---------------------------------------------------------------------------
@@ -364,9 +373,18 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
                           :batteries '(satisfies %proper-list-p)
                           :sleep-states '(satisfies %hostd-keyword-list-p)
                           :sleep-mode '(or null keyword)
+                          :sleep-capabilities '(satisfies %plist-p)
+                          :last-wake '(or null (integer 0 *))
                           :backlights '(satisfies %proper-list-p)
                           :cpu-governor '(or null string)
                           :profile 'keyword)
+  (when (getf plist :sleep-capabilities)
+    (%hostd-validate-fields backend op (getf plist :sleep-capabilities)
+                            :backend 'keyword :states '(satisfies %hostd-keyword-list-p)
+                            :targets '(satisfies %hostd-keyword-list-p)
+                            :mem-modes '(satisfies %hostd-keyword-list-p) :mem-mode '(or null keyword)
+                            :disk-modes '(satisfies %hostd-keyword-list-p) :disk-mode '(or null keyword)
+                            :resume-device '(or null string)))
   (let ((batteries (mapcar (lambda (b) (%validate-battery-plist backend op b))
                            (getf plist :batteries)))
         (backlights (mapcar (lambda (bl) (%validate-backlight-plist backend op bl))
@@ -376,6 +394,8 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
                    :batteries batteries
                    :sleep-states (getf plist :sleep-states)
                    :sleep-mode (getf plist :sleep-mode)
+                   :sleep-capabilities (getf plist :sleep-capabilities)
+                   :last-wake (getf plist :last-wake)
                    :backlights backlights
                    :cpu-governor (getf plist :cpu-governor)
                    :profile (getf plist :profile))))
@@ -727,16 +747,89 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
                             :mechanism '(member :platform-profile :cpufreq)
                             :governor '(or null string))))
 
-(defmethod suspend-os ((backend hostd-backend) &key (state :mem))
-  (let ((target (or state :mem)))
-    (unless (%valid-suspend-state-p target)
-      (error 'os-backend-error :backend backend :operation :power-suspend
-                               :type :invalid-args
-                               :message (format nil "Invalid suspend state ~S (expected :MEM or :FREEZE)" target)))
-    (let ((res (%hostd-rpc backend :power-suspend (list :state target))))
-      (%hostd-validate-fields backend :power-suspend res
-                              :accepted '(eql t)
-                              :state '(member :mem :freeze)))))
+(defun %invalid-power-args (backend op)
+  (error 'os-backend-error :backend backend :operation op :type :invalid-args
+                           :message (format nil "Invalid arguments for ~S" op)))
+
+(defmethod suspend-os ((backend hostd-backend) &key (state :mem) force)
+  (let ((op (if force :power-suspend-force :power-suspend)))
+    (unless (and (%valid-suspend-state-p state) (typep force 'boolean))
+      (%invalid-power-args backend op))
+    (%hostd-validate-fields backend op (%hostd-rpc backend op (list :state state))
+                            :accepted '(eql t) :state (list 'eql state)
+                            :wake-time '(or null (integer 0 *)))))
+
+(defun %validate-inhibitor (backend op item)
+  (%hostd-validate-fields backend op item :reason 'string :hard 'boolean)
+  (unless (getf item :hard)
+    (%hostd-validate-fields backend op item :id 'string :uid '(integer 0 *) :seconds '(integer 1 86400)))
+  item)
+
+(defmethod list-os-sleep-inhibitors ((backend hostd-backend))
+  (let ((items (%hostd-rpc backend :power-inhibitors)))
+    (unless (%proper-list-p items)
+      (error 'os-protocol-error :backend backend :operation :power-inhibitors
+                                :message "Expected list of inhibitors"))
+    (mapcar (lambda (item) (%validate-inhibitor backend :power-inhibitors item)) items)))
+
+(defmethod acquire-os-sleep-inhibitor ((backend hostd-backend) reason &key (seconds 300))
+  (unless (%valid-inhibitor-p reason seconds) (%invalid-power-args backend :power-inhibit))
+  (%validate-inhibitor backend :power-inhibit
+                       (%hostd-rpc backend :power-inhibit (list :reason reason :seconds seconds))))
+
+(defmethod release-os-sleep-inhibitor ((backend hostd-backend) id)
+  (unless (stringp id) (%invalid-power-args backend :power-release))
+  (%hostd-validate-fields backend :power-release (%hostd-rpc backend :power-release (list :id id))
+                          :released '(eql t) :id 'string))
+
+(defun %power-policy-rpc (backend op changes)
+  (let ((policy (%hostd-rpc backend op changes)))
+    (unless (and (%valid-power-changes-p policy) (= (length policy) (length *default-power-policy*)))
+      (error 'os-protocol-error :backend backend :operation op :message "Malformed power policy"))
+    policy))
+
+(defmethod get-os-power-policy ((backend hostd-backend))
+  (%power-policy-rpc backend :power-policy nil))
+
+(defmethod set-os-power-policy ((backend hostd-backend) changes)
+  (unless (%valid-power-changes-p changes) (%invalid-power-args backend :power-set-policy))
+  (%power-policy-rpc backend :power-set-policy changes))
+
+(defmethod handle-os-power-event ((backend hostd-backend) event &key idle-seconds)
+  (unless (%valid-power-event-p event idle-seconds) (%invalid-power-args backend :power-event))
+  (let ((result (%hostd-rpc backend :power-event (list :event event :idle-seconds idle-seconds))))
+    (if (and (%plist-p result) (eq (getf result :ignored) t))
+        result
+        (%hostd-validate-fields backend :power-event result
+                                :accepted '(eql t) :state '(satisfies %valid-suspend-state-p)
+                                :wake-time '(integer 0 *)))))
+
+(defun %read-power-stream (backend socket pending callback stop-p)
+  (loop until (and stop-p (funcall stop-p))
+        when (or (plusp (length pending))
+                 (%hostd-wait-ready socket :input (%hostd-deadline 1)))
+          do (let* ((bytes (%hostd-read-line backend :power-watch socket
+                                              (%hostd-deadline (hostd-timeout-seconds backend))
+                                              (hostd-max-response-bytes backend) pending))
+                    (event (%hostd-parse-reply backend :power-watch 0 bytes))
+                    (token (getf (%hostd-validate-fields
+                                  backend :power-watch event
+                                  :event '(member :prepare-sleep :resume :sleep-failed)
+                                  :state '(satisfies %valid-suspend-state-p)
+                                  :time '(integer 0 *) :lock-token '(or null string))
+                                 :lock-token))
+                    (ok (funcall callback event)))
+               (when (and token (eq (getf event :event) :prepare-sleep))
+                 (%hostd-send-all backend :power-watch socket
+                                  (sb-ext:string-to-octets
+                                   (format nil "(:locked ~S)~%" (and ok token)))
+                                  (%hostd-deadline 1))))))
+
+(defmethod watch-os-power ((backend hostd-backend) callback &key session stop-p)
+  (%hostd-rpc backend :power-watch (when session (list :session session))
+              (lambda (socket pending result)
+                (%hostd-validate-fields backend :power-watch result :watching '(eql t))
+                (%read-power-stream backend socket pending callback stop-p))))
 
 (defmethod get-os-audio-status ((backend hostd-backend) &key runtime-dir)
   (let* ((eff (%hostd-resolve-client-runtime-dir backend :audio-status runtime-dir))

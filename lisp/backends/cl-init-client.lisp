@@ -401,7 +401,10 @@ PID 1, wait briefly on the client side until the service transitions out of :STO
 
 (defmethod request-os-power ((backend cl-init-backend) action)
   ;; In v0 a NIL action silently defaults to :STOP on the server.
-  (check-type action (member :stop :reboot :poweroff :halt :suspend))
+  ;; PID 1 accepts :suspend as a shutdown action and falls through to power-off.
+  (when (member action '(:suspend :hibernate :freeze :hybrid-sleep))
+    (%unsupported backend :power-suspend))
+  (check-type action (member :stop :reboot :poweroff :halt))
   (%request backend :system-power (list :action action)
             (lambda (channel result)
               (%fields channel result :accepted '(eql t) :action (list 'eql action)))))

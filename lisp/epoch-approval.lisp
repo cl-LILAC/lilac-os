@@ -178,13 +178,17 @@
                       :input nil :output nil :error nil :wait nil
                       :environment '("PATH=/usr/sbin:/usr/bin:/sbin:/bin" "LC_ALL=C" "HOME=/root")))
 
+(defun %epoch-busy-p (srv)
+  ;; Includes out-of-process replica work until the worker is reaped.
+  (some (lambda (r) (or (%er-process r) (member (%er-state r) '(:pending :running))))
+        (%epoch-requests srv)))
+
 (defun %epoch-submit (srv args peer)
   (%epoch-fields args '(:operation :parameters :expected :session))
   (let* ((op (getf args :operation)) (params (getf args :parameters))
          (state (getf args :expected)) (session (getf args :session))
          (record (%epoch-actor srv peer session op)))
-    (when (some (lambda (r) (or (%er-process r) (member (%er-state r) '(:pending :running))))
-                (%epoch-requests srv))
+    (when (%epoch-busy-p srv)
       (%session-error :operation-failed "A system approval or operation is already in progress"))
     (let* ((plan (%epoch-validate srv peer op params state))
            (id (%world-token))

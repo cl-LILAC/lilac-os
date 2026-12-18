@@ -1664,7 +1664,97 @@ previously published snapshot changed the display."
 ;;; 6. Plugin Registration & Clean Lifecycle
 ;;; ---------------------------------------------------------------------------
 
+;;; A managed compositor listens on its own connection. Keep blocking RPCs
+;;; off the desktop thread, which must remain free to engage the input grab.
+
+(defvar *power-channel* nil)
+(defvar *prior-power-handler* nil)
+(defvar *power-handler* nil)
+
+(defun %poll-power (session)
+  (dolist (task (generix.async:channel-drain *power-channel*))
+    (funcall task session)))
+
+(defun %handle-power-event (channel event)
+  (case (getf event :event)
+    (:prepare-sleep
+     (let ((ready (sb-thread:make-semaphore))
+           (deadline (+ (get-internal-real-time) (* 2 internal-time-units-per-second))))
+       (labels ((verify-lock (session)
+                  (let ((engine (generix.session:session-engine session)))
+                    ;; High-rate polling can run twice before a frame. Wait for
+                    ;; the primary lock texture as well as the input grab.
+                    (when (generix.tier1:engine-locked-p engine)
+                      (cond ((plusp (generix.tier1:engine-lock-texture engine))
+                             (sb-thread:signal-semaphore ready))
+                            ((< (get-internal-real-time) deadline)
+                             (generix.async:channel-post channel #'verify-lock)))))))
+         (generix.async:channel-post
+          channel (lambda (session)
+                    (declare (ignore session))
+                    (when (< (get-internal-real-time) deadline)
+                      (invoke-command 'generix.session:lock-session nil)
+                      (generix.async:channel-post channel #'verify-lock))))
+         (sb-thread:wait-on-semaphore ready :timeout 2))))
+    (:resume
+     (generix.async:channel-post
+      channel (lambda (session)
+                (generix.tier1:engine-mark-dirty (generix.session:session-engine session)))))))
+
+(defun %bridge-power-action (backend channel action)
+  (if (member action '(:suspend :hibernate))
+      (progn
+        (generix.async:submit-async-job
+         (lambda ()
+           (handler-case
+               (cl-lblm:suspend-os backend :state (if (eq action :suspend) :mem :disk))
+             (error (err)
+               (let ((message (%format-error-summary err)))
+                 (generix.async:channel-post
+                  channel (lambda (session)
+                            (declare (ignore session))
+                            (invoke-command 'generix.session:notify-user message)))))))
+         :name "LILAC sleep request")
+        (values t "Sleep requested from lilac-hostd."))
+      (let ((generix.session:*session-power-backend-fn* *prior-power-handler*))
+        (generix.session:trigger-session-power action))))
+
+(defun %start-power-bridge ()
+  (let ((id (uiop:getenvp "XDG_SESSION_ID"))
+        (session generix.session:*active-session*)
+        (socket (generix.hostd:resolve-hostd-socket-path)))
+    (when (and session id (uiop:string-prefix-p "sess-" id) socket (null *power-channel*))
+      (let ((channel (generix.async:make-async-channel))
+            (backend (cl-lblm:make-hostd-backend :socket-path socket)))
+        (setf *power-channel* channel
+              *prior-power-handler* generix.session:*session-power-backend-fn*
+              *power-handler* (lambda (action) (%bridge-power-action backend channel action))
+              generix.session:*session-power-backend-fn* *power-handler*)
+        (generix.session:register-session-poller :lilac-power #'%poll-power)
+        (generix.async:submit-async-job
+         (lambda ()
+           (flet ((stopped () (or (not (eq channel *power-channel*))
+                                  (not (generix.session:session-running-p session)))))
+             (loop until (stopped) do
+               (handler-case
+                   (cl-lblm:watch-os-power backend
+                     (lambda (event) (%handle-power-event channel event))
+                     :session id :stop-p #'stopped)
+                 (cl-lblm:os-connection-error () (sleep 2))
+                 (error (err)
+                   (format *error-output* "~&LILAC sleep notifications unavailable: ~A~%" err)
+                   (return))))))
+         :name "LILAC power notifications")))))
+
+(defun %stop-power-bridge ()
+  (when *power-channel*
+    (generix.session:unregister-session-poller :lilac-power)
+    (when (eq generix.session:*session-power-backend-fn* *power-handler*)
+      (setf generix.session:*session-power-backend-fn* *prior-power-handler*))
+    (setf *power-channel* nil *power-handler* nil *prior-power-handler* nil)))
+
 (defun %register-bridge-entries ()
+  (%start-power-bridge)
   (setf *saved-desk-application* (or (find-application 'lilac-os-desk) *saved-desk-application*)
         *saved-desk-command* (or (find-command 'open-lilac-os-desk) *saved-desk-command*))
   (when *saved-desk-application*
@@ -1674,6 +1764,7 @@ previously published snapshot changed the display."
   t)
 
 (defun %unregister-bridge-entries ()
+  (%stop-power-bridge)
   (remhash 'lilac-os-desk generix.protocol::*applications*)
   (remhash 'open-lilac-os-desk generix.protocol::*commands*)
   (sb-thread:with-mutex (*active-desk-apps-lock*)

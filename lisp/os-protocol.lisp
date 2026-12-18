@@ -143,11 +143,49 @@
     (declare (ignore profile))
     (%unsupported backend :power-set-profile)))
 
-(defgeneric suspend-os (backend &key state)
-  (:documentation "Request kernel sleep transition to STATE (:MEM or :FREEZE).")
-  (:method ((backend os-backend) &key state)
-    (declare (ignore state))
+(defgeneric suspend-os (backend &key state force)
+  (:documentation "Sleep until resume. STATE is :mem, :s2idle, :deep, :freeze, :disk or :hybrid-sleep.
+FORCE requires separate authorization and only overrides advisory inhibitors.")
+  (:method ((backend os-backend) &key state force)
+    (declare (ignore state force))
     (%unsupported backend :power-suspend)))
+
+(defgeneric list-os-sleep-inhibitors (backend)
+  (:method ((backend os-backend)) (%unsupported backend :power-inhibitors)))
+
+(defgeneric acquire-os-sleep-inhibitor (backend reason &key seconds)
+  (:documentation "Return an expiring sleep inhibitor with an opaque :id owned by the peer UID.")
+  (:method ((backend os-backend) reason &key seconds)
+    (declare (ignore reason seconds))
+    (%unsupported backend :power-inhibit)))
+
+(defgeneric release-os-sleep-inhibitor (backend id)
+  (:method ((backend os-backend) id)
+    (declare (ignore id))
+    (%unsupported backend :power-release)))
+
+(defgeneric get-os-power-policy (backend)
+  (:method ((backend os-backend)) (%unsupported backend :power-policy)))
+
+(defgeneric set-os-power-policy (backend changes)
+  (:documentation "Apply a validated plist of AC/battery policy changes. Return the full policy.")
+  (:method ((backend os-backend) changes)
+    (declare (ignore changes))
+    (%unsupported backend :power-set-policy)))
+
+(defgeneric handle-os-power-event (backend event &key idle-seconds)
+  (:documentation "Apply host policy to a trusted :lid-close, :power-button or :idle event.")
+  (:method ((backend os-backend) event &key idle-seconds)
+    (declare (ignore event idle-seconds))
+    (%unsupported backend :power-event)))
+
+(defgeneric watch-os-power (backend callback &key session stop-p)
+  (:documentation "Receive sleep events on a dedicated connection until STOP-P returns true.
+Only a session's compositor can supply SESSION. Its callback must return true
+on :prepare-sleep after locking, without making another synchronous hostd call.")
+  (:method ((backend os-backend) callback &key session stop-p)
+    (declare (ignore callback session stop-p))
+    (%unsupported backend :power-watch)))
 
 (defgeneric get-os-audio-status (backend &key runtime-dir)
   (:documentation "Return an OS-AUDIO-STATUS snapshot (PipeWire sinks/sources or ALSA card inventory).")
@@ -432,6 +470,8 @@ Partial messages survive timeouts. Disconnection signals OS-CONNECTION-ERROR."))
    (batteries    :initarg :batteries    :reader os-power-batteries    :initform nil)
    (sleep-states :initarg :sleep-states :reader os-power-sleep-states :initform nil)
    (sleep-mode   :initarg :sleep-mode   :reader os-power-sleep-mode   :initform nil)
+   (sleep-capabilities :initarg :sleep-capabilities :reader os-power-sleep-capabilities :initform nil)
+   (last-wake :initarg :last-wake :reader os-power-last-wake :initform nil)
    (backlights   :initarg :backlights   :reader os-power-backlights   :initform nil)
    (cpu-governor :initarg :cpu-governor :reader os-power-cpu-governor :initform nil)
    (profile      :initarg :profile      :reader os-power-profile      :initform :unknown))

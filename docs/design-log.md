@@ -34,6 +34,14 @@ Records settled decisions, active proposals with explicit trade-offs, known trap
 - **Status:** Implemented & verified (2026-12-13) — `linux-network-provider`, `btrfs-snapshot-provider`, `linux-power-provider`, and `linux-audio-provider` (`wpctl` PipeWire + ALSA fallback) all active in `lilac-hostd`.
 - **Decision:** Every core userspace subsystem exposes a narrow CLOS domain protocol backed by pluggable providers. Ship pragmatic Linux-backed providers first (`iwd`/`dhcpcd`, PipeWire/WirePlumber, sysfs/evdev power, `btrfs` snapshots) so the OS is daily-drivable early, allowing surgical pure-Lisp rewrites or backend swaps later without breaking callers.
 
+**Sleep and resume, 2026-12-18.** Hostd coordinates inhibitors and compositor
+lock acknowledgements before a blocking sysfs transition. This preserves
+PID 1's service tree and works without logind. Sleep shares the dispatch
+loop with snapshot mutations, so clients should use a worker and avoid
+reentrant calls during preparation. Input services supply lid, button and
+idle events. See the [power protocol](hostd-protocol.md#sleep-and-resume)
+for defaults, deployment requirements and companion changes.
+
 ### ADR-005: Two-Gear Rollback & Bounded Generation History (Pillar 2)
 - **Status:** Gear 1 & Gear 2 (`btrfs` snapshots + initrd autonomous trial-boot rollback) implemented & live-verified in QEMU (2026-12-13).
 - **Decision:**

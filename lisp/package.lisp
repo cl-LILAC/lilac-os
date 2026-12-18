@@ -35,6 +35,14 @@
    #:set-os-backlight
    #:set-os-power-profile
    #:suspend-os
+   #:list-os-sleep-inhibitors
+   #:acquire-os-sleep-inhibitor
+   #:release-os-sleep-inhibitor
+   #:get-os-power-policy
+   #:set-os-power-policy
+   #:handle-os-power-event
+   #:watch-os-power
+   #:power-policy-action
    #:get-os-audio-status
    #:set-os-audio-volume
    #:set-os-audio-mute
@@ -145,6 +153,8 @@
    #:os-power-batteries
    #:os-power-sleep-states
    #:os-power-sleep-mode
+   #:os-power-sleep-capabilities
+   #:os-power-last-wake
    #:os-power-backlights
    #:os-power-cpu-governor
    #:os-power-profile

@@ -166,7 +166,7 @@
 
     (let* ((prov (make-linux-power-provider :power-supply-dir ps-dir
                                             :backlight-dir bl-dir
-                                            :sys-power-dir sp-dir
+                                            :sys-power-dir sp-dir :sleep-sync (constantly nil)
                                             :platform-profile-path pp-path
                                             :cpufreq-dir cf-dir
                                             :cache-ttl-seconds 0))
@@ -271,7 +271,7 @@
                (and (getf s1 :accepted)
                     (eq :freeze (getf s1 :state))
                     (string= "freeze" (read-fixture-trimmed (format nil "~A/state" sp-dir))))))
-      ;; Now state only contains "freeze", so :mem must be rejected while :disk is always rejected
+      ;; Now state only contains "freeze", so :mem must be rejected while :disk is unavailable
       (check "provider-suspend rejects unsupported or disallowed sleep states"
              (and (signals error (provider-suspend prov :state :mem))
                   (signals error (provider-suspend prov :state :disk)))))
@@ -281,7 +281,7 @@
     (write-fixture (format nil "~A/amdgpu_bl0/brightness" bl-dir) (format nil "128~%"))
     (let* ((cached-prov (make-linux-power-provider :power-supply-dir ps-dir
                                                    :backlight-dir bl-dir
-                                                   :sys-power-dir sp-dir
+                                                   :sys-power-dir sp-dir :sleep-sync (constantly nil)
                                                    :platform-profile-path pp-path
                                                    :cpufreq-dir cf-dir
                                                    :cache-ttl-seconds 2.0))
@@ -497,7 +497,7 @@
 
     (let* ((power-prov (make-linux-power-provider :power-supply-dir ps-dir
                                                   :backlight-dir bl-dir
-                                                  :sys-power-dir sp-dir
+                                                  :sys-power-dir sp-dir :sleep-sync (constantly nil)
                                                   :platform-profile-path pp-path
                                                   :cpufreq-dir cf-dir))
            (audio-prov (make-linux-audio-provider
@@ -621,7 +621,7 @@
                       (and (signals os-backend-error (set-os-backlight sys 120))
                            (signals os-backend-error (set-os-backlight sys 50 :device "../bad"))
                            (signals os-backend-error (set-os-power-profile sys :bogus))
-                           (signals os-backend-error (suspend-os sys :state :disk))
+                           (signals os-backend-error (suspend-os sys :state :bogus))
                            (signals os-backend-error (get-os-audio-status sys :runtime-dir "../bad"))
                            (signals os-backend-error (set-os-audio-volume sys 41 200))
                            (signals os-backend-error (set-os-default-audio-node sys "@DEFAULT_AUDIO_SINK@"))))
@@ -667,6 +667,8 @@
 ;;; Runner
 ;;; ---------------------------------------------------------------------------
 
+(load (merge-pathnames "test-suspend.lisp" *load-truename*))
+
 (format t "~&Running power & audio provider test suite...~%")
 (handler-case
     (let ((root (sb-posix:mkdtemp "/tmp/cl-lblm-pa-test-XXXXXX")))
@@ -674,6 +676,9 @@
            (progn
              (test-pure-audio-parsers)
              (test-linux-power-provider root)
+             (test-sleep-transitions (format nil "~A/transitions" root))
+             (test-sleep-policy (format nil "~A/policy" root))
+             (test-sleep-roundtrip (format nil "~A/sleep" root))
              (test-linux-audio-provider root)
              (test-hostd-and-system-roundtrip root))
         (ignore-errors (sb-ext:delete-directory (format nil "~A/" root) :recursive t))))

@@ -40,6 +40,7 @@ Arch gives fast access to current kernels, `linux-firmware`, Mesa/Vulkan, `wlroo
 
 ## Documents
 
+- [Sleep and resume](docs/hostd-protocol.md#sleep-and-resume) covers power commands, inhibitors, the Generix lock and AC/battery policy.
 - [Generix Epoch](docs/epoch.md) covers desktop and OS selection, system approval and encrypted machine transfers.
 - [Save World](docs/save-world.md) covers editing an installed desktop, saving Lisp and files together, trying a child, and returning to a known-good session.
 - [Desktop runtime](docs/world-runtime.md) describes the SBCL toolchain, source layout, workers and clean rebuild.
