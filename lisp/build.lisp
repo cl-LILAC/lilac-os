@@ -154,7 +154,6 @@ Returns (values exit-code stdout stderr)."
     "libgenerix_pty.so"
     "libgenerix_term.so"
     "libgenerix_ts.so"
-    "libgenerix_side2.so"
     "libgenerix_side2_grid.so"
     "libgenerix_gamepad.so"
     "libgenerix_gbc.so")
@@ -191,12 +190,13 @@ Returns (values exit-code stdout stderr)."
       (return-from %build-detect-dir (string-right-trim "/" (namestring (truename cand))))))
   (first candidates))
 
-(defun %build-detect-file (env-var candidates)
+(defun %build-detect-file (env-var candidates &key executable)
   (let ((env-val (and env-var (sb-ext:posix-getenv env-var))))
     (when (and env-val (plusp (length env-val)) (%build-file-p env-val))
       (return-from %build-detect-file (namestring (truename env-val)))))
   (dolist (cand candidates nil)
-    (when (and cand (%build-file-p cand))
+    (when (and cand (%build-file-p cand)
+               (or (not executable) (ignore-errors (zerop (sb-posix:access cand sb-posix:x-ok)))))
       (return-from %build-detect-file (namestring (truename cand))))))
 
 (defun default-desktop-build-spec (&key id generix-dir lilac-os-dir side2-bin sameboy-lib
@@ -214,8 +214,11 @@ Returns (values exit-code stdout stderr)."
                                             (string-right-trim "/" (sb-posix:getcwd))))))
          (s2 (or side2-bin
                  (%build-detect-file "SIDE2_BIN"
-                                     (list (format nil "~A/Repos/side2/dist/side2d" home)
-                                           "/usr/local/bin/side2d"))))
+                                     (list (format nil "~A/../side2d/dist/side2d" ldir)
+                                           (format nil "~A/../side2d/build/side2d" ldir)
+                                           (format nil "~A/Repos/side2/dist/side2d" home)
+                                           "/usr/local/bin/side2d")
+                                     :executable t)))
          (sb (or sameboy-lib
                  (%build-detect-file "SAMEBOY_LIB"
                                      (list (format nil "~A/Repos/SameBoy/build/lib/libsameboy.so" home)
@@ -625,7 +628,7 @@ Returns a pure-data result plist suitable for CLI --sexp or Generix GUI callers.
              (incf step)
              (%emit-build-progress on-progress :compile-shims step total-steps :running
                                    (format nil "Compiling Generix C shims in ~A" gdir))
-             (%build-run "make" (list "-C" gdir "hal" "font" "pty" "term" "ts" "side2" "gamepad" "gbc")
+             (%build-run "make" (list "-C" gdir "-k" "wlroots" "shader" "font" "pty" "term" "ts" "side2" "gamepad" "gbc")
                          :check nil :stage :compile-shims)
              (%emit-build-progress on-progress :compile-shims step total-steps :done
                                    "Compiled Generix C shims"))

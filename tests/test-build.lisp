@@ -51,14 +51,42 @@
            (%write-dummy-file (format nil "~A/assets/icons/lambda.png" mock-generix) "PNG")
            (%write-dummy-file (format nil "~A/scripts/run-standalone.lisp" mock-generix) "; run")
            (%write-dummy-file (format nil "~A/build/libhal_wlroots.so" mock-generix) "ELF-WLROOTS" #o755)
+           (%write-dummy-file (format nil "~A/build/libgenerix_shader.so" mock-generix) "ELF-SHADER" #o755)
            (%write-dummy-file (format nil "~A/build/libgenerix_font.so" mock-generix) "ELF-FONT" #o755)
-           (%write-dummy-file (format nil "~A/build/libgenerix_side2.so" mock-generix) "ELF-SIDE2" #o755)
+           (%write-dummy-file (format nil "~A/build/libgenerix_side2_grid.so" mock-generix) "ELF-SIDE2" #o755)
            (%write-dummy-file (format nil "~A/build/libgenerix_gbc.so" mock-generix) "ELF-GBC" #o755)
            (%write-dummy-file (format nil "~A/build/bootroms/cgb_boot.bin" mock-generix) "ROM")
            (%write-dummy-file (format nil "~A/scripts/build-generix-core.lisp" mock-lilac) "; core")
            (%write-dummy-file mock-core "#!/bin/sh\necho generix\n" #o755)
            (%write-dummy-file mock-side2 "#!/bin/sh\necho side2d\n" #o755)
            (%write-dummy-file mock-sameboy "ELF-SAMEBOY" #o755)
+
+           ;; Exercise only the shared Make staging recipe on fixture files.
+           ;; The sibling tree has both a CMake output and a published binary.
+           (let ((dist (format nil "~A/side2d/dist/side2d" tmp))
+                 (built (format nil "~A/side2d/build/side2d" tmp)))
+             (%write-dummy-file built "CMAKE" #o755)
+             (%write-dummy-file dist "PUBLISHED" #o755)
+             (%write-dummy-file (format nil "~A/Makefile" mock-lilac)
+                                (format nil "include ~A~%fixture:~%~C$(call stage-generix-build,stage)~%~Ccp $(SIDE2_BIN) stage/side2d~%"
+                                        (truename "Makefile") #\Tab #\Tab))
+             (flet ((stage (expected)
+                      (cl-lblm::%build-run "make" '("fixture") :directory mock-lilac
+                                           :env '("PATH=/usr/bin:/bin"))
+                      (check "Image recipe selects the expected sibling daemon"
+                             (equal expected (uiop:read-file-string (format nil "~A/stage/side2d" mock-lilac)))))
+                    (detected ()
+                      (getf (default-desktop-build-spec :lilac-os-dir mock-lilac) :side2-bin)))
+               (stage "PUBLISHED")
+               (check "Image recipe includes shader and native grid even without optional shims"
+                      (and (probe-file (format nil "~A/stage/libgenerix_shader.so" mock-lilac))
+                           (probe-file (format nil "~A/stage/libgenerix_side2_grid.so" mock-lilac))))
+               (unless (sb-ext:posix-getenv "SIDE2_BIN")
+                 (check "Planner prefers the published sibling daemon" (equal dist (detected))))
+               (delete-file dist)
+               (stage "CMAKE")
+               (unless (sb-ext:posix-getenv "SIDE2_BIN")
+                 (check "Planner accepts a CMake-only build" (equal built (detected))))))
 
            ;; 1. Pure spec validation & dry-run planner
            (let* ((spec (default-desktop-build-spec
@@ -74,7 +102,8 @@
              (check "plan-desktop-build enumerates shims, bootroms, side2d, sameboy, and steps"
                     (and (string= "gen-001" (getf plan :id))
                          (member "libhal_wlroots.so" (getf plan :shims) :test #'string=)
-                         (member "libgenerix_side2.so" (getf plan :shims) :test #'string=)
+                         (member "libgenerix_shader.so" (getf plan :shims) :test #'string=)
+                         (member "libgenerix_side2_grid.so" (getf plan :shims) :test #'string=)
                          (getf plan :has-bootroms-p)
                          (string= mock-side2 (getf plan :side2-bin))
                          (string= mock-sameboy (getf plan :sameboy-lib))

@@ -5,7 +5,10 @@ LILAC_INIT   ?= ../lilac-init
 GENERIX_DIR  ?= ../generix
 GENERIX_FONT_DIR ?= ../generix-font
 GLISH_DIR    ?= ../glish
-SIDE2_BIN    ?= $(HOME)/Repos/side2/dist/side2d
+# side2d/tools/build.sh publishes dist/side2d after a successful build.
+SIDE2_BIN ?= $(shell for bin in ../side2d/dist/side2d ../side2d/build/side2d \
+	"$(HOME)/Repos/side2/dist/side2d" /usr/local/bin/side2d; do \
+	if [ -f "$$bin" ] && [ -x "$$bin" ]; then echo "$$bin"; break; fi; done)
 SAMEBOY_LIB  ?= $(HOME)/Repos/SameBoy/build/lib/libsameboy.so
 PERSONAL_GENERIX_DIR    ?= $(HOME)/Repos/personal-generix-config
 PERSONAL_GENERIX_CONFIG ?= $(HOME)/.config/generix/config.lisp
@@ -183,6 +186,25 @@ smoke-qemu-serial:
 smoke-qemu-install:
 	./scripts/smoke-qemu-install.sh
 
+# Keep both profiles aligned with lilac-build. Only wlroots is mandatory.
+GENERIX_OPTIONAL_SHIMS := libgenerix_shader.so libgenerix_font.so libgenerix_pty.so \
+	libgenerix_term.so libgenerix_ts.so libgenerix_side2_grid.so libgenerix_gamepad.so libgenerix_gbc.so
+
+define stage-generix-build
+	if [ -f "$(GENERIX_DIR)/Makefile" ]; then \
+		$(MAKE) -C "$(GENERIX_DIR)" -j1 side2; \
+	fi
+	install -Dm755 "$(GENERIX_DIR)/build/libhal_wlroots.so" $(1)/libhal_wlroots.so
+	set -e; for so in $(GENERIX_OPTIONAL_SHIMS); do \
+		if [ -f "$(GENERIX_DIR)/build/$$so" ]; then \
+			install -Dm755 "$(GENERIX_DIR)/build/$$so" "$(1)/$$so"; \
+		fi; \
+	done
+	if [ -d "$(GENERIX_DIR)/build/bootroms" ]; then \
+		cp -a "$(GENERIX_DIR)/build/bootroms" $(1)/; \
+	fi
+endef
+
 stage-desktop: build-bins build-glish build-initrd build-generix-core
 	install -Dm755 $(LILAC_INIT)/build/cl-init image/desktop/mkosi.extra/usr/local/bin/cl-init
 	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/desktop/mkosi.extra/usr/local/libexec/lilac-spawn
@@ -205,18 +227,7 @@ stage-desktop: build-bins build-glish build-initrd build-generix-core
 	mkdir -p image/desktop/mkosi.extra/opt/generix/build image/desktop/mkosi.extra/opt/generix/scripts
 	cp -a $(GENERIX_DIR)/generix.asd $(GENERIX_DIR)/lisp $(GENERIX_DIR)/apps $(GENERIX_DIR)/assets image/desktop/mkosi.extra/opt/generix/
 	cp -a $(GENERIX_DIR)/scripts/run-standalone.lisp image/desktop/mkosi.extra/opt/generix/scripts/
-	if [ -f "$(GENERIX_DIR)/Makefile" ]; then \
-		$(MAKE) -C "$(GENERIX_DIR)" -j1 side2; \
-	fi
-	install -Dm755 $(GENERIX_DIR)/build/libhal_wlroots.so image/desktop/mkosi.extra/opt/generix/build/libhal_wlroots.so
-	for so in libgenerix_font.so libgenerix_pty.so libgenerix_term.so libgenerix_ts.so libgenerix_side2.so libgenerix_gamepad.so libgenerix_gbc.so; do \
-		if [ -f "$(GENERIX_DIR)/build/$$so" ]; then \
-			install -Dm755 "$(GENERIX_DIR)/build/$$so" "image/desktop/mkosi.extra/opt/generix/build/$$so"; \
-		fi; \
-	done
-	if [ -d "$(GENERIX_DIR)/build/bootroms" ]; then \
-		cp -a "$(GENERIX_DIR)/build/bootroms" image/desktop/mkosi.extra/opt/generix/build/; \
-	fi
+	$(call stage-generix-build,image/desktop/mkosi.extra/opt/generix/build)
 
 image-desktop: check-image-tools stage-desktop
 	cd image/desktop && mkosi -f build
@@ -304,18 +315,7 @@ stage-hardware: build-bins build-glish build-initrd build-generix-core
 	install -Dm755 $(GENERIX_CORE) image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generix-desktop
 	cp -a $(GENERIX_DIR)/generix.asd $(GENERIX_DIR)/lisp $(GENERIX_DIR)/apps $(GENERIX_DIR)/assets image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/
 	cp -a $(GENERIX_DIR)/scripts/run-standalone.lisp image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/scripts/
-	if [ -f "$(GENERIX_DIR)/Makefile" ]; then \
-		$(MAKE) -C "$(GENERIX_DIR)" -j1 side2; \
-	fi
-	install -Dm755 $(GENERIX_DIR)/build/libhal_wlroots.so image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/build/libhal_wlroots.so
-	for so in libgenerix_font.so libgenerix_pty.so libgenerix_term.so libgenerix_ts.so libgenerix_side2.so libgenerix_gamepad.so libgenerix_gbc.so; do \
-		if [ -f "$(GENERIX_DIR)/build/$$so" ]; then \
-			install -Dm755 "$(GENERIX_DIR)/build/$$so" "image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/build/$$so"; \
-		fi; \
-	done
-	if [ -d "$(GENERIX_DIR)/build/bootroms" ]; then \
-		cp -a "$(GENERIX_DIR)/build/bootroms" image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/build/; \
-	fi
+	$(call stage-generix-build,image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/build)
 	if [ -f "$(SAMEBOY_LIB)" ]; then \
 		install -Dm755 "$(SAMEBOY_LIB)" image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/lib/libsameboy.so; \
 		install -Dm755 "$(SAMEBOY_LIB)" image/hardware/mkosi.extra/usr/local/lib/libsameboy.so; \
