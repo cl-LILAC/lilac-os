@@ -148,6 +148,25 @@ if [[ $1 == save ]]; then
     hostd autologin
     await_known_good gen-001
     world verify gen-001
+    # The writable boot target must never mutate the pristine recovery point.
+    world epoch gen-001 | grep -F 'Restore point matched  @snapshots/os-001'
+    lilac-ctl os create os-world-test --description "Test OS restore pair"
+    mkdir -p /run/world-top
+    mount -t btrfs -o subvolid=5 /dev/vda2 /run/world-top
+    point=/run/world-top/@restore-points/os-world-test
+    clone=/run/world-top/@snapshots/os-world-test
+    btrfs property get -ts "$point" ro | grep -Fx ro=true
+    btrfs property get -ts "$clone" ro | grep -Fx ro=false
+    touch "$clone/etc/clone-only"
+    test ! -e "$point/etc/clone-only"
+    lilac-ctl os create os-from-point --source @restore-points/os-world-test
+    test ! -e /run/world-top/@snapshots/os-from-point/etc/clone-only
+    lilac-ctl os delete os-from-point
+    lilac-ctl os delete os-world-test
+    test ! -d "$point"
+    test ! -d "$clone"
+    umount /run/world-top
+    echo "PASS OS recovery from a pristine restore point and paired cleanup"
     world pull --registry fixture --channel desktop/x86_64 --id gen-010
     world list
     world list --sexp | grep -q ':ORIGIN :VERIFIED'
@@ -167,6 +186,7 @@ if [[ $1 == save ]]; then
     user grep -q 'saved-world-probe' "$fork/.lilac/changes.lisp"
     world verify gen-011
     world verify gen-010
+    world epoch gen-011 | grep -F 'Restore point matched  @snapshots/os-001'
     world list
     btrfs property get -ts "$personal/gen-011" ro | grep -Fx ro=true
     grep -q 'os-001' "$personal/gen-011/generation.sexp"
