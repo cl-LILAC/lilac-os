@@ -1,0 +1,30 @@
+:lilac-boot 1	:lilac-boot 2
+:timeout 2	:timeout 0
+:timeout 2	:timeout 21
+:timeout 2	:timeout -1
+:timeout 2	:timeout #.(error)
+:timeout 2	:timeout 2 :timeout 1
+:known-good "os-world-001"	:known-good "missing"
+:known-good "os-world-001"	:known-good "os-world-002"
+:trial ("os-world-002"	:trial ("unlisted"
+c0ffee001234abcd	c0ffee001234abc
+c0ffee001234abcd	c0ffee001234abcg
+abcd" 1)	abcd" 0)
+(:os "os-world-002" :subvol "@snapshots/os-world-002"	(:os "os-world-001" :subvol "@root"
+(:os "os-world-001"	(:recovery:os "os-world-001"
+@snapshots/os-world-001	@restore-points/os-world-001
+@snapshots/os-world-001	@snapshots/os-world-002
+@snapshots/os-world-001	@root,subvolid=5
+:kernel	:other
+/EFI/lilac/images/linux.efi	/EFI/lilac/images/../BOOT/BOOTX64.EFI
+/EFI/lilac/images/linux.efi	/EFI/lilac/images//linux.efi
+/EFI/lilac/images/linux.efi	/EFI/lilac/images/linux.
+/EFI/lilac/images/linux.efi	/EFI/lilac/images/\linux.efi
+/EFI/lilac/images/linux.efi	/EFI/BOOT/BOOTX64.EFI
+:recovery	:unknown
+:recovery	:os "recovery"
+rescue.img	rescue img
+lilac.recovery=1	initrd=/bad
+lilac.recovery=1	rootflags=subvol=@root
+lilac.recovery=1	-- init
+lilac.recovery=1	--
