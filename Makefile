@@ -50,6 +50,21 @@ test: build-auth
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --load tests/test-generix-bridge.lisp
 	./tests/test-sync-kernel.sh
 	./tests/test-pre-upgrade-snapshot.sh
+	$(MAKE) test-z13-wifi
+
+.PHONY: z13-wifi-kit test-z13-wifi
+z13-wifi-kit: build/z13-wifi.sh
+	cd build && sha256sum z13-wifi.sh > z13-wifi.sh.sha256
+
+build/z13-wifi.sh: scripts/z13-wifi.sh.in scripts/lilac-sync-kernel
+	mkdir -p build
+	sed -e '/^# @sync-helper@$$/r scripts/lilac-sync-kernel' -e '/^# @sync-helper@$$/d' $< > $@.tmp
+	bash -n $@.tmp
+	chmod 755 $@.tmp
+	mv $@.tmp $@
+
+test-z13-wifi: z13-wifi-kit
+	bash tests/test-z13-wifi.sh
 
 test-replica:
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-replica.lisp

@@ -9,6 +9,50 @@ while `gen-008` ran on `os-epoch-008`. The Epoch host kit had updated
 tools and policy without changing Linux or the ESP. The failing boot's
 PCI ID, kernel and package history still need confirmation.
 
+## Offline repair kit
+
+Build with `make z13-wifi-kit`. Copy `build/z13-wifi.sh` and
+`build/z13-wifi.sh.sha256` to USB. On the **installed Z13**, open VT2,
+change to the folder containing the files and run each step separately.
+The script includes the patched helper and uses the kernel from the
+mounted OS. It does not fetch packages or change desktop or OS selections.
+
+1. **Inspect.** Check the checksum and run the read-only diagnostics.
+
+   ```sh
+   sha256sum -c z13-wifi.sh.sha256
+   doas bash -p z13-wifi.sh --check
+   ```
+
+   Stop on a checksum error. If the kernel matches and the default archive
+   contains zero early wireless modules, try a cold start before staging.
+   Check the causes below for missing firmware or a blocked radio.
+
+2. **Stage.** Avoid pacman updates and OS switches until the trial ends.
+
+   ```sh
+   doas bash -p z13-wifi.sh --stage
+   ```
+
+   Staging checks the root, OS selection, ESP and stock hook. It requires
+   a single installed kernel. It creates a separate kernel and module
+   archive under `/efi/lilac/wifi-recovery` and a menu entry. It saves the
+   original entry and helper under `/var/lib/lilac-wifi-recovery`.
+   The existing default and previous entries stay in place.
+
+3. **Test.** Save work and power off fully. Start the Z13 and select
+   **LILAC Wi-Fi trial** in the boot menu. If it fails, restart and select
+   the original LILAC OS entry. The trial never becomes the default on its own.
+
+4. **Keep or undo.** Only after verifying Wi-Fi connects, run
+   `doas bash -p z13-wifi.sh --confirm` from the trial. It verifies the
+   boot marker, kernel, files and presence of a managed Wi-Fi interface,
+   installs the fixed helper and points `lilac.conf` to the tested files.
+   **LILAC before Wi-Fi repair** remains available in the boot menu.
+   To cancel or revert, run `doas bash -p z13-wifi.sh --undo` from the
+   same OS clone and restart. The undo check rejects intervening boot
+   file or kernel changes. Keep the kit until the next regular update.
+
 ## Five console commands
 
 On VT2 (Ctrl+Alt+F2), run each line separately. Save the output before
@@ -93,9 +137,6 @@ wireless modules and zero firmware files with the old helper. The fix
 retained all 579 original image modules and included zero wireless modules.
 The rebuilt archive booted in QEMU and iwd recognized a simulated radio.
 
-For an affected installation, preserve a bootable fallback and back up
-the ESP before writing. On the intended OS with the correct ESP mounted,
-install the **patched** helper at `/usr/local/bin/lilac-sync-kernel` and run
-`doas lilac-sync-kernel --kver RELEASE` with the verified release from that
-root. Recheck line 4 after boot. The repository fix alone leaves existing
-ESP files untouched.
+Use the [offline repair kit](#offline-repair-kit) to try the fix. After
+confirmation, use `--check` to inspect the new default. Line 4 above
+still inspects the original versioned archive kept for fallback.
