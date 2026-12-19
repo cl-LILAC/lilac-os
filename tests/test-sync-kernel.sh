@@ -32,11 +32,22 @@ printf 'nvme-ko' > "$MODS/$KNEW/kernel/drivers/nvme/host/nvme.ko.zst"
 printf 'nvme-core-ko' > "$MODS/$KNEW/kernel/drivers/nvme/host/nvme-core.ko.zst"
 printf 'btrfs-ko' > "$MODS/$KNEW/kernel/fs/btrfs/btrfs.ko.zst"
 printf 'crc-helper-ko' > "$MODS/$KNEW/kernel/lib/xxhash.ko.zst"
+NET="$MODS/$KNEW/kernel/drivers/net"
+mkdir -p "$NET/wireless/mediatek/mt76/"{mt7921,mt7925} "$NET/wireless/intel/iwlwifi"
+touch "$NET"/{virtio_net,net_failover}.ko.zst \
+      "$NET/wireless/mediatek/mt76/mt7921/mt7921e.ko.zst" \
+      "$NET/wireless/mediatek/mt76/mt7925/mt7925e.ko.zst" \
+      "$NET/wireless/intel/iwlwifi/iwlwifi.ko.zst"
 cat > "$MODS/$KNEW/modules.dep" <<'EOF'
 kernel/drivers/nvme/host/nvme.ko.zst: kernel/drivers/nvme/host/nvme-core.ko.zst
 kernel/drivers/nvme/host/nvme-core.ko.zst:
 kernel/fs/btrfs/btrfs.ko.zst: kernel/lib/xxhash.ko.zst
 kernel/lib/xxhash.ko.zst:
+kernel/drivers/net/virtio_net.ko.zst: kernel/drivers/net/net_failover.ko.zst
+kernel/drivers/net/net_failover.ko.zst:
+kernel/drivers/net/wireless/mediatek/mt76/mt7921/mt7921e.ko.zst:
+kernel/drivers/net/wireless/mediatek/mt76/mt7925/mt7925e.ko.zst:
+kernel/drivers/net/wireless/intel/iwlwifi/iwlwifi.ko.zst:
 EOF
 printf 'alias pci:v*d*sv*sd*bc01sc08i02* nvme\n' > "$MODS/$KNEW/modules.alias"
 printf 'amd-ucode-bytes' > "$BOOT/amd-ucode.img"
@@ -72,7 +83,26 @@ grep -q "usr/lib/modules/$KNEW/kernel/drivers/nvme/host/nvme.ko.zst" <<<"$LIST"
 grep -q "usr/lib/modules/$KNEW/kernel/fs/btrfs/btrfs.ko.zst" <<<"$LIST"
 grep -q "usr/lib/modules/$KNEW/kernel/lib/xxhash.ko.zst" <<<"$LIST"
 
-# 3. Missing lilac.conf exits cleanly (safe inside mkosi chroot / live USB)
+# Match the hardware image. Keep virtio networking and its dependency, but
+# leave Wi-Fi probing to udev on the root that supplies the firmware.
+grep -Fxq "usr/lib/modules/$KNEW/kernel/drivers/net/virtio_net.ko.zst" <<<"$LIST"
+grep -Fxq "usr/lib/modules/$KNEW/kernel/drivers/net/net_failover.ko.zst" <<<"$LIST"
+if grep '/drivers/net/wireless/.*\.ko' <<<"$LIST" >&2; then
+  echo "Wi-Fi drivers were packed before their firmware is available" >&2
+  exit 1
+fi
+
+# 3. A microcode update can repack the same kernel. Replace the old archive
+# without displacing the previous kernel's fallback entry.
+cp "$EFI/loader/entries/lilac-previous.conf" "$TMPDIR/previous"
+printf 'stale archive' > "$EFI/lilac/$KNEW/kernel-modules.initrd"
+printf 'updated-ucode' > "$BOOT/amd-ucode.img"
+"$SYNC_BIN" --efi-dir "$EFI" --modules-root "$MODS" --boot-dir "$BOOT" >/dev/null
+cmp "$TMPDIR/previous" "$EFI/loader/entries/lilac-previous.conf"
+cmp "$BOOT/amd-ucode.img" "$EFI/lilac/amd-ucode.img"
+test "$(zstd -dc "$EFI/lilac/$KNEW/kernel-modules.initrd" | cpio -t --quiet)" = "$LIST"
+
+# 4. Missing lilac.conf exits cleanly (safe inside mkosi chroot / live USB)
 "$SYNC_BIN" --efi-dir "$TMPDIR/no-efi" --modules-root "$MODS" --boot-dir "$BOOT" >/dev/null
 
 echo "[test-sync-kernel] PASS: all kernel-sync checks succeeded"

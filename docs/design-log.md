@@ -46,7 +46,7 @@ for defaults, deployment requirements and companion changes.
 - **Status:** Gear 1 & Gear 2 (`btrfs` snapshots + initrd autonomous trial-boot rollback) implemented & live-verified in QEMU (2026-12-13).
 - **Decision:**
   - **Gear 1 (in-place, <1s, no reboot):** Service/compositor core generations (`save-lisp-and-die` + `state.sexp` grace-window promotion & autonomous rollback via `cl-init`).
-  - **Gear 2 (OS-level, reboot):** Snapshot-capable filesystem (`btrfs` first, behind a pluggable `os-snapshot-provider` protocol) paired with core generations so broken system/library/kernel updates can "rewind time" via our own `lilac-init` initrd.
+  - **Gear 2 (OS-level, reboot)** selects a Btrfs root via the `lilac-init` initrd. The boot loader has already loaded the kernel from the separate EFI system partition. After a kernel update, [check that the selected root contains matching modules](z13-wifi.md).
   - **Bounded retention:** Tunable retention policy (`keep-last N`, always preserving active, known-good, and explicitly user-pinned generations/snapshots).
   - **Mandatory subvolume split (prevents rollback data loss):**
     - `@root` — snapshotted & rolled back with OS generations (`/usr`, `/etc`, system state)
@@ -106,7 +106,7 @@ for defaults, deployment requirements and companion changes.
 - **Decision:**
   1. **Crisp Gear-1 vs Gear-2 rollback split (zero overlap):**
      - **Gear 1 (rebootless, ~1s rollback at `lilac-hostd`/greeter):** Every `:desktop` generation directory (`/var/lib/lilac/generations/desktop/gen-NNN/`) is **self-contained** — holding `generix-desktop`, its exact ABI-matched `build/lib*.so` + `bootroms/`, `assets/`, `generix.asd`/sources, optional `lib/libsameboy.so`, and optional version-matched `bin/side2d`. Live hacking happens in a user's own git checkout (`~/Repos/lilac/generix`) via live eval without mutating immutable `gen-NNN/` directories.
-     - **Gear 2 (reboot boundary via Btrfs `@root` + `lilac-initrd`):** Protects kernel upgrades (`lilac-sync-kernel` ALPM hook), `pacman -Syu`, system libraries (`wlroots`, Mesa, glibc), `lilac-init`, `lilac-os`, and `/etc`.
+     - **Gear 2 (reboot boundary via Btrfs and `lilac-initrd`)** covers kernel modules, firmware, system libraries, `lilac-init`, `lilac-os` and `/etc`. The `lilac-sync-kernel` ALPM hook updates [boot files on the ESP independently](BOOTLOADER_RFC.md#two-independent-rollback-mechanisms).
   2. **Three-tool lifecycle split (retaining `lilac-install`):**
      - **`lilac-build`** *(build-time)*: Declarative pure-data `build-spec.sexp` producing (a) portable self-contained `:desktop` generation bundles (`gen-NNN.tar.zst`, usable locally or pushed from a fast workstation to Z13/Reform) and (b) bootable OS/live/flash images from shared overlays + thin target profiles.
      - **`lilac-install`** *(install-time)*: Reads per-machine `install-spec.sexp`, partitions/formats the target disk (4-subvol Btrfs + `@snapshots/os-001`), extracts/clones the clean OS rootfs, and writes per-machine `/etc/*` + bootloader.
