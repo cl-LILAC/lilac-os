@@ -1,0 +1,272 @@
+#!/bin/bash -p
+# Single-file recovery kit for installed LILAC systems. Build with make z13-wifi-kit.
+set -euo pipefail
+export PATH=/usr/local/bin:/usr/bin:/usr/sbin LC_ALL=C
+unset CDPATH ENV BASH_ENV
+umask 077
+
+emit_helper() {
+    cat <<'LILAC_SYNC_EOF'
+# @sync-helper@
+LILAC_SYNC_EOF
+}
+
+stop() { echo "Stopped. $*" >&2; exit 1; }
+digest() { sha256sum < "$1" | cut -d' ' -f1; }
+same() { [[ -f $1 && -f $2 ]] && [[ $(digest "$1") == "$(digest "$2")" ]]; }
+unused() { [[ ! -e $1 && ! -L $1 ]] || stop "$1 already exists. Nothing there will be replaced."; }
+
+# Publish a complete file via a rename on its own filesystem (including FAT).
+publish() {
+    local temp
+    temp=$(mktemp "$2.XXXXXXXX")
+    install -m "$3" "$1" "$temp"
+    same "$1" "$temp" || stop "Copy failed for $2."
+    sync -f "$temp"
+    mv -fT "$temp" "$2"
+    sync -f "$2"
+}
+
+diagnose() {
+    echo "Running kernel $(uname -r), root $(findmnt -no FSROOT /)"
+    ls /usr/lib/modules
+    lspci -nnk -d ::0280 || :
+    ip -br link
+    iw dev || :
+    rfkill || :
+    timeout 5 iwctl device list || :
+    pacman -Q linux linux-firmware-mediatek linux-firmware-intel || :
+    if [[ -r /var/log/pacman.log ]]; then
+        grep -E '90-lilac-kernel-sync|upgraded (linux |linux-firmware|amd-ucode|intel-ucode)' /var/log/pacman.log | tail -8 || :
+    fi
+    dmesg | grep -Ei 'mt79|mt76|iwl|firmware|cfg80211|wlan|rfkill|D3cold|invalid module|unknown symbol' | tail -35 || :
+}
+
+partuuid() {
+    local dev
+    dev=$(findmnt --nofsroot -no SOURCE -M "$1")
+    [[ -b $dev ]] || stop "No block device for $1."
+    blkid -s PARTUUID -o value "$dev"
+}
+
+check_selection() {
+    local ledger=$1 record active selected
+    record=$(tr '\n' ' ' < "$ledger/state.sexp")
+    grep -Eiq ':trial[[:space:]]+nil([[:space:]]|\))' <<<"$record" ||
+        stop "Check lilac-ctl os list for a pending OS trial."
+    active=$(sed -nE 's/.*:active[[:space:]]+"([a-zA-Z0-9._-]+)".*/\1/ip' <<<"$record")
+    [[ -n $active && $active != *..* ]] || stop "Cannot identify the selected OS."
+    selected=$(tr '\n' ' ' < "$ledger/$active/generation.sexp" |
+        sed -nE 's/.*:subvol[[:space:]]+"([^"]+)".*/\1/ip')
+    [[ /$selected == "$root" ]] || stop "Selected OS differs from $root. Boot the intended OS first."
+}
+
+check_root() {
+    [[ $(uname -n) == z13-lilac && $(uname -m) == x86_64 ]] || stop "Use the installed z13-lilac system."
+    [[ $(findmnt -no FSTYPE -M /) == btrfs &&
+       $(findmnt -no FSROOT -M /var/lib/lilac) == /@lilac-generations &&
+       $(findmnt -no FSTYPE -M /efi) == vfat ]] || stop "Expected the installed Btrfs root, generation store and mounted FAT ESP."
+    root=$(findmnt -no FSROOT -M /)
+    rootid=$(partuuid /)
+    espid=$(partuuid /efi)
+    [[ -n $espid && -n $rootid && $espid != "$rootid" ]] || stop "Missing partition identity."
+    awk -v esp="PARTUUID=$espid" '$2=="/efi" && tolower($1)==tolower(esp) {ok=1} END {exit !ok}' /etc/fstab ||
+        stop "Mounted ESP differs from /etc/fstab."
+    grep -Fiq " root=PARTUUID=$rootid " "$entry" || stop "Boot entry does not match this root partition."
+    grep -Eq '^default[[:space:]]+lilac\.conf[[:space:]]*$' /efi/loader/loader.conf ||
+        stop "Expected the installed lilac.conf boot default."
+    check_selection /var/lib/lilac/os-generations
+    [[ ! -e /var/lib/pacman/db.lck ]] || stop "A package transaction is in progress."
+    [[ -f $helper && ! -L $helper ]] || stop "Missing installed sync helper."
+    grep -Fxq 'Exec = /usr/local/bin/lilac-sync-kernel' /etc/pacman.d/hooks/90-lilac-kernel-sync.hook ||
+        stop "Unexpected pacman kernel hook."
+}
+
+choose_kernel() {
+    local images=("$modules"/*/vmlinuz) dir index
+    [[ ${#images[@]} == 1 && -s ${images[0]} ]] ||
+        stop "Expected exactly one installed kernel image under $modules. Check the root before proceeding."
+    dir=${images[0]%/*}
+    k=${dir##*/}
+    [[ $k =~ ^[0-9][a-zA-Z0-9._+-]*$ && $k != *..* ]] || stop "Unexpected kernel release."
+    for index in modules.alias modules.dep modules.dep.bin modules.alias.bin modules.builtin; do
+        [[ -s $dir/$index ]] || stop "Missing $k/$index. Repair the module index first."
+    done
+    echo "Installed kernel $k on $root."
+    if [[ $k != "$(uname -r)" ]]; then
+        echo "Kernel mismatch. The trial pairs the installed kernel with this root's modules."
+    fi
+}
+
+# Preserve the root options, microcode order and base initrd. Only the two
+# release-specific files differ. A per-trial marker identifies the test boot.
+make_entries() {
+    local token=$1
+    awk -v release="$k" -v dir="$bootpath" '
+        $1=="version" {print "version " release; version++; next}
+        $1=="linux" && $2 ~ /^\/lilac\/[a-zA-Z0-9_+.-]+\/vmlinuz$/ {
+            print "linux " dir "/vmlinuz"; kernel++; next
+        }
+        $1=="initrd" && $2 ~ /^\/lilac\/[a-zA-Z0-9_+.-]+\/kernel-modules.initrd$/ {
+            print "initrd " dir "/kernel-modules.initrd"; modules++; next
+        }
+        $1=="linux" {exit 1}
+        $1=="initrd" && $2=="/lilac/lilac-initrd.cpio.zst" {base++; print; next}
+        $1=="initrd" && $2 !~ /^\/lilac\/(amd|intel)-ucode\.img$/ {exit 1}
+        $1=="options" {options++}
+        $1=="title" {title++}
+        {print}
+        END {if (!(version==1 && kernel==1 && modules==1 && base==1 && options==1 && title==1)) exit 1}
+    ' "$entry" > "$tmp/default" || stop "Unrecognized boot entry."
+    sed -e 's/^title .*/title LILAC Wi-Fi trial/' -e "/^options /s/$/ lilac.wifi_trial=$token/" "$tmp/default" > "$tmp/trial"
+    sed 's/^title .*/title LILAC before Wi-Fi repair/' "$entry" > "$tmp/fallback"
+    cp "$entry" "$tmp/original"
+    cp "$helper" "$tmp/old-helper"
+    printf '%s\n' "$token" > "$tmp/token"
+    printf '%s\n' "$espid $rootid $root $k" > "$tmp/identity"
+}
+
+validate_archive() {
+    local archive=$1 need
+    bsdtar -tf "$archive" > "$tmp/list"
+    grep -Fxq "usr/lib/modules/$k/modules.dep" "$tmp/list" || stop "Missing module index in archive."
+    if grep -q '/drivers/net/wireless/.*\.ko' "$tmp/list"; then
+        stop "Unexpected wireless drivers in new archive."
+    fi
+    for need in drivers/nvme/host/nvme fs/btrfs/btrfs fs/fat/vfat; do
+        grep -Fxq "kernel/$need.ko" "$modules/$k/modules.builtin" ||
+            grep -Fq "usr/lib/modules/$k/kernel/$need.ko" "$tmp/list" ||
+            stop "No $need support found."
+    done
+}
+
+stage() {
+    local out file bytes avail token
+    for file in "$state" "$payload" "$trial" "$fallback"; do unused "$file"; done
+    # Do not overwrite hand-edited or future package hooks.
+    [[ $(digest "$helper") == 7cbb24c496e667e7ca5581827f8d3aad068c6ba91b2cfb6b7d918167851d0524 ]] ||
+        same "$helper" "$tmp/helper" || stop "Unrecognized installed sync helper."
+    token=$(uuidgen)
+    make_entries "$token"
+    # Pin the normal boot path and shared boot files for confirmation and undo.
+    # The hardware image can boot without /dev/fd for Bash process substitution.
+    awk '$1=="linux" || $1=="initrd" {print $2}' "$entry" > "$tmp/paths"
+    while read -r file; do
+        [[ -s $esp$file && $file != *..* ]] || stop "Missing or invalid original boot file $file."
+        sha256sum "$esp$file"
+    done < "$tmp/paths" > "$tmp/checksums"
+    mkdir -p "$tmp/efi/loader/entries" "$tmp/boot"
+    cp "$entry" "$tmp/efi/loader/entries/lilac.conf"
+    TMPDIR="$tmp" /bin/bash -p "$tmp/helper" --efi-dir "$tmp/efi" --boot-dir "$tmp/boot" \
+        --modules-root "$modules" --kver "$k"
+    out="$tmp/efi/lilac/$k"
+    validate_archive "$out/kernel-modules.initrd"
+    same "$modules/$k/vmlinuz" "$out/vmlinuz" || stop "Kernel changed."
+    bytes=$(du -sb "$out" | cut -f1)
+    avail=$(df -B1 --output=avail "$esp" | tail -1)
+    (( avail > bytes + 4194304 )) || stop "Insufficient free ESP space. Need $((bytes / 1048576 + 5)) MiB."
+    [[ ! -e /var/lib/pacman/db.lck ]] && same "$entry" "$tmp/original" && same "$helper" "$tmp/old-helper" ||
+        stop "Installed files changed during staging."
+    pending=$(mktemp -d "$esp/lilac/.wifi.XXXXXXXX")
+    for file in vmlinuz kernel-modules.initrd; do
+        publish "$out/$file" "$pending/$file" 600
+    done
+    sha256sum "$modules/$k/vmlinuz" "$modules/$k/modules.dep" >> "$tmp/checksums"
+    for file in vmlinuz kernel-modules.initrd; do
+        printf '%s  %s\n' "$(digest "$pending/$file")" "$payload/$file" >> "$tmp/checksums"
+    done
+    mkdir "$tmp/state"
+    cp "$tmp"/{identity,old-helper,original,trial,default,fallback,token,checksums,helper} "$tmp/state/"
+    sync -f "$tmp/state"
+    mv -T "$pending" "$payload"
+    pending=
+    mv -T "$tmp/state" "$state"
+    sync -f "$state"
+    publish "$state/trial" "$trial" 600
+    echo "Staged LILAC Wi-Fi trial. Normal boot is unchanged."
+    echo "Save work, power off, then select LILAC Wi-Fi trial in the boot menu."
+    echo "Once connected, run this file again with --confirm. Use --undo to cancel."
+}
+
+verify_state() {
+    [[ -d $state && ! -L $state && $(<"$state/identity") == "$espid $rootid $root $k" ]] ||
+        stop "No matching trial for this root, kernel and ESP."
+    same "$tmp/helper" "$state/helper" || stop "Use the kit that staged this trial."
+    sha256sum --quiet -c "$state/checksums" || stop "Trial files or kernel changed. Keep the existing boot entry."
+    same "$entry" "$state/original" || same "$entry" "$state/default" || stop "Default boot entry changed."
+    same "$helper" "$state/old-helper" || same "$helper" "$state/helper" || stop "Installed helper changed."
+    [[ ! -e $trial ]] || same "$trial" "$state/trial" || stop "Trial entry changed."
+    [[ ! -e $fallback ]] || same "$fallback" "$state/fallback" || stop "Fallback entry changed."
+}
+
+confirm() {
+    verify_state
+    local token
+    token=$(<"$state/token")
+    [[ $(uname -r) == "$k" && " $(cat /proc/cmdline) " == *" lilac.wifi_trial=$token "* ]] ||
+        stop "Boot LILAC Wi-Fi trial first."
+    iw dev | grep -E '^[[:space:]]*type managed$' || stop "No managed Wi-Fi interface. Try a cold power-off or --undo."
+    publish "$state/fallback" "$fallback" 600
+    publish "$state/helper" "$helper" 755
+    publish "$state/default" "$entry" 600
+    if [[ -f $trial ]]; then rm -- "$trial"; fi
+    sync -f "$esp"
+    echo "Confirmed. The default uses the tested files. LILAC before Wi-Fi repair is the fallback."
+}
+
+undo() {
+    verify_state
+    publish "$state/original" "$entry" 600
+    publish "$state/old-helper" "$helper" 755
+    if [[ -f $trial ]]; then rm -- "$trial"; fi
+    if [[ -f $fallback ]]; then rm -- "$fallback"; fi
+    sync -f "$esp"
+    rm -- "$payload/kernel-modules.initrd" "$payload/vmlinuz"
+    rmdir "$payload"
+    rm -- "$state"/{identity,old-helper,original,trial,default,fallback,token,checksums,helper}
+    rmdir "$state"
+    sync
+    echo "Original boot entry and helper restored. Changes take effect at the next boot."
+}
+
+main() {
+    local mode=${1:---check} archive
+    case "$mode" in
+        --check|--stage|--confirm|--undo) ;;
+        *) stop "Use --check, --stage, --confirm or --undo." ;;
+    esac
+    [[ $# -le 1 && $EUID == 0 ]] || stop "Run doas bash -p z13-wifi.sh $mode"
+    esp=/efi
+    entry=$esp/loader/entries/lilac.conf
+    trial=$esp/loader/entries/lilac-wifi.conf
+    fallback=$esp/loader/entries/lilac-before-wifi.conf
+    bootpath=/lilac/wifi-recovery
+    payload=$esp$bootpath
+    state=/var/lib/lilac-wifi-recovery
+    helper=/usr/local/bin/lilac-sync-kernel
+    modules=/usr/lib/modules
+    if [[ $mode == --check ]]; then diagnose; fi
+    check_root
+    choose_kernel
+    if [[ $mode == --check ]]; then
+        archive=$(awk '$1=="initrd" && $2 ~ /\/kernel-modules.initrd$/ {print $2}' "$entry")
+        [[ $archive == /lilac/* && $archive != *..* ]] || stop "Unexpected module archive path."
+        echo "Checking boot default $archive"
+        bsdtar -tf "$esp$archive" | awk '/\/drivers\/net\/wireless\/.*\.ko/ {count++} END {print count+0, "early wireless modules"}'
+        echo "Read-only check complete."
+        exit 0
+    fi
+    exec 9>/run/lilac-wifi-recovery.lock
+    flock -n 9 || stop "Another deployment is running."
+    pending=
+    tmp=$(mktemp -d /var/tmp/lilac-wifi.XXXXXXXX)
+    trap 'rm -rf -- "$tmp"; if [[ -n ${pending:-} ]]; then rm -rf -- "$pending"; fi' EXIT
+    emit_helper > "$tmp/helper"
+    case "$mode" in
+        --stage) stage ;;
+        --confirm) confirm ;;
+        --undo) undo ;;
+    esac
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
