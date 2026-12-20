@@ -30,6 +30,7 @@
      (:file "world-provenance")
      (:file "world-storage")
      (:file "host-bundle")
+     (:file "release")
      (:file "build-cli")
      (:file "hostd")
      (:file "epoch-inventory")

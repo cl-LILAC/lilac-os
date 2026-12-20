@@ -1,0 +1,1102 @@
+#!/usr/bin/env python3
+"""Coordinated multi-architecture LILAC OS & Generix release orchestrator.
+
+Builds, audits, rehearses, fixture-tests, publishes, and verifies paired
+x86_64 (desktop + hardware host) and aarch64 (desktop) Herbarium releases from
+exact pinned git commits in an isolated release workspace.
+
+Delegates all signed registry operations, pairing checks, and proof downloads
+to `lilac-build release` (pure-data *read-eval* NIL Lisp).
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import secrets
+import select
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path, PurePosixPath
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_LILAC_OS = SCRIPT_DIR.parent
+DEFAULT_LILAC_ROOT = DEFAULT_LILAC_OS.parent
+AGENT_HEAVY = Path.home() / ".local/bin/agent-heavy"
+
+FORBIDDEN_PARTS = {
+    ".git", ".config", ".ssh", "__pycache__",
+    "personal-generix-config", "authorized_keys",
+    "registries.sexp", "fleet.lua", "herbarium.token",
+    "id_ed25519", "id_rsa", ".env",
+}
+REQUIRED_DESKTOP_ELFS = {
+    "generix-desktop",
+    "bin/side2d",
+    "toolchain/bin/sbcl",
+    "build/libhal_wlroots.so",
+    "build/libgenerix_side2_grid.so",
+    "build/libgenerix_microbench.so",
+    "lib/libsameboy.so",
+}
+ELF_MACHINES = {"x86_64": 62, "aarch64": 183}
+SHIM_TARGETS = [
+    "wlroots", "shader", "font", "pty", "term",
+    "ts", "side2", "gamepad", "gbc", "microbench",
+]
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def git_rev(repo: Path, rev: str = "HEAD") -> str:
+    return subprocess.check_output(["git", "-C", str(repo), "rev-parse", rev], text=True).strip()
+
+
+def run_cmd(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None,
+            dry_run: bool = False, check: bool = True) -> subprocess.CompletedProcess | None:
+    pretty = " ".join(cmd)
+    if dry_run:
+        print(f"[dry-run] (cwd={cwd or Path.cwd()}) {pretty}")
+        return None
+    print(f"+ {pretty}", flush=True)
+    res = subprocess.run(cmd, cwd=cwd, env=env)
+    if check and res.returncode != 0:
+        if res.returncode == 75:
+            print("Deferred by agent-heavy (exit 75). Do not retry-loop; wait for a slot or clear pressure.",
+                  file=sys.stderr)
+        sys.exit(res.returncode)
+    return res
+
+
+def wrap_agent_heavy(cmd: list[str], *, mem_max: str = "4G", no_guard: bool = False) -> tuple[list[str], dict[str, str]]:
+    env = os.environ.copy()
+    if not no_guard and AGENT_HEAVY.is_file() and os.access(AGENT_HEAVY, os.X_OK):
+        env["AGENT_MEM_MAX"] = mem_max
+        return [str(AGENT_HEAVY), *cmd], env
+    return cmd, env
+
+
+def sexp_str(s: str) -> str:
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def write_release_spec(ws: Path, cfg: dict) -> Path:
+    """Generate pure-data release-spec.sexp for `lilac-build release`."""
+    lines = [
+        "(:format 1",
+        f" :desktop-id {sexp_str(cfg['desktop_id'])}",
+    ]
+    if cfg.get("host_id"):
+        lines.append(f" :host-id {sexp_str(cfg['host_id'])}")
+    if cfg.get("description"):
+        lines.append(f" :description {sexp_str(cfg['description'])}")
+    if cfg.get("host_description"):
+        lines.append(f" :host-description {sexp_str(cfg['host_description'])}")
+
+    pins = cfg.get("pins", {})
+    exp_git = []
+    for key, repo_name in (("generix", "generix"), ("cl_side2", "cl-side2"), ("lilac_os", "lilac-os")):
+        sha = pins.get(key)
+        if sha:
+            exp_git.append(f"({sexp_str(repo_name)} {sexp_str(sha[:7])})")
+    if exp_git:
+        lines.append(" :expected-git (" + " ".join(exp_git) + ")")
+
+    defs = cfg.get("preserve_defaults", [])
+    if defs:
+        def_items = [f"(:{d['arch']} :{d['slot']} {sexp_str(d['id'])})" for d in defs]
+        lines.append(" :preserve-defaults (" + " ".join(def_items) + ")")
+
+    target_entries = []
+    arches = cfg.get("arches", ["x86_64", "aarch64"])
+    abi_map = cfg.get("abi", {})
+    did = cfg["desktop_id"]
+    hid = cfg.get("host_id")
+    for arch in arches:
+        bundle = ws / "out" / arch / f"{did}.tar.zst"
+        sums = ws / "out" / arch / "SHA256SUMS"
+        manifest = ws / "out" / arch / f"{did}.sexp"
+        if bundle.is_file():
+            abi = abi_map.get(arch)
+            abi_part = ""
+            if abi:
+                abi_part = f" :abi (:glibc-min {sexp_str(abi['glibc_min'])} :wlroots {sexp_str(abi['wlroots'])})"
+            sums_part = f" :sums {sexp_str(f'out/{arch}/SHA256SUMS')}" if sums.is_file() else ""
+            man_part = f" :manifest {sexp_str(f'out/{arch}/{did}.sexp')}" if manifest.is_file() else ""
+            target_entries.append(
+                f"  (:arch :{arch} :slot :desktop :bundle {sexp_str(f'out/{arch}/{did}.tar.zst')}"
+                f"{man_part}{sums_part}{abi_part})"
+            )
+    if hid and "x86_64" in arches:
+        hbundle = ws / "out" / "x86_64" / f"{hid}.tar.zst"
+        sums = ws / "out" / "x86_64" / "SHA256SUMS"
+        manifest = ws / "out" / "x86_64" / f"{hid}.sexp"
+        if hbundle.is_file():
+            abi = abi_map.get("x86_64")
+            abi_part = ""
+            if abi:
+                abi_part = f" :abi (:glibc-min {sexp_str(abi['glibc_min'])} :wlroots {sexp_str(abi['wlroots'])})"
+            sums_part = f" :sums {sexp_str('out/x86_64/SHA256SUMS')}" if sums.is_file() else ""
+            man_part = f" :manifest {sexp_str(f'out/x86_64/{hid}.sexp')}" if manifest.is_file() else ""
+            target_entries.append(
+                f"  (:arch :x86_64 :slot :host :bundle {sexp_str(f'out/x86_64/{hid}.tar.zst')}"
+                f"{man_part}{sums_part}{abi_part})"
+            )
+
+    if target_entries:
+        lines.append(" :targets\n (" + "\n ".join(target_entries) + "))")
+    else:
+        lines.append(" :targets ())")
+
+    spec_path = ws / "release-spec.sexp"
+    spec_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return spec_path
+
+
+def load_config(ws: Path) -> dict:
+    cfg_path = ws / "release.json"
+    if not cfg_path.is_file():
+        sys.exit(f"Missing {cfg_path}; run `lilac-release init {ws} ...` first.")
+    return json.loads(cfg_path.read_text(encoding="utf-8"))
+
+
+def save_config(ws: Path, cfg: dict) -> None:
+    (ws / "release.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+
+def write_sha256sums(folder: Path) -> None:
+    bundles = sorted(folder.glob("*.tar.zst"))
+    lines = [f"{sha256_file(b)}  {b.name}" for b in bundles]
+    (folder / "SHA256SUMS").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+
+def detect_x86_abi() -> dict[str, str]:
+    glibc = "2.40"
+    try:
+        out = subprocess.check_output(["ldd", "--version"], text=True).splitlines()[0]
+        m = re.search(r"(\d+\.\d+)(?:\.\d+)?\s*$", out)
+        if m:
+            glibc = m.group(1)
+    except Exception:
+        pass
+    wlroots = "0.20"
+    try:
+        out = subprocess.check_output(["pkg-config", "--modversion", "wlroots-0.20"], text=True).strip()
+        m = re.match(r"(\d+\.\d+)", out)
+        if m:
+            wlroots = m.group(1)
+    except Exception:
+        pass
+    return {"glibc_min": glibc, "wlroots": wlroots}
+
+
+def find_lilac_build(ws: Path | None) -> Path:
+    candidates = []
+    if ws:
+        candidates.append(ws / "src/lilac-os/build/lilac-build")
+    candidates.append(DEFAULT_LILAC_OS / "build/lilac-build")
+    for p in candidates:
+        if p.is_file() and os.access(p, os.X_OK):
+            return p
+    sys.exit("Cannot find built x86_64 lilac-build. Run `make build-builder` in lilac-os or `lilac-release build`.")
+
+
+def cmd_init(args: argparse.Namespace) -> None:
+    ws = Path(args.dir).resolve()
+    if ws.exists() and any(ws.iterdir()) and not args.force:
+        sys.exit(f"Workspace {ws} already exists and is non-empty (pass --force to reuse).")
+
+    arches = [a.strip() for a in args.arches.split(",") if a.strip()]
+    for a in arches:
+        if a not in ("x86_64", "aarch64"):
+            sys.exit(f"Unsupported architecture {a!r}")
+
+    generix_repo = Path(args.generix_repo).resolve()
+    lilac_os_repo = Path(args.lilac_os_repo).resolve()
+    cl_side2_repo = Path(args.cl_side2_repo).resolve()
+    handbook_repo = Path(args.handbook_repo).resolve() if args.handbook_repo else None
+
+    pins = {
+        "generix": git_rev(generix_repo, args.generix_rev),
+        "lilac_os": git_rev(lilac_os_repo, args.lilac_os_rev),
+        "cl_side2": git_rev(cl_side2_repo, args.cl_side2_rev),
+    }
+    if handbook_repo and (handbook_repo / ".git").exists():
+        pins["handbook"] = git_rev(handbook_repo, args.handbook_rev)
+
+    if args.dry_run:
+        print(f"[dry-run] Would initialize {ws} for {args.id} (host={args.host_id}) arches={arches}")
+        print(f"[dry-run] Pins: {json.dumps(pins, indent=2)}")
+        return
+
+    for sub in ("src", "out", "build", "logs"):
+        (ws / sub).mkdir(parents=True, exist_ok=True)
+
+    for name, repo, sha in (
+        ("generix", generix_repo, pins["generix"]),
+        ("lilac-os", lilac_os_repo, pins["lilac_os"]),
+        ("cl-side2", cl_side2_repo, pins["cl_side2"]),
+    ):
+        dest = ws / "src" / name
+        if dest.exists():
+            shutil.rmtree(dest)
+        run_cmd(["git", "clone", "--no-checkout", str(repo), str(dest)])
+        run_cmd(["git", "-C", str(dest), "checkout", "--detach", sha])
+
+    if "handbook" in pins and handbook_repo:
+        ed = ws / "src/generix/handbook/edition"
+        ed.mkdir(parents=True, exist_ok=True)
+        p1 = subprocess.Popen(
+            ["git", "-C", str(handbook_repo), "archive", pins["handbook"],
+             "examples/handbook.json", "examples/figures"],
+            stdout=subprocess.PIPE,
+        )
+        p2 = subprocess.Popen(["tar", "-x", "--strip-components=1", "-C", str(ed)], stdin=p1.stdout)
+        assert p1.stdout is not None
+        p1.stdout.close()
+        if p1.wait() != 0 or p2.wait() != 0:
+            sys.exit("Failed to stage Handbook edition via git archive")
+        dirty = subprocess.check_output(
+            ["git", "-C", str(ws / "src/generix"), "status", "--porcelain"], text=True
+        ).strip()
+        if dirty:
+            sys.exit(f"Staging Handbook dirtied src/generix:\n{dirty}")
+
+    preserve_defaults = []
+    for item in args.preserve_default or []:
+        parts = item.split(":")
+        if len(parts) != 3:
+            sys.exit(f"Invalid --preserve-default {item!r} (expected arch:slot:id)")
+        preserve_defaults.append({"arch": parts[0], "slot": parts[1], "id": parts[2]})
+
+    cfg = {
+        "desktop_id": args.id,
+        "host_id": None if args.no_host else args.host_id,
+        "description": args.description,
+        "host_description": args.host_description,
+        "arches": arches,
+        "pins": pins,
+        "preserve_defaults": preserve_defaults,
+        "abi": {
+            "x86_64": detect_x86_abi(),
+            "aarch64": {"glibc_min": args.arm_glibc, "wlroots": args.arm_wlroots},
+        },
+        "inputs": {
+            "side2d_x86": str(Path(args.side2d_x86).resolve()) if args.side2d_x86 else None,
+            "side2d_arm64": str(Path(args.side2d_arm64).resolve()) if args.side2d_arm64 else None,
+            "sameboy_x86": str(Path(args.sameboy_x86).resolve()) if args.sameboy_x86 else None,
+            "sameboy_arm64": str(Path(args.sameboy_arm64).resolve()) if args.sameboy_arm64 else None,
+            "arm_sysroot": str(Path(args.arm_sysroot).resolve()) if args.arm_sysroot else None,
+            "arm_cc": str(Path(args.arm_cc).resolve()) if args.arm_cc else None,
+            "arm_cxx": str(Path(args.arm_cxx).resolve()) if args.arm_cxx else None,
+            "arm_builder_image": args.arm_builder_image,
+        },
+    }
+    save_config(ws, cfg)
+    spec = write_release_spec(ws, cfg)
+
+    pins_md = [
+        f"# Release {cfg['desktop_id']} source pins",
+        "",
+        f"- Desktop ID: `{cfg['desktop_id']}` ({', '.join(arches)})",
+        f"- Host ID: `{cfg['host_id'] or 'none'}`",
+        f"- Generix: `{pins['generix']}`",
+        f"- lilac-os: `{pins['lilac_os']}`",
+        f"- cl-side2: `{pins['cl_side2']}`",
+    ]
+    if "handbook" in pins:
+        pins_md.append(f"- Handbook: `{pins['handbook']}`")
+    (ws / "PINS.md").write_text("\n".join(pins_md) + "\n", encoding="utf-8")
+    print(f"PASS initialized {ws} (spec: {spec})")
+
+
+def build_x86(ws: Path, cfg: dict, args: argparse.Namespace) -> None:
+    inp = cfg["inputs"]
+    side2 = inp.get("side2d_x86")
+    sameboy = inp.get("sameboy_x86")
+    if not side2 or not Path(side2).is_file():
+        sys.exit(f"Missing x86_64 side2d binary: {side2}")
+    if not sameboy or not (Path(sameboy) / "build/lib/libsameboy.so").is_file():
+        sys.exit(f"Missing x86_64 SameBoy dir with build/lib/libsameboy.so: {sameboy}")
+
+    out_dir = ws / "out/x86_64"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    los = ws / "src/lilac-os"
+    gen = ws / "src/generix"
+    cs2 = ws / "src/cl-side2"
+
+    # Build lilac-os tools + Generix C shims + bundles inside one guarded shell step
+    host_step = ""
+    if cfg.get("host_id") and not args.no_host:
+        host_step = f'(cd "{los}" && build/lilac-build host "{cfg["host_id"]}" "{out_dir / (cfg["host_id"] + ".tar.zst")}")'
+
+    script = f"""
+set -euo pipefail
+export CL_SIDE2_DIR="{cs2}"
+export SAMEBOY_DIR="{sameboy}"
+make -C "{los}" -j1 build-bins build-splash
+make -C "{gen}" -j2 SIDE2_REQUIRE_NATIVE=1 CL_SIDE2_DIR="{cs2}" SAMEBOY_DIR="{sameboy}" {' '.join(SHIM_TARGETS)}
+{host_step}
+"{los}/build/lilac-build" desktop \\
+  --id "{cfg['desktop_id']}" \\
+  --description "{cfg['description']}" \\
+  --generix-dir "{gen}" \\
+  --lilac-os-dir "{los}" \\
+  --side2-bin "{side2}" \\
+  --sameboy-lib "{sameboy}/build/lib/libsameboy.so" \\
+  --output "{out_dir / (cfg['desktop_id'] + '.tar.zst')}"
+"""
+    cmd, env = wrap_agent_heavy(["bash", "-c", script], mem_max=args.mem_max, no_guard=args.no_guard)
+    run_cmd(cmd, env=env, dry_run=args.dry_run)
+    if not args.dry_run:
+        write_sha256sums(out_dir)
+        print(f"PASS x86_64 build in {out_dir}")
+
+
+def build_arm64(ws: Path, cfg: dict, args: argparse.Namespace) -> None:
+    inp = cfg["inputs"]
+    side2 = inp.get("side2d_arm64")
+    sameboy = inp.get("sameboy_arm64")
+    sysroot = inp.get("arm_sysroot")
+    arm_cc = inp.get("arm_cc")
+    arm_cxx = inp.get("arm_cxx")
+    image = inp.get("arm_builder_image", "localhost/lilac-arm64-builder:latest")
+
+    for label, path in (
+        ("side2d_arm64", side2),
+        ("arm_sysroot", sysroot),
+        ("arm_cc", arm_cc),
+        ("arm_cxx", arm_cxx),
+    ):
+        if not path or not Path(path).exists():
+            sys.exit(f"Missing required ARM64 input {label}: {path}")
+    sameboy_lib = Path(sameboy) / "build/lib/libsameboy.so" if sameboy else None
+    if not sameboy_lib or not sameboy_lib.is_file():
+        sys.exit(f"Missing ARM64 SameBoy build/lib/libsameboy.so in: {sameboy}")
+
+    # Stage clean ARM64 copies of generix and lilac-os so x86_64 build/ artifacts never mix!
+    arm_root = ws / "build/arm64"
+    arm_gen = arm_root / "generix"
+    arm_los = arm_root / "lilac-os"
+    arm_cs2 = arm_root / "cl-side2"
+    out_dir = ws / "out/aarch64"
+
+    if not args.dry_run:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for src, dst in (
+            (ws / "src/generix", arm_gen),
+            (ws / "src/lilac-os", arm_los),
+            (ws / "src/cl-side2", arm_cs2),
+        ):
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(src, dst, symlinks=True)
+        shutil.rmtree(arm_gen / "build", ignore_errors=True)
+        shutil.rmtree(arm_los / "build", ignore_errors=True)
+
+    # Step 1: Cross-compile all 10 ARM64 Generix C shims under agent-heavy
+    shim_script = f"""
+set -euo pipefail
+export PKG_CONFIG_SYSROOT_DIR="{sysroot}"
+export PKG_CONFIG_LIBDIR="{sysroot}/usr/lib/aarch64-linux-gnu/pkgconfig:{sysroot}/usr/share/pkgconfig"
+export PKG_CONFIG_PATH=""
+make -C "{arm_gen}" -j2 \\
+  CC="{arm_cc}" CXX="{arm_cxx}" \\
+  CL_SIDE2_DIR="{arm_cs2}" SAMEBOY_DIR="{sameboy}" \\
+  SIDE2_REQUIRE_NATIVE=1 {' '.join(SHIM_TARGETS)}
+readelf -d "{arm_gen}/build/libgenerix_gbc.so" | grep -F '$ORIGIN/../lib'
+"""
+    cmd, env = wrap_agent_heavy(["bash", "-c", shim_script], mem_max=args.mem_max, no_guard=args.no_guard)
+    run_cmd(cmd, env=env, dry_run=args.dry_run)
+
+    # Step 2: Build ARM64 lilac-build + gen-NNN.tar.zst inside arm64 builder container (bounded memory, no swap)
+    container_tmp = arm_root / "container-tmp"
+    container_home = arm_root / "container-home"
+    if not args.dry_run:
+        container_tmp.mkdir(parents=True, exist_ok=True)
+        container_home.mkdir(parents=True, exist_ok=True)
+
+    podman_cmd = [
+        "podman", "run", "--rm",
+        f"--memory={args.mem_max.lower()}", f"--memory-swap={args.mem_max.lower()}", "--cpus=2",
+        "-e", "HOME=/work/container-home",
+        "-e", "TMPDIR=/work/container-tmp",
+        "-e", "XDG_CACHE_HOME=/work/container-home/.cache",
+        "-e", "CL_SIDE2_DIR=/work/cl-side2",
+        "-e", "SBCL_HEAP_MB=512",
+        "-v", f"{arm_root}:/work:Z",
+        "-v", f"{out_dir}:/out:Z",
+        "-v", f"{side2}:/inputs/side2d:ro",
+        "-v", f"{sameboy_lib}:/inputs/libsameboy.so:ro",
+        "-w", "/work/lilac-os",
+        image,
+        "bash", "-euo", "pipefail", "-c",
+        (
+            "uname -m | grep -qx aarch64 && "
+            "make build-builder && "
+            f"build/lilac-build desktop --id {cfg['desktop_id']} "
+            f"--description {json.dumps(cfg['description'])} "
+            "--generix-dir /work/generix --lilac-os-dir /work/lilac-os "
+            "--side2-bin /inputs/side2d --sameboy-lib /inputs/libsameboy.so "
+            f"--output /out/{cfg['desktop_id']}.tar.zst"
+        ),
+    ]
+    run_cmd(podman_cmd, dry_run=args.dry_run)
+    if not args.dry_run:
+        write_sha256sums(out_dir)
+        print(f"PASS aarch64 build in {out_dir}")
+
+
+def cmd_build(args: argparse.Namespace) -> None:
+    ws = Path(args.dir).resolve()
+    cfg = load_config(ws)
+    selected = cfg["arches"] if args.arch == "all" else [args.arch]
+    for arch in selected:
+        if arch == "x86_64":
+            build_x86(ws, cfg, args)
+        elif arch == "aarch64":
+            build_arm64(ws, cfg, args)
+        else:
+            sys.exit(f"Unsupported arch {arch!r}")
+    if not args.dry_run:
+        spec = write_release_spec(ws, cfg)
+        print(f"Updated {spec}")
+
+
+def audit_bundle(ws: Path, cfg: dict, arch: str, slot: str) -> None:
+    slug = cfg["host_id"] if slot == "host" else cfg["desktop_id"]
+    if not slug:
+        return
+    folder = ws / "out" / arch
+    bundle = folder / f"{slug}.tar.zst"
+    if not bundle.is_file():
+        sys.exit(f"Missing bundle {bundle}")
+    digest = sha256_file(bundle)
+    sums_path = folder / "SHA256SUMS"
+    if not sums_path.is_file() or f"{digest}  {bundle.name}" not in sums_path.read_text(encoding="utf-8").splitlines():
+        sys.exit(f"SHA256SUMS mismatch for {bundle}")
+
+    src_root = ws / "src"
+    forrepo = [
+        ("generix", "", "generix.asd lisp apps assets scripts docs"),
+        ("lilac-os", "sources/lilac-os/", "cl-lblm.asd lisp scripts plugins"),
+        ("cl-side2", "sources/cl-side2/", "cl-side2.asd src"),
+    ]
+    sources: dict[str, Path] = {}
+    expected_host: dict[str, str] = {}
+    host_modes: dict[str, int] = {}
+
+    if slot == "desktop":
+        for repo, prefix, items in forrepo:
+            rdir = src_root / repo
+            if not (rdir / ".git").exists():
+                sys.exit(f"Missing pinned git checkout at {rdir}")
+            files = subprocess.check_output(
+                ["git", "-C", str(rdir), "ls-files", "-z", "--", *items.split()]
+            ).decode().split("\0")
+            for item in files:
+                if item:
+                    sources[prefix + item] = rdir / item
+    else:
+        los_dir = src_root / "lilac-os"
+        table = (los_dir / "lisp/host-bundle.lisp").read_text(encoding="utf-8").split("(defun %host-leaf", 1)[0]
+        layout = re.findall(r'\("([^"]+)" :(binary|script|config)\)', table)
+        for dest, kind in layout:
+            leaf = PurePosixPath(dest).name
+            src_rel = {
+                "binary": f"build/{leaf}",
+                "script": f"scripts/{leaf}",
+                "config": f"image/hardware/mkosi.extra/{dest}",
+            }[kind]
+            src_file = los_dir / src_rel
+            if not src_file.is_file():
+                sys.exit(f"Missing host payload input {src_file}")
+            sources[leaf] = src_file
+            host_modes[leaf] = 0o644 if kind == "config" else 0o755
+            expected_host[dest] = sha256_file(src_file)
+        assert len(layout) == len(sources) == 14
+
+    paths: set[PurePosixPath] = set()
+    native: set[str] = set()
+    matched = 0
+    manifest = ""
+
+    with tarfile.open(bundle, "r|zst") as tf:
+        for entry in tf:
+            p = PurePosixPath(entry.name)
+            assert p.parts[0] == slug and ".." not in p.parts and p not in paths, f"Bad entry path: {p}"
+            paths.add(p)
+            rel = str(p.relative_to(slug))
+            assert not (set(p.parts) & FORBIDDEN_PARTS), f"Forbidden path in archive: {p}"
+            if entry.isdir():
+                continue
+            if entry.issym():
+                assert rel in ("bin/side2ctl", "bin/side2") and entry.linkname == "side2d", f"Bad symlink: {p} -> {entry.linkname}"
+                continue
+            assert entry.isfile() and not (entry.mode & 0o6000), f"Non-regular or setuid/setgid entry: {p}"
+            fobj = tf.extractfile(entry)
+            assert fobj is not None
+            data = fobj.read()
+            if rel == "bundle-manifest.sexp":
+                manifest = data.decode("utf-8")
+            if rel in sources:
+                if slot == "host":
+                    assert entry.mode == host_modes[rel], f"Mode mismatch on {rel}: {oct(entry.mode)} vs {oct(host_modes[rel])}"
+                assert sources.pop(rel).read_bytes() == data, f"Source byte mismatch on {p}"
+                matched += 1
+            elif slot == "desktop" and rel.split("/")[0] not in ("handbook", "bin", "build", "toolchain", "lib"):
+                assert rel in ("bundle-manifest.sexp", "generix-desktop"), f"Unexpected extra file: {p}"
+            if data.startswith(b"\x7fELF"):
+                machine = int.from_bytes(data[18:20], "little")
+                assert machine == ELF_MACHINES[arch], f"Wrong ELF machine {machine} for {arch} in {p}"
+                native.add(rel)
+            if rel == "bin/side2d":
+                print(f"  {arch} side2d sha256: {sha256_bytes(data)}")
+            if b"-----BEGIN OPENSSH PRIVATE KEY-----" in data or b"-----BEGIN RSA PRIVATE KEY-----" in data:
+                raise ValueError(f"Private key header detected in {p}")
+
+    assert not sources, f"Missing expected source entries in {bundle}: {sorted(sources)[:6]}"
+    norm_m = " ".join(manifest.lower().split())
+    assert f':id "{slug}"' in norm_m and f":arch :{arch}" in norm_m and f":slot :{slot}" in norm_m, manifest[:300]
+
+    if slot == "desktop":
+        missing_elfs = REQUIRED_DESKTOP_ELFS - native
+        assert not missing_elfs, f"Missing required native binaries in {bundle}: {sorted(missing_elfs)}"
+        pins = cfg.get("pins", {})
+        want_shas = [pins["generix"][:7], pins["cl_side2"][:7], pins["lilac_os"][:7]]
+        got_shas = re.findall(r':SHA "([0-9a-f]+)"', manifest)
+        assert got_shas == want_shas, f"Manifest git SHAs {got_shas} != pinned {want_shas}"
+        assert ":DIRTY-P T" not in manifest, f"Dirty source tree recorded in {bundle}"
+    else:
+        assert len(native) == 8 and len(paths) == 16, f"Unexpected host layout: {len(native)} ELFs, {len(paths)} entries"
+        listed = re.findall(r'\("([^"]+)"\s+"([0-9a-f]{64})"\)', manifest)
+        assert len(listed) == 14 and dict(listed) == expected_host, "Host manifest digests mismatch"
+
+    (folder / f"{slug}.sexp").write_text(manifest, encoding="utf-8")
+    print(f"PASS audit {arch} {slug}: {len(paths)} entries, {matched} matched inputs, {len(native)} ELFs, sha256 {digest}")
+
+
+def cmd_audit(args: argparse.Namespace) -> None:
+    ws = Path(args.dir).resolve()
+    cfg = load_config(ws)
+    selected = cfg["arches"] if args.arch == "all" else [args.arch]
+    for arch in selected:
+        audit_bundle(ws, cfg, arch, "desktop")
+        if arch == "x86_64" and cfg.get("host_id") and (ws / "out/x86_64" / f"{cfg['host_id']}.tar.zst").is_file():
+            audit_bundle(ws, cfg, arch, "host")
+    write_release_spec(ws, cfg)
+
+
+def cmd_verify_workers(args: argparse.Namespace) -> None:
+    ws = Path(args.dir).resolve()
+    cfg = load_config(ws)
+    slug = cfg["desktop_id"]
+    selected = cfg["arches"] if args.arch == "all" else [args.arch]
+    image = cfg["inputs"].get("arm_builder_image", "localhost/lilac-arm64-builder:latest")
+
+    # 5-field protocol (no trailing newline!) verifying both worker health & 5aaee35 timeout resilience.
+    worker_py = r"""
+import os, socket, subprocess, sys
+exe = sys.argv[1]
+sock_path = f"/tmp/lilac-rel-stall-{os.getpid()}.sock"
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(4)
+try:
+    form = (
+        f'(let ((generix.hostd:*hostd-socket-path* "{sock_path}") '
+        f'      (generix.hostd:*hostd-timeout* 0.15)) '
+        f'  (multiple-value-bind (r ok msg kind) (generix.hostd:hostd-power-status) '
+        f'    (list :worker-ok (not (null (find-package :generix.epoch))) '
+        f'          (not (null (find-package :generix.microbench))) '
+        f'          (and (null r) (null ok) (eq kind :transport-error) '
+        f'               (not (null (search "timed out" msg :test (function char-equal))))))))'
+    )
+    body = f'(:EVAL 7 {form!r} "CL-USER" NIL)'.replace("'", '"')
+    # Properly escape double quotes inside the Lisp string literal
+    escaped = form.replace("\\", "\\\\").replace('"', '\\"')
+    body = f'(:EVAL 7 "{escaped}" "CL-USER" NIL)'
+    payload = f"{len(body.encode()):06X}{body}".encode()
+    res = subprocess.run([exe, "--worker"], input=payload, capture_output=True, timeout=60)
+    out = res.stdout.decode("utf-8", errors="replace")
+    print(out)
+    assert res.returncode == 0, f"worker exited {res.returncode}: {res.stderr.decode(errors='replace')}"
+    assert "(:READY)" in out and "(:OK 7 " in out and "(:WORKER-OK T T T)" in out, f"Unexpected worker reply: {out}"
+finally:
+    srv.close()
+    if os.path.exists(sock_path):
+        os.unlink(sock_path)
+"""
+
+    for arch in selected:
+        bundle = ws / "out" / arch / f"{slug}.tar.zst"
+        if not bundle.is_file():
+            sys.exit(f"Missing bundle {bundle}")
+        with tempfile.TemporaryDirectory(prefix=f"lilac-worker-{arch}-") as td:
+            run_cmd(["tar", "--zstd", "-xf", str(bundle), "-C", td])
+            if arch == "x86_64":
+                exe = Path(td) / slug / "generix-desktop"
+                res = subprocess.run(["python3", "-c", worker_py, str(exe)], text=True, capture_output=True)
+                print(res.stdout.strip())
+                if res.returncode != 0:
+                    print(res.stderr, file=sys.stderr)
+                    sys.exit(res.returncode)
+                print(f"PASS x86_64 worker + timeout check ({slug})")
+            else:
+                res = subprocess.run(
+                    [
+                        "podman", "run", "--rm",
+                        "--memory=2g", "--memory-swap=2g", "--cpus=2",
+                        "-v", f"{td}:/bundle:ro,Z",
+                        image,
+                        "python3", "-c", worker_py, f"/bundle/{slug}/generix-desktop",
+                    ],
+                    text=True, capture_output=True,
+                )
+                print(res.stdout.strip())
+                if res.returncode != 0:
+                    print(res.stderr, file=sys.stderr)
+                    sys.exit(res.returncode)
+                print(f"PASS aarch64 worker + timeout check ({slug})")
+
+
+def cmd_rehearse_arm64(args: argparse.Namespace) -> None:
+    ws = Path(args.dir).resolve()
+    cfg = load_config(ws)
+    slug = cfg["desktop_id"]
+    bundle = ws / "out/aarch64" / f"{slug}.tar.zst"
+    if not bundle.is_file():
+        sys.exit(f"Missing ARM64 bundle {bundle}")
+
+    # Re-exec under agent-heavy (AGENT_MEM_MAX=4G default -> MemoryHigh=2.67G, avoiding 2G TCG throttle!)
+    if not args.inner and not args.no_guard and AGENT_HEAVY.is_file():
+        cmd = [
+            sys.executable, "-u", str(Path(__file__).resolve()),
+            "rehearse-arm64", str(ws),
+            "--base-img", str(Path(args.base_img).resolve()),
+            "--kernel", str(Path(args.kernel).resolve()),
+            "--initrd", str(Path(args.initrd).resolve()),
+            "--guest-mem", str(args.guest_mem),
+            "--tb-size", str(args.tb_size),
+            "--inner",
+        ]
+        wrapped, env = wrap_agent_heavy(cmd, mem_max=args.mem_max, no_guard=False)
+        run_cmd(wrapped, env=env, dry_run=args.dry_run)
+        return
+
+    base_img = Path(args.base_img).resolve()
+    kernel = Path(args.kernel).resolve()
+    initrd = Path(args.initrd).resolve()
+    for p in (base_img, kernel, initrd):
+        if not p.is_file():
+            sys.exit(f"Missing ARM64 rehearsal input: {p}")
+
+    vm_dir = ws / "vm/arm64-rehearsal"
+    if vm_dir.exists():
+        shutil.rmtree(vm_dir)
+    vm_dir.mkdir(parents=True)
+    os.umask(0o077)
+
+    qcow2 = vm_dir / "card.qcow2"
+    subprocess.run(["qemu-img", "create", "-f", "qcow2", "-F", "raw", "-b", str(base_img), str(qcow2)],
+                   check=True, stdout=subprocess.DEVNULL)
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+
+    token = ("G" + secrets.token_hex(6) + "1").encode()
+    serial_log = vm_dir / "serial.log"
+    qmp_sock = vm_dir / "qmp.sock"
+    known_hosts = vm_dir / "known_hosts"
+    ssh_key = str(Path.home() / ".ssh/id_ed25519")
+
+    def ssh_common_opts():
+        return [
+            "-F", "/dev/null", "-o", f"UserKnownHostsFile={known_hosts}",
+            "-o", "StrictHostKeyChecking=accept-new", "-o", "IdentitiesOnly=yes",
+            "-o", "ForwardAgent=no", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+            "-i", ssh_key,
+        ]
+
+    def ssh_opts():
+        return [*ssh_common_opts(), "-p", str(port)]
+
+    def ssh_run(script: str, timeout: int = 180):
+        res = subprocess.run(["ssh", *ssh_opts(), "swatson@127.0.0.1", "/bin/bash", "-s"],
+                             input=script, text=True, capture_output=True, timeout=timeout)
+        return res.returncode, res.stdout, res.stderr
+
+    def ssh_doas(remote_script: str, timeout: int = 300):
+        rc, out, err = ssh_run(f"cat > /tmp/rootcmd.sh << 'ENDSCRIPT'\n{remote_script}\nENDSCRIPT\nchmod 700 /tmp/rootcmd.sh")
+        assert rc == 0, f"upload rootcmd failed: {out} {err}"
+        p = subprocess.Popen(["ssh", "-tt", *ssh_opts(), "swatson@127.0.0.1", "doas /bin/bash /tmp/rootcmd.sh"],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        data = b""
+        sent = False
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            r, _, _ = select.select([p.stdout], [], [], 5)
+            if not r:
+                if p.poll() is not None:
+                    break
+                continue
+            chunk = os.read(p.stdout.fileno(), 8192)
+            if not chunk:
+                break
+            data += chunk
+            if not sent and b"password:" in data.lower():
+                time.sleep(0.25)
+                assert p.stdin is not None
+                p.stdin.write(token + b"\n")
+                p.stdin.flush()
+                sent = True
+        rc = p.wait(timeout=15)
+        return rc, data.replace(token, b"<hidden>").decode("utf-8", errors="replace")
+
+    accel = f"tcg,thread=multi,tb-size={args.tb_size}" if args.tb_size > 0 else "tcg,thread=multi"
+    qemu_cmd = [
+        "qemu-system-aarch64", "-name", f"lilac-arm64-{slug}",
+        "-no-user-config", "-nodefaults",
+        "-machine", "virt,gic-version=3", "-cpu", "cortex-a53", "-smp", "2",
+        "-m", str(args.guest_mem), "-accel", accel,
+        "-kernel", str(kernel), "-initrd", str(initrd),
+        "-drive", f"file={qcow2},if=none,format=qcow2,id=sys,cache=writeback",
+        "-device", "virtio-blk-pci,drive=sys",
+        "-display", "none", "-monitor", "none",
+        "-qmp", f"unix:{qmp_sock},server=on,wait=off",
+        "-device", "virtio-gpu-pci", "-device", "virtio-keyboard-pci", "-device", "virtio-tablet-pci",
+        "-device", "virtio-rng-pci", "-device", "qemu-xhci,id=xhci",
+        "-netdev", f"user,id=phone,restrict=on,hostfwd=tcp:127.0.0.1:{port}-:22",
+        "-device", "usb-net,bus=xhci.0,netdev=phone",
+        "-append", "root=/dev/vda2 rootfstype=btrfs rootflags=subvol=@root rw init=/usr/local/bin/cl-init lilac.initrd_modules=virtio_blk,btrfs console=tty1 console=ttyAMA0 loglevel=3 lilac.log_dev=/dev/tty3",
+        "-serial", f"file:{serial_log}",
+    ]
+
+    print(f"[qemu] Launching ARM64 guest for {slug} (port {port}, mem={args.guest_mem}M, accel={accel})...", flush=True)
+    proc = subprocess.Popen(qemu_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    qsock = None
+    try:
+        for _ in range(60):
+            if qmp_sock.exists():
+                break
+            time.sleep(0.5)
+        qsock = socket.socket(socket.AF_UNIX)
+        qsock.settimeout(20)
+        qsock.connect(str(qmp_sock))
+        qio = qsock.makefile("rb")
+        assert "QMP" in json.loads(qio.readline())
+
+        def qmp(name, **kwargs):
+            qsock.sendall(json.dumps({"execute": name, "arguments": kwargs}).encode() + b"\r\n")
+            while True:
+                msg = json.loads(qio.readline())
+                if "event" in msg:
+                    continue
+                if "error" in msg:
+                    raise RuntimeError(f"QMP {name}: {msg['error']}")
+                return msg.get("return")
+
+        qmp("qmp_capabilities")
+
+        def chord(c, delay=0.12):
+            qmp("send-key", keys=[{"type": "qcode", "data": k} for k in c.split("+")], **{"hold-time": 55})
+            time.sleep(delay)
+
+        def type_text(text, delay=0.11):
+            keymap = {" ": "spc", "-": "minus", "/": "slash", ".": "dot"}
+            for ch in text:
+                if ch.islower() or ch.isdigit():
+                    chord(ch, delay)
+                elif ch.isupper():
+                    chord("shift+" + ch.lower(), delay)
+                elif ch in keymap:
+                    chord(keymap[ch], delay)
+                else:
+                    raise ValueError(f"Unsupported key char {ch!r}")
+
+        def shot(name):
+            out = vm_dir / f"{name}.png"
+            qmp("screendump", filename=str(out), format="png")
+            return out
+
+        time.sleep(45)
+        shot("01-first-boot")
+        type_text(token.decode()); chord("ret", 2.0)
+        type_text(token.decode()); chord("ret", 2.0)
+        time.sleep(35)
+        shot("02-splash")
+
+        chord("ctrl+alt+f2", 2.0); chord("ret", 1.0)
+        type_text("swatson"); chord("ret", 2.0)
+        type_text(token.decode()); chord("ret", 3.0)
+        type_text("doas lilac-ctl start sshd"); chord("ret", 2.0)
+        type_text(token.decode()); chord("ret", 4.0)
+
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            try:
+                rc, out, _ = ssh_run("echo SSH_UP", timeout=12)
+                if rc == 0 and "SSH_UP" in out:
+                    break
+            except Exception:
+                pass
+            time.sleep(3)
+        else:
+            raise TimeoutError("Guest SSH did not become ready")
+
+        subprocess.run(["scp", "-P", str(port), *ssh_common_opts(),
+                        str(bundle), f"swatson@127.0.0.1:/tmp/{slug}.tar.zst"], check=True, timeout=180)
+        rc, out = ssh_doas(f"""
+set -euo pipefail
+install -o 0 -g 0 -m 600 /tmp/{slug}.tar.zst /root/{slug}.tar.zst
+rm -f /tmp/{slug}.tar.zst
+lilac-ctl gen install desktop /root/{slug}.tar.zst --id {slug}
+rm -f /root/{slug}.tar.zst
+""")
+        print(out, flush=True)
+        assert rc == 0, f"gen install failed ({rc})"
+
+        rc, out, err = ssh_run(f"set -euo pipefail; lilac-ctl world trial {slug}; lilac-ctl world verify {slug}")
+        print(out, err, flush=True)
+        assert rc == 0 and f"{slug}  intact" in out
+
+        chord("ctrl+alt+f1", 2.0)
+        type_text("swatson"); chord("ret", 1.5)
+        type_text(token.decode()); chord("ret", 2.0)
+
+        time.sleep(20)
+        deadline = time.monotonic() + 300
+        while time.monotonic() < deadline:
+            try:
+                rc, out, _ = ssh_run("lilac-ctl world status || true", timeout=45)
+                line = out.strip()
+                if line:
+                    print(f"[qemu] status: {line}", flush=True)
+                if f"Running {slug}" in line and f"Known good {slug}" in line:
+                    break
+            except subprocess.TimeoutExpired:
+                print("[qemu] status poll timed out under TCG load; retrying...", flush=True)
+            time.sleep(8)
+        else:
+            shot("04-timeout-debug")
+            raise TimeoutError(f"Timed out waiting for {slug} trial confirmation")
+        shot("04-desktop")
+
+        verify_script = f"""
+set -euo pipefail
+lilac-ctl world status
+lilac-ctl world verify {slug}
+XDG_RUNTIME_DIR="/run/user/$(id -u)" /var/lib/lilac/generations/desktop/{slug}/bin/side2ctl status
+python3 - <<'PY'
+import os, socket, time
+def repl(expr, timeout=30):
+    s = socket.create_connection(("127.0.0.1", 4005), timeout=timeout)
+    s.settimeout(timeout)
+    buf = b""
+    while b"GENERIX>" not in buf:
+        buf += s.recv(4096)
+    s.sendall((expr + "\\n").encode())
+    out = b""
+    while b"GENERIX>" not in out:
+        out += s.recv(4096)
+    s.close()
+    return out.decode("utf-8", errors="replace").strip()
+
+assert '"{slug}"' in repl("(generix.world:generation-id)")
+assert ":QUEUED" in repl("(progn (let ((done nil)) (generix.session:register-session-poller :rel-open-epoch (lambda (s) (declare (ignore s)) (unless done (setf done t) (generix.epoch:open-epoch :view :map))))) :QUEUED)")
+state = ""
+for _ in range(35):
+    time.sleep(1)
+    state = repl("(let ((app (car generix.epoch::*apps*))) (when app (list :loading (generix.epoch::loading app) :provider (generix.epoch::data app :provider) :running (generix.epoch::running app) :problem (generix.epoch::problem-p app))))")
+    if ":LOADING NIL" in state and ":PROVIDER :WORLD" in state:
+        break
+print("epoch:", state)
+assert ":PROVIDER :WORLD" in state and ':RUNNING "{slug}"' in state and ":PROBLEM NIL" in state
+
+sock = "/tmp/hung-hostd-test.sock"
+if os.path.exists(sock): os.unlink(sock)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock); srv.listen(4)
+try:
+    res = repl(f'(let ((generix.hostd:*hostd-socket-path* "{{sock}}") (generix.hostd:*hostd-timeout* 0.2)) (multiple-value-list (generix.hostd:hostd-power-status)))')
+    print("timeout:", res)
+    assert ":TRANSPORT-ERROR" in res.upper() and "TIMED OUT" in res.upper()
+    assert '"{slug}"' in repl("(generix.world:generation-id)")
+finally:
+    srv.close()
+    if os.path.exists(sock): os.unlink(sock)
+PY
+body='(:EVAL 7 "(and (find-package :generix.epoch) (find-package :generix.microbench) :worker-ok)" "CL-USER" NIL)'
+wout=$(printf '%06X%s' "${{#body}}" "$body" | /var/lib/lilac/generations/desktop/{slug}/generix-desktop --worker)
+echo "$wout"
+echo "$wout" | grep -Fq '(:READY)' && echo "$wout" | grep -Fq '(:OK 7 ":WORKER-OK"'
+echo "ALL_ARM64_REHEARSAL_PASSED"
+"""
+        rc, out, err = ssh_run(verify_script, timeout=180)
+        print(out, err, flush=True)
+        (ws / "logs/arm64-rehearsal.log").write_text(out + "\n" + err, encoding="utf-8")
+        assert rc == 0 and "ALL_ARM64_REHEARSAL_PASSED" in out
+        time.sleep(2)
+        shot("05-epoch")
+        print(f"PASS ARM64 QEMU rehearsal for {slug} (screenshots in {vm_dir})")
+    finally:
+        if qsock:
+            try:
+                qsock.sendall(b'{"execute":"quit"}\r\n')
+                qsock.close()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=15)
+        except Exception:
+            proc.kill()
+
+
+def cmd_registry_phase(args: argparse.Namespace) -> None:
+    ws = Path(args.dir).resolve()
+    cfg = load_config(ws)
+    spec = write_release_spec(ws, cfg)
+    if args.command == "publish" and not args.confirm_publish:
+        sys.exit(
+            "Refusing to publish without --confirm-publish.\n"
+            "Tip: run `lilac-release fixture` and `lilac-release preflight` first, then wrap "
+            "`lilac-release publish ... --confirm-publish` with `switchyard lease run chungus1 --scope ... --`."
+        )
+    builder = Path(args.lilac_build).resolve() if args.lilac_build else find_lilac_build(ws)
+    cmd = [str(builder), "release", args.command, "--spec", str(spec)]
+    if args.registry:
+        cmd += ["--registry", args.registry]
+    if args.registries_config:
+        cmd += ["--registries-config", str(Path(args.registries_config).resolve())]
+    if args.proof_dir:
+        cmd += ["--proof-dir", str(Path(args.proof_dir).resolve())]
+    if args.sexp:
+        cmd.append("--sexp")
+    run_cmd(cmd, dry_run=args.dry_run)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="lilac-release",
+        description="Coordinated multi-architecture LILAC OS & Generix release tool",
+    )
+    sub = p.add_subparsers(dest="command", required=True)
+
+    pi = sub.add_parser("init", help="Create an isolated release workspace with pinned clean checkouts")
+    pi.add_argument("dir", help="Release workspace directory")
+    pi.add_argument("--id", required=True, help="Desktop generation ID (e.g. gen-013)")
+    pi.add_argument("--host-id", help="x86_64 hardware host ID (e.g. host-013)")
+    pi.add_argument("--no-host", action="store_true", help="Desktop-only release (no x86_64 host)")
+    pi.add_argument("--description", default="LILAC Generix desktop release")
+    pi.add_argument("--host-description", default="LILAC hardware host generation")
+    pi.add_argument("--arches", default="x86_64,aarch64", help="Comma-separated architectures")
+    pi.add_argument("--generix-repo", default=str(DEFAULT_LILAC_ROOT / "generix"))
+    pi.add_argument("--generix-rev", default="HEAD")
+    pi.add_argument("--lilac-os-repo", default=str(DEFAULT_LILAC_OS))
+    pi.add_argument("--lilac-os-rev", default="HEAD")
+    pi.add_argument("--cl-side2-repo", default=str(DEFAULT_LILAC_ROOT / "cl-side2"))
+    pi.add_argument("--cl-side2-rev", default="HEAD")
+    pi.add_argument("--handbook-repo", default=str(DEFAULT_LILAC_ROOT / "generix-handbook"))
+    pi.add_argument("--handbook-rev", default="HEAD")
+    pi.add_argument("--side2d-x86", default=str(DEFAULT_LILAC_ROOT / "side2d/dist/side2d"))
+    pi.add_argument("--side2d-arm64")
+    pi.add_argument("--sameboy-x86", default=str(Path.home() / "Repos/SameBoy"))
+    pi.add_argument("--sameboy-arm64", default=str(DEFAULT_LILAC_ROOT / "reform-1219-release/src/SameBoy"))
+    pi.add_argument("--arm-sysroot", default=str(DEFAULT_LILAC_ROOT / "reform-1219-release/scratch/arm-sysroot"))
+    pi.add_argument("--arm-cc", default=str(DEFAULT_LILAC_ROOT / "reform-1219-release/scratch/arm-cc"))
+    pi.add_argument("--arm-cxx", default=str(DEFAULT_LILAC_ROOT / "reform-1219-release/scratch/arm-c++"))
+    pi.add_argument("--arm-builder-image", default="localhost/lilac-arm64-builder:latest")
+    pi.add_argument("--arm-glibc", default="2.43")
+    pi.add_argument("--arm-wlroots", default="0.20")
+    pi.add_argument("--preserve-default", action="append",
+                    help="Preserve channel default arch:slot:id (e.g. x86_64:desktop:gen-004)")
+    pi.add_argument("--force", action="store_true")
+    pi.add_argument("--dry-run", action="store_true")
+    pi.set_defaults(func=cmd_init)
+
+    pb = sub.add_parser("build", help="Build desktop and host bundles under memory-safe guards")
+    pb.add_argument("dir")
+    pb.add_argument("--arch", default="all", choices=("all", "x86_64", "aarch64"))
+    pb.add_argument("--no-host", action="store_true")
+    pb.add_argument("--mem-max", default="4G")
+    pb.add_argument("--no-guard", action="store_true")
+    pb.add_argument("--dry-run", action="store_true")
+    pb.set_defaults(func=cmd_build)
+
+    pa = sub.add_parser("audit", help="Audit checksums, hygiene, pinned source bytes, ELF arches and manifests")
+    pa.add_argument("dir")
+    pa.add_argument("--arch", default="all", choices=("all", "x86_64", "aarch64"))
+    pa.set_defaults(func=cmd_audit)
+
+    pw = sub.add_parser("verify-workers", help="Exercise 5-field --worker protocol and stalled-hostd timeout resilience")
+    pw.add_argument("dir")
+    pw.add_argument("--arch", default="all", choices=("all", "x86_64", "aarch64"))
+    pw.set_defaults(func=cmd_verify_workers)
+
+    pr = sub.add_parser("rehearse-arm64", help="Rehearse ARM64 desktop in disposable QEMU on a Reform base image")
+    pr.add_argument("dir")
+    pr.add_argument("--base-img", required=True)
+    pr.add_argument("--kernel", required=True)
+    pr.add_argument("--initrd", required=True)
+    pr.add_argument("--guest-mem", type=int, default=2048)
+    pr.add_argument("--tb-size", type=int, default=128, help="TCG translation buffer size in MiB (0 for default)")
+    pr.add_argument("--mem-max", default="4G")
+    pr.add_argument("--no-guard", action="store_true")
+    pr.add_argument("--dry-run", action="store_true")
+    pr.add_argument("--inner", action="store_true", help=argparse.SUPPRESS)
+    pr.set_defaults(func=cmd_rehearse_arm64)
+
+    for phase, help_txt in (
+        ("fixture", "Run offline throwaway-key signed registry round trip via lilac-build release"),
+        ("preflight", "Check Herbarium defaults, free IDs, and local candidates (read-only)"),
+        ("publish", "Publish verified candidates to Herbarium (--no-latest) and save proofs"),
+        ("verify", "Re-verify published Herbarium entries and re-downloaded proofs (read-only)"),
+    ):
+        px = sub.add_parser(phase, help=help_txt)
+        px.add_argument("dir")
+        px.add_argument("--registry", default="herbarium")
+        px.add_argument("--registries-config")
+        px.add_argument("--proof-dir")
+        px.add_argument("--lilac-build")
+        px.add_argument("--sexp", action="store_true")
+        px.add_argument("--dry-run", action="store_true")
+        if phase == "publish":
+            px.add_argument("--confirm-publish", action="store_true",
+                            help="Explicitly confirm publishing to the shared registry")
+        px.set_defaults(func=cmd_registry_phase)
+
+    return p
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

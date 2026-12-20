@@ -115,7 +115,8 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
   (format stream "  desktop [options]              Build, install, or push a :desktop generation bundle~%")
   (format stream "  host host-ID OUTPUT.tar.zst    Pack hardware userspace from a built checkout~%")
   (format stream "  host-baseline ROOT             Record stock files in a staged hardware image~%")
-  (format stream "  publish <bundle.tar.zst> ...   Sign and publish an existing generation bundle archive~%~%")
+  (format stream "  publish <bundle.tar.zst> ...   Sign and publish an existing generation bundle archive~%")
+  (format stream "  release <mode> --spec FILE ... Coordinated multi-arch fixture, preflight, publish or verify~%~%")
   (format stream "Desktop options:~%")
   (format stream "  --plan                         Validate inputs and print build plan without writing artifacts~%")
   (format stream "  --output PATH                  Write portable .tar.zst generation bundle to PATH~%")
@@ -147,8 +148,55 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
   (format stream "  lilac-build publish <bundle.tar.zst> --push REGISTRY|URL --id ID~%")
   (format stream "              [--slot desktop] [--arch x86_64] [--channel CH] [--signing-key KEY]~%")
   (format stream "              [--description TEXT] [--abi-glibc VER] [--abi-wlroots VER]~%")
-  (format stream "              [--no-abi-requires] [--no-latest] [--registries-config PATH] [--sexp]~%")
+  (format stream "              [--no-abi-requires] [--no-latest] [--registries-config PATH] [--sexp]~%~%")
+  (format stream "Release options:~%")
+  (format stream "  lilac-build release <fixture|preflight|publish|verify> --spec FILE~%")
+  (format stream "              [--registry NAME] [--registries-config PATH] [--proof-dir DIR]~%")
+  (format stream "              [--signing-key KEY] [--sexp]~%")
   (finish-output stream))
+
+(defun %build-parse-release-args (tail)
+  (when (null tail)
+    (return-from %build-parse-release-args
+      (list :mode :error :error "release requires a phase: fixture, preflight, publish or verify")))
+  (let* ((phase-str (pop tail))
+         (phase (cond
+                  ((string= phase-str "fixture") :fixture)
+                  ((string= phase-str "preflight") :preflight)
+                  ((string= phase-str "publish") :publish)
+                  ((string= phase-str "verify") :verify)
+                  ((or (string= phase-str "-h") (string= phase-str "--help"))
+                   (return-from %build-parse-release-args (list :mode :help)))
+                  (t (return-from %build-parse-release-args
+                       (list :mode :error :error
+                             (format nil "Unknown release phase ~S (expected fixture, preflight, publish or verify)"
+                                     phase-str))))))
+         (spec nil) (registry "herbarium") (reg-cfg nil) (proof-dir nil)
+         (signing-key nil) (sexp nil))
+    (flet ((need-val (flag)
+             (unless tail
+               (return-from %build-parse-release-args
+                 (list :mode :error :error (format nil "Missing argument after ~A" flag))))
+             (pop tail)))
+      (loop while tail do
+        (let ((tok (pop tail)))
+          (cond
+            ((or (string= tok "-h") (string= tok "--help"))
+             (return-from %build-parse-release-args (list :mode :help)))
+            ((string= tok "--spec") (setf spec (need-val tok)))
+            ((string= tok "--registry") (setf registry (need-val tok)))
+            ((string= tok "--registries-config") (setf reg-cfg (need-val tok)))
+            ((string= tok "--proof-dir") (setf proof-dir (need-val tok)))
+            ((string= tok "--signing-key") (setf signing-key (need-val tok)))
+            ((string= tok "--sexp") (setf sexp t))
+            (t (return-from %build-parse-release-args
+                 (list :mode :error :error (format nil "Unknown release option ~S" tok))))))))
+    (unless spec
+      (return-from %build-parse-release-args
+        (list :mode :error :error "release requires --spec <release-spec.sexp>")))
+    (list :mode :release :phase phase :spec spec :registry registry
+          :registries-config reg-cfg :proof-dir proof-dir
+          :signing-key signing-key :sexp sexp)))
 
 (defun %build-parse-publish-args (tail)
   (let ((bundle-path nil)
@@ -249,9 +297,11 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
        (return-from parse-build-cli-args (list :mode :host-baseline :root (second argv))))
       ((string= first-arg "publish")
        (return-from parse-build-cli-args (%build-parse-publish-args (rest argv))))
+      ((string= first-arg "release")
+       (return-from parse-build-cli-args (%build-parse-release-args (rest argv))))
       ((string/= first-arg "desktop")
        (return-from parse-build-cli-args
-         (list :mode :error :error (format nil "Unknown subcommand ~S (expected desktop, host, host-baseline or publish)" first-arg))))))
+         (list :mode :error :error (format nil "Unknown subcommand ~S (expected desktop, host, host-baseline, publish or release)" first-arg))))))
   (let ((plan-only nil)
         (install-p nil)
         (activate-p nil)
@@ -382,6 +432,29 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
                    (%host-write-stock root (%host-manifest "host-image" (%host-file-digests root)))))
              (sb-ext:exit :code 0))
          (error (e) (format *error-output* "Host build failed. ~A~%" e) (sb-ext:exit :code 1))))
+      (:release
+       (handler-case
+           (let* ((signing-key (or (getf opts :signing-key)
+                                   (let ((env (sb-ext:posix-getenv "LILAC_REGISTRY_SIGNING_KEY")))
+                                     (when (and env (plusp (length env))) env))))
+                  (res (run-coordinated-release
+                        (getf opts :phase)
+                        (getf opts :spec)
+                        :registry (getf opts :registry)
+                        :registries-config (getf opts :registries-config)
+                        :proof-dir (getf opts :proof-dir)
+                        :signing-key signing-key
+                        :stream *standard-output*
+                        :sexp sexp)))
+             (when sexp (%build-print-sexp res *standard-output*))
+             (finish-output *standard-output*)
+             (sb-ext:exit :code 0))
+         (error (c)
+           (if sexp
+               (%build-print-sexp (list :ok nil :error (princ-to-string c)) *error-output*)
+               (format *error-output* "lilac-build release: ~A~%" c))
+           (finish-output *error-output*)
+           (sb-ext:exit :code 1))))
       (:publish
        (handler-case
            (let* ((arch (if (getf opts :arch)

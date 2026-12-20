@@ -1,0 +1,150 @@
+;;;; Unit tests for coordinated multi-arch release validation and fixture round trip.
+(in-package #:cl-lblm)
+
+(defvar *release-test-count* 0)
+
+(defmacro check-release (label &body body)
+  `(progn
+     (assert (progn ,@body) () "Failed release test: ~A" ,label)
+     (incf *release-test-count*)
+     (format t "PASS ~A~%" ,label)))
+
+(defmacro release-rejected (&body body)
+  `(handler-case (progn ,@body nil)
+     (error (e) (princ-to-string e))))
+
+;; 1. CLI argument parsing
+(check-release "parse-build-cli-args parses release phases and options"
+  (let ((opts (parse-build-cli-args
+               '("release" "fixture" "--spec" "/tmp/r.sexp" "--proof-dir" "/tmp/p" "--sexp"))))
+    (and (eq :release (getf opts :mode))
+         (eq :fixture (getf opts :phase))
+         (equal "/tmp/r.sexp" (getf opts :spec))
+         (equal "/tmp/p" (getf opts :proof-dir))
+         (eq t (getf opts :sexp)))))
+
+(check-release "parse-build-cli-args rejects missing spec and unknown phase"
+  (and (eq :error (getf (parse-build-cli-args '("release")) :mode))
+       (eq :error (getf (parse-build-cli-args '("release" "bogus" "--spec" "a")) :mode))
+       (eq :error (getf (parse-build-cli-args '("release" "preflight")) :mode))))
+
+;; 2. End-to-end synthetic multi-arch (x86_64 desktop + aarch64 desktop + x86_64 host) fixture round trip
+(let* ((tmp (%reg-make-temp-dir "lilac-rel-test"))
+       (out-x86 (format nil "~A/out/x86_64" tmp))
+       (out-arm (format nil "~A/out/aarch64" tmp))
+       (host-arch (detect-host-arch))
+       (other-arch (if (eq host-arch :x86_64) :aarch64 :x86_64))
+       (host-dir (if (eq host-arch :x86_64) out-x86 out-arm))
+       (other-dir (if (eq host-arch :x86_64) out-arm out-x86)))
+  (unwind-protect
+       (flet ((make-desktop-bundle (dir arch id &key (dirty nil) (sha "1111111"))
+                (let* ((stage (%reg-make-temp-dir "desk-stage"))
+                       (tree (format nil "~A/~A" stage id))
+                       (bundle (format nil "~A/~A.tar.zst" dir id)))
+                  (unwind-protect
+                       (progn
+                         (%build-ensure-dir tree #o755)
+                         (%reg-write-file-atomic (format nil "~A/generix-desktop" tree) "stub" :mode #o755)
+                         (%btrfs-write-sexp-atomic
+                          (format nil "~A/bundle-manifest.sexp" tree)
+                          (list :format 1 :slot :desktop :id id :executable "generix-desktop"
+                                :arch arch :description "Synthetic desktop"
+                                :git-revs (list :generix (list :sha sha :branch "HEAD" :dirty-p dirty)
+                                                :cl-side2 (list :sha "2222222" :branch "HEAD" :dirty-p nil)
+                                                :lilac-os (list :sha "3333333" :branch "HEAD" :dirty-p nil))))
+                         (%build-ensure-dir dir #o755)
+                         (%build-pack-tar-zst stage id bundle)
+                         (let ((sum (compute-file-sha256 bundle)))
+                           (values bundle sum)))
+                    (%reg-remove-tree stage))))
+              (make-host-bundle (dir id)
+                (let* ((stage (%reg-make-temp-dir "host-stage"))
+                       (tree (format nil "~A/~A" stage id))
+                       (bundle (format nil "~A/~A.tar.zst" dir id)))
+                  (unwind-protect
+                       (progn
+                         (%build-ensure-dir tree #o755)
+                         (loop for (file kind) in *host-files*
+                               do (%reg-write-file-atomic
+                                   (format nil "~A/~A" tree (%host-leaf file))
+                                   (format nil "payload-~A" (%host-leaf file))
+                                   :mode (%host-mode kind)))
+                         (%btrfs-write-sexp-atomic
+                          (format nil "~A/bundle-manifest.sexp" tree)
+                          (%host-manifest id (%host-file-digests tree :flat t)))
+                         (%build-ensure-dir dir #o755)
+                         (%build-pack-tar-zst stage id bundle)
+                         (values bundle (compute-file-sha256 bundle)))
+                    (%reg-remove-tree stage)))))
+         (multiple-value-bind (d1-path d1-sum) (make-desktop-bundle host-dir host-arch "gen-099")
+           (declare (ignore d1-path))
+           (multiple-value-bind (d2-path d2-sum) (make-desktop-bundle other-dir other-arch "gen-099")
+             (declare (ignore d2-path))
+             (multiple-value-bind (h1-path h1-sum) (make-host-bundle host-dir "host-099")
+               (declare (ignore h1-path))
+               (%reg-write-file-atomic
+                (format nil "~A/SHA256SUMS" host-dir)
+                (format nil "~A  gen-099.tar.zst~%~A  host-099.tar.zst~%" d1-sum h1-sum))
+               (%reg-write-file-atomic
+                (format nil "~A/SHA256SUMS" other-dir)
+                (format nil "~A  gen-099.tar.zst~%" d2-sum))
+               (let ((spec-path (format nil "~A/release-spec.sexp" tmp)))
+                 (%btrfs-write-sexp-atomic
+                  spec-path
+                  (list :format 1
+                        :desktop-id "gen-099"
+                        :host-id "host-099"
+                        :description "Synthetic coordinated release"
+                        :host-description "Synthetic hardware host"
+                        :expected-git '(("generix" "1111111") ("cl-side2" "2222222") ("lilac-os" "3333333"))
+                        :preserve-defaults (list (list host-arch :desktop "gen-004")
+                                                 (list other-arch :desktop "gen-001"))
+                        :targets
+                        (list (list :arch host-arch :slot :desktop
+                                    :bundle (format nil "out/~(~A~)/gen-099.tar.zst" host-arch)
+                                    :sums (format nil "out/~(~A~)/SHA256SUMS" host-arch)
+                                    :abi '(:glibc-min "2.40" :wlroots "0.20"))
+                              (list :arch other-arch :slot :desktop
+                                    :bundle (format nil "out/~(~A~)/gen-099.tar.zst" other-arch)
+                                    :sums (format nil "out/~(~A~)/SHA256SUMS" other-arch)
+                                    :abi '(:glibc-min "2.43" :wlroots "0.20"))
+                              (list :arch host-arch :slot :host
+                                    :bundle (format nil "out/~(~A~)/host-099.tar.zst" host-arch)
+                                    :sums (format nil "out/~(~A~)/SHA256SUMS" host-arch)
+                                    :abi '(:glibc-min "2.40" :wlroots "0.20")))))
+                 (let ((res (run-coordinated-release :fixture spec-path
+                                                     :proof-dir (format nil "~A/proof" tmp)
+                                                     :stream (make-broadcast-stream))))
+                   (check-release "Fixture round trip publishes, verifies pairing and preserves defaults"
+                     (and (eq t (getf res :ok))
+                          (= 3 (length (getf res :targets)))
+                          (%build-file-p (format nil "~A/proof/~(~A~)/gen-099/gen-099.tar.zst" tmp host-arch))
+                          (%build-file-p (format nil "~A/proof/~(~A~)/host-099/index.sexp.sig" tmp host-arch))
+                          (%build-file-p (format nil "~A/proof/~(~A~)/gen-099/gen-099.tar.zst" tmp other-arch)))))
+                 ;; Reject wrong expected-git pin
+                 (let ((bad-pin (format nil "~A/bad-pin.sexp" tmp)))
+                   (%btrfs-write-sexp-atomic
+                    bad-pin
+                    (list :format 1 :desktop-id "gen-099"
+                          :expected-git '(("generix" "deadbee"))
+                          :targets (list (list :arch host-arch :slot :desktop
+                                               :bundle (format nil "out/~(~A~)/gen-099.tar.zst" host-arch)
+                                               :abi '(:glibc-min "2.40" :wlroots "0.20")))))
+                   (check-release "Rejects candidate with mismatched pinned git SHA"
+                     (search "expected" (release-rejected (run-coordinated-release :fixture bad-pin)))))
+                 ;; Reject dirty desktop source
+                 (multiple-value-bind (dirty-path dirty-sum)
+                     (make-desktop-bundle (format nil "~A/dirty" tmp) host-arch "gen-098" :dirty t)
+                   (declare (ignore dirty-path dirty-sum))
+                   (let ((dirty-spec (format nil "~A/dirty-spec.sexp" tmp)))
+                     (%btrfs-write-sexp-atomic
+                      dirty-spec
+                      (list :format 1 :desktop-id "gen-098"
+                            :targets (list (list :arch host-arch :slot :desktop
+                                                 :bundle "dirty/gen-098.tar.zst"
+                                                 :abi '(:glibc-min "2.40" :wlroots "0.20")))))
+                     (check-release "Rejects desktop built from dirty sources"
+                       (search "dirty" (release-rejected (run-coordinated-release :fixture dirty-spec)))))))))))
+    (%reg-remove-tree tmp)))
+
+(format t "~D coordinated release checks passed~%" *release-test-count*)
