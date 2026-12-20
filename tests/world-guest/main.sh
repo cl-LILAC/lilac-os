@@ -53,7 +53,7 @@ home=/home/lilac
 personal="$desktop/~users/1000"
 export HOME=/root
 # Do not evaluate personal startup files that may be present on the live medium.
-if [[ $1 == save || $1 == pair ]]; then
+if [[ $1 == save || $1 == pair || $1 == host-stage ]]; then
     if [[ -d $home ]]; then mv "$home" /home/unused-live-home; fi
     install -d -m700 -o lilac -g "$(id -g lilac)" "$home"
 fi
@@ -73,6 +73,7 @@ hostd() {
  :working-dir "$seed" :compositor-env ("WLR_BACKENDS=headless" "WLR_RENDERER=pixman"
  "WLR_HEADLESS_OUTPUTS=1" "WLR_LIBINPUT_NO_DEVICES=1" "XDG_SESSION_TYPE=wayland"))
 EOF
+    if [[ ${2:-} == config-only ]]; then return; fi
     lilac-hostd --serve --no-auto-dhcp --session-config /run/lilac/vm-session.sexp >>/run/world-hostd.log 2>&1 &
     daemon=$!
     for i in {1..100}; do
@@ -121,7 +122,11 @@ probe() {
     fi
     echo "PASS $2"
 }
-if [[ $1 == save ]]; then
+if [[ $1 == host-* ]]; then
+    source "$fixtures/host.sh"
+    if [[ $1 != host-stage ]]; then host_boot "$1"; exit 0; fi
+fi
+if [[ $1 == save || $1 == host-stage ]]; then
     # Fixture registry with a distinct ID alongside the live media's seed.
     # Only trust a throwaway Ed25519 key generated inside this offline guest.
     signing=()
@@ -156,6 +161,7 @@ if [[ $1 == save ]]; then
     tar --zstd -C /tmp/publish -cf /tmp/parent.tar.zst gen-010
     user lilac-build publish /tmp/parent.tar.zst --push fixture --id gen-010 --slot desktop \
         --channel desktop/x86_64 --arch x86_64 "${signing[@]}"
+    if [[ $1 == host-stage ]]; then host_stage; exit 0; fi
     hostd autologin
     await_known_good gen-001
     world verify gen-001

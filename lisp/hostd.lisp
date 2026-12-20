@@ -39,6 +39,8 @@
    (power-policy-path :initarg :power-policy-path :reader %power-policy-path :initform nil)
    (power-policy :accessor %power-policy :initform (copy-list *default-power-policy*))
    (inhibitors :accessor %inhibitors :initform nil)
+   (host-check :initform :initial :accessor %host-check)
+   (host-message :initform nil :accessor %host-message)
    (epoch-requests :initform nil :accessor %epoch-requests)
    (ticket-store       :initarg :ticket-store       :reader   hostd-server-ticket-store
                        :initform (make-auth-ticket-store))
@@ -1553,6 +1555,7 @@ LILAC_NOTIFY_FD readiness."
   "Perform one non-blocking accept/read/dispatch pass on SRV and reap exited session children."
   (%poll-hostd-clients srv)
   (when (%epoch-requests srv) (%epoch-tick srv))
+  (when (%host-check srv) (%host-health-tick srv))
   (let ((sp (find-host-provider srv :session)))
     (when (typep sp 'session-provider)
       (ignore-errors (provider-reap-sessions sp)))))

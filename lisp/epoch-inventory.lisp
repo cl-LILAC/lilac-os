@@ -146,7 +146,7 @@
          (ops (loop for op in (append '(:slot-activate :slot-rollback :slot-confirm)
                                      (when (getf state :running)
                                        '(:os-create :os-activate :os-rollback :os-confirm :os-delete
-                                         :replica-export :replica-import :replica-prepare)))
+                                         :host-stage :replica-export :replica-import :replica-prepare)))
                     when (%epoch-allowed srv peer op t) collect op))
          (reason
            (cond ((or (null ops) (not (%epoch-allowed srv peer :epoch-request)))
@@ -170,5 +170,5 @@
     (list :status status :forks (%epoch-forks status uid)
           :snapshots (%epoch-snapshot-rows snapshot status) :os-state state
           :volumes (remove "/" mounts :test #'equal :key (lambda (vol) (getf vol :mount)))
-          :approval approval
+          :host-update (%host-message srv) :approval approval
           :replication (%replica-inventory mounts approval uid))))

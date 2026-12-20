@@ -1677,6 +1677,7 @@ Returns a plist describing global socket/format options and the parsed command."
   (format stream "  world fork [--id BASE] | discard [--id BASE] --yes~%")
   (format stream "  world save [--base BASE] [--id ID] [--description TEXT]~%")
   (format stream "  world trial ID | confirm | rollback [ID]~%")
+  (format stream "  world fetch-host host-ID --registry NAME --sha256 DIGEST~%")
   (format stream "  world pull [--id ID] [--sha256 DIGEST] [--channel CH] [--registry NAME] [--registries-config FILE]~%")
   (format stream "  world publish ID --channel CH [--no-latest] [--registry NAME] [--registries-config FILE] [--signing-key FILE]~%")
   (format stream "  gen install <slot> <bundle.tar.zst> [--id ID] [--activate] [--no-trial]~%")
@@ -2571,13 +2572,14 @@ output to STREAM. Returns (values structured-result exit-code)."
             (let ((provider (resolve-registry-provider
                              (getf parsed-opts :registry)
                              :config-path (getf parsed-opts :registries-config))))
-              (multiple-value-bind (entries)
+              (multiple-value-bind (entries signature index)
                   (list-remote-generations
                    provider
                    :slot (getf parsed-opts :slot)
                    :arch (getf parsed-opts :arch)
                    :channel (getf parsed-opts :channel)
                    :require-signature (getf parsed-opts :require-signature))
+                (when signature (%attach-host-releases entries index))
                 (emit entries (lambda () (%ctl-print-remote-generations-table entries stream))))))
            (:pull
             (let* ((slot (getf parsed-opts :slot))

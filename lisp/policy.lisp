@@ -32,7 +32,7 @@
      :action :allow)
     (:match (:group "wheel")
      :ops (:net-up :net-down :net-dhcp :net-set-dns
-           :replica-export :replica-import :replica-prepare :slot-activate :slot-confirm :slot-rollback :os-create :os-delete :os-activate :os-confirm :os-rollback :os-prune
+           :host-stage :replica-export :replica-import :replica-prepare :slot-activate :slot-confirm :slot-rollback :os-create :os-delete :os-activate :os-confirm :os-rollback :os-prune
            :gen-install
            :power-suspend :power-set-policy :power-event
            :exec-privileged :service-control :system-power)

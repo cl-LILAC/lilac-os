@@ -28,6 +28,9 @@ untracked, refer to a missing restore point or have a different restore
 identity. A matching link records the sealed base of the running root.
 Later changes to the writable boot clone require a new capture.
 
+See [Host and desktop releases](host-releases.md) to update the hardware
+host and desktop together or independently from Herbarium.
+
 ## Install the host support
 
 Build the matching LILAC OS executables with `make build-bins`. New images

@@ -85,6 +85,7 @@ Ignore numeric ownership, timestamps and the host-generated generation.sexp."
       (list :origin (if system-keys :verified :user-verified)
             :registry name :channel channel :id id :slot (getf ch :slot)
             :arch (getf ch :arch) :abi-requires (getf entry :abi-requires)
+            :desktop (when (eq (getf ch :slot) :host) (%host-recommendation entry))
             :world (%reg-entry-world entry)))))
 
 (defun verify-world-bundle (path proof)

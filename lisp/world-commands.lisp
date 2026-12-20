@@ -12,6 +12,7 @@
     (:trial 1 1)
     (:confirm 0 0)
     (:rollback 0 1)
+    (:fetch-host 1 1 :registry :sha256)
     (:pull 0 0 :registry :registries-config :channel :id :sha256)
     (:publish 1 1 :registry :registries-config :channel :signing-key :no-latest)))
 
@@ -67,6 +68,7 @@
         (:epoch (desktop-world-epoch backend :id id))
         ((:trial :rollback :confirm :discard)
          (change-desktop-world backend sub :id id :confirm (getf options :yes)))
+        (:fetch-host (%fetch-host (getf options :registry) id (getf options :sha256)))
         (:pull (pull-desktop-world backend (provider) :id id :channel (getf options :channel)
                                    :expected-sha256 (getf options :sha256)))
         (:publish (publish-desktop-world backend (provider) id (getf options :channel)
@@ -86,6 +88,7 @@
      (dolist (vol (getf result :volumes))
        (format stream "Volume ~A  ~A  ~A~%" (getf vol :mount) (getf vol :type) (or (getf vol :subvol) ""))))
     (:fork (format stream "~A~%" (getf result :path)))
+    (:fetch-host (format stream "Verified ~A in ~A~%" (getf result :id) (getf result :bundle-path)))
     ((:pull :save) (format stream "~A~%" (getf result :id)))
     (:publish (format stream "Published ~A to ~A/~A (~A)~%"
                       (getf result :id) (getf result :registry) (getf result :channel)

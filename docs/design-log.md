@@ -160,6 +160,22 @@ names the OS lineage when known. An OS switch remains an explicit operation
 because it affects the whole machine. Home survives either rollback.
 See [Save World](save-world.md) for the operator workflow.
 
+### ADR-015 — Signed host releases on local Btrfs pairs
+
+Herbarium signs the hardware host archive and its recommended desktop pin
+in the existing v1 index. The administrative authority stays on the receiver.
+Only the managed compositor can request VT12 approval, and the receiver
+verifies the host against system keys and its fixed path list. A local
+snapshot preserves machine configuration and the previous boot root. Stock
+drift stops installation for review. Kernel and package changes retain
+their separate recovery paths.
+
+A one-boot host trial carries a one-use health check request, bound to the
+restore identity, account and original login. Only a stable login with
+healthy core services promotes the host. Then hostd can schedule the approved
+personal desktop trial. The two ledgers have separate rollback boundaries.
+See [Host releases](host-releases.md) for publication, migration and recovery.
+
 ## Active Proposals & Open Design Topics
 
 - **Installation Wizard:** Disk partitioning, `btrfs` subvolume layout (`@root`, `@home`, `@var-log`, `@lilac-generations`), ESP setup, user creation, initial hardware/GPU profile, and network bootstrap. (Come back once `btrfs` image boot + `lilac-hostd` + networking are proven in QEMU.)

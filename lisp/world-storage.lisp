@@ -147,9 +147,9 @@ a nested subvolume has already been chowned for its eventual user."
       (unless (equal stamp (%world-file-stamp fd))
         (%generation-error "Delivery changed while copying ~A" source)))))
 
-(defun %world-stage-delivery (source dir proof uid)
+(defun %world-stage-delivery (source dir proof uid &optional (limit (* 2 1024 1024 1024)))
   (let ((path (format nil "~A/bundle.tar.zst" dir)))
-    (%world-copy-delivery source path uid (* 2 1024 1024 1024))
+    (%world-copy-delivery source path uid limit)
     (when (eq (getf proof :type) :registry)
       (loop for suffix in '(".index.sexp" ".index.sexp.sig")
             for limit in (list (* 8 1024 1024) 8192)

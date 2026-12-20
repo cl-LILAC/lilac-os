@@ -1114,6 +1114,7 @@ Returns (VALUES form T) if PATH exists, or (VALUES NIL NIL) if missing."
                   :trial-boot-attempts (or (getf raw :trial-boot-attempts) 0)
                   :max-trial-boots (or (getf raw :max-trial-boots) 2)
                   :unhealthy (copy-list (getf raw :unhealthy))
+                  :host-trial (getf raw :host-trial)
                   :last-rollback (getf raw :last-rollback)))))))
 
 (defun %btrfs-read-descriptor (provider id)
@@ -1209,6 +1210,9 @@ Returns (VALUES form T) if PATH exists, or (VALUES NIL NIL) if missing."
 
 (defmethod provider-create-snapshot ((provider btrfs-snapshot-provider) id
                                      &key description source-subvol pinned)
+  (%btrfs-create-pair provider id description source-subvol pinned))
+
+(defun %btrfs-create-pair (provider id description source-subvol pinned &optional prepare)
   (unless (%valid-snapshot-id-p id)
     (error "Invalid OS snapshot id ~S (must match [A-Za-z0-9._-]+, max 64, no '..' or '/')" id))
   (unless (typep description '(or null string))
@@ -1247,8 +1251,17 @@ Returns (VALUES form T) if PATH exists, or (VALUES NIL NIL) if missing."
          ;; acquires logs, package updates and configuration changes.
          (unwind-protect
               (progn
-                (%btrfs-subvolume bin "snapshot" "-r" from point)
-                (push point created)
+                (if prepare
+                    (progn
+                      ;; Populate only a private snapshot, then seal it before
+                      ;; creating the separate writable boot clone.
+                      (%btrfs-subvolume bin "snapshot" from point)
+                      (push point created)
+                      (funcall prepare point)
+                      (%world-btrfs "property" "set" "-ts" point "ro" "true"))
+                    (progn
+                      (%btrfs-subvolume bin "snapshot" "-r" from point)
+                      (push point created)))
                 (%btrfs-subvolume bin "snapshot" point clone)
                 (push clone created)
                 (%btrfs-write-sexp-atomic path desc)
@@ -1259,6 +1272,9 @@ Returns (VALUES form T) if PATH exists, or (VALUES NIL NIL) if missing."
 
 (defmethod provider-activate-snapshot ((provider btrfs-snapshot-provider) id
                                        &key (trial t) (max-trial-boots 2))
+  (%btrfs-activate provider id trial max-trial-boots))
+
+(defun %btrfs-activate (provider id trial max-trial-boots &optional host-trial)
   (unless (%valid-snapshot-id-p id)
     (error "Invalid OS snapshot id ~S" id))
   (let ((desc (%btrfs-read-descriptor provider id)))
@@ -1275,6 +1291,7 @@ Returns (VALUES form T) if PATH exists, or (VALUES NIL NIL) if missing."
                             :max-trial-boots (if trial max-boots (or (getf state :max-trial-boots) 2))
                             :unhealthy unhealthy
                             :last-rollback (getf state :last-rollback))))
+      (when host-trial (setf (getf new-state :host-trial) host-trial))
       (%btrfs-write-sexp-atomic (%btrfs-state-path provider) new-state)
       (%btrfs-hydrate-snapshot id desc new-state))))
 

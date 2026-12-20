@@ -281,3 +281,23 @@ Reporting a match never selects another root or changes the user's home."
       (unless (equal digest (getf receipt :sha256))
         (%reg-error :verify "Published digest differs from the local generation"))
       result)))
+
+(defun %fetch-host (registry id sha)
+  "Cache a signed hardware release as the caller. No authority to select or install."
+  (unless (and (%reg-hex64-p sha) (%world-system-keys registry))
+    (%reg-error :verify "Select a pinned release from a system registry"))
+  (let* ((provider (resolve-registry-provider registry :config-path *default-registries-config-path*))
+         (plan (plan-generation-pull provider :channel (default-registry-channel :host)
+                                     :gen-id (%host-id id) :include-receipt t)))
+    (unless (and (eq (getf plan :slot) :host) (equal sha (getf plan :sha256))
+                 (<= 1 (getf plan :size-bytes) (* 256 1024 1024)))
+      (%reg-error :verify "Invalid or changed host release"))
+    (%call-with-world-staging
+     (lambda (dir)
+       (let ((dest (format nil "~A/host.tar.zst" dir))
+             (cache (%world-data-path (format nil "bundles/host-~A.tar.zst" sha))))
+         (fetch-verified-generation-bundle provider plan dest)
+         (let ((proof (%write-world-receipt dest plan)))
+           (dolist (suffix '(".index.sexp" ".index.sexp.sig" ""))
+             (sb-posix:rename (concatenate 'string dest suffix) (concatenate 'string cache suffix)))
+           (list :id id :bundle-path cache :proof proof)))))))

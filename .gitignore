@@ -75,3 +75,4 @@ image/desktop/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/*
 !image/desktop/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generation.sexp
 image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/*
 !image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001/generation.sexp
+image/hardware/mkosi.extra/usr/local/share/lilac/stock/

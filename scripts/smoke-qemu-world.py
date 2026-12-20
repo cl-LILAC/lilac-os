@@ -43,7 +43,7 @@ def boot_files(image, tmp):
     return kernel, initrd
 
 
-def payload(tmp, init_dir, bundle, herbarium=None, age=None, pin=None):
+def payload(tmp, init_dir, bundle, herbarium=None, age=None, pin=None, host=None):
     src = tmp / "fixtures"
     shutil.copytree(FIXTURES, src)
     shutil.copy2(ROOT / "tests/test-world-storage.lisp", src)
@@ -60,6 +60,9 @@ def payload(tmp, init_dir, bundle, herbarium=None, age=None, pin=None):
     shutil.copy2(extra / "etc/lilac/policy.sexp", src)
     shutil.copy2(extra / "var/lib/lilac/generations/desktop/gen-001/generation.sexp", src)
     shutil.copy2(bundle, src / "gen-001.tar.zst")
+    if host:
+        shutil.copyfile(host, src / "host.tar.zst")
+        (src / "host.tar.zst").chmod(0o644)
     if herbarium:
         shutil.copy2(herbarium, src / "herbariumd")
     disk = tmp / "payload.raw"
@@ -165,12 +168,15 @@ def main():
     parser.add_argument("--lilac-init", type=Path, default=ROOT.parent / "lilac-init")
     parser.add_argument("--herbarium", type=Path,
                         help="Also exercise the real registry server on guest loopback")
+    parser.add_argument("--host-release", type=Path, help="Rehearse a host-smoke archive with the seeded desktop")
     parser.add_argument("--epoch", action="store_true",
                         help="Also exercise two installations, private replication and VT approval")
     parser.add_argument("--age-dir", type=Path,
                         help="Inject test age and age-keygen into older live media")
     parser.add_argument("--timeout", type=int, default=360, help="seconds per boot")
     args = parser.parse_args()
+    if args.host_release and (args.epoch or not args.herbarium):
+        parser.error("--host-release needs --herbarium and runs separately from --epoch")
     if args.epoch and not args.herbarium:
         parser.error("--epoch needs --herbarium for the signed publication test")
     live = args.image.resolve(strict=True)
@@ -182,9 +188,24 @@ def main():
         with target.open("xb") as out:
             out.truncate((28 if args.epoch else 12) * 1024**3)
         boot = boot_files(live, tmp)
-        pin = secrets.token_hex(7) if args.epoch else None
-        data = payload(tmp, args.lilac_init, BUILD / "gen-001.tar.zst", args.herbarium, args.age_dir, pin)
+        pin = secrets.token_hex(7) if args.epoch or args.host_release else None
+        data = payload(tmp, args.lilac_init, BUILD / "gen-001.tar.zst", args.herbarium, args.age_dir, pin, args.host_release)
         exchange = None
+        if args.host_release:
+            exchange = tmp / "exchange.raw"
+            with exchange.open("xb") as out:
+                out.truncate(128 * 1024**2)
+            run("mkfs.ext4", "-q", exchange)
+            for name in ("install", "host-stage"):
+                phase(name, live, target, data, boot, args.timeout, exchange, pin)
+            rollback = tmp / "rollback.raw"
+            run("cp", "--sparse=always", "--reflink=auto", target, rollback)
+            for name in ("host-abandon", "host-fallback"):
+                phase(name, live, rollback, data, boot, args.timeout, exchange, pin)
+            for name in ("host-confirm", "host-desktop"):
+                phase(name, live, target, data, boot, args.timeout, exchange, pin)
+            print("[host] PASS")
+            return
         if args.epoch:
             receiver = tmp / "receiver.raw"
             exchange = tmp / "exchange.raw"

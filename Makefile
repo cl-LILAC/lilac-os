@@ -44,6 +44,7 @@ test: build-auth
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-world-storage.lisp
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-world-client.lisp
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-epoch.lisp
+	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-host-release.lisp
 	@if command -v age >/dev/null && command -v age-keygen >/dev/null || [ -n "$(LILAC_TEST_AGE_DIR)" ]; then \
 		$(MAKE) test-replica; \
 	else echo "SKIP private envelope tests (install age to run make test-replica)"; fi
@@ -244,13 +245,20 @@ smoke-qemu-serial:
 smoke-qemu-install:
 	./scripts/smoke-qemu-install.sh
 
-.PHONY: smoke-qemu-world smoke-qemu-epoch
+.PHONY: smoke-qemu-world smoke-qemu-epoch smoke-qemu-host
 WORLD_LIVE_IMAGE ?= image/hardware/mkosi.output/lilac-hardware.raw
 HERBARIUM_BIN ?=
 smoke-qemu-world: build-bins build-generix-core
 	$(MAKE) -C "$(LILAC_INIT)" all
 	python3 scripts/smoke-qemu-world.py "$(WORLD_LIVE_IMAGE)" --lilac-init "$(LILAC_INIT)" \
 		$(if $(HERBARIUM_BIN),--herbarium "$(HERBARIUM_BIN)")
+
+smoke-qemu-host: HERBARIUM_BIN = ../herbarium/build/herbariumd
+smoke-qemu-host: build-bins build-splash build-generix-core
+	$(MAKE) -C "$(LILAC_INIT)" all
+	$(BUILD_BIN) host host-smoke build/host-smoke.tar.zst
+	python3 scripts/smoke-qemu-world.py "$(WORLD_LIVE_IMAGE)" --lilac-init "$(LILAC_INIT)" \
+		--host-release build/host-smoke.tar.zst --herbarium "$(HERBARIUM_BIN)"
 
 # Isolated two-machine test. The image can supply age or use a local fixture.
 AGE_DIR ?=
@@ -294,6 +302,11 @@ qemu-desktop:
 smoke-qemu-desktop:
 	./scripts/smoke-qemu-desktop.sh
 
+.PHONY: host-generation
+HOST_ID ?= host-local
+host-generation: build-bins build-splash
+	$(BUILD_BIN) host "$(HOST_ID)" "build/$(HOST_ID).tar.zst"
+
 stage-hardware: build-bins build-splash build-glish build-initrd build-generix-core
 	install -Dm755 $(LILAC_INIT)/build/cl-init image/hardware/mkosi.extra/usr/local/bin/cl-init
 	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/hardware/mkosi.extra/usr/local/libexec/lilac-spawn
@@ -307,6 +320,7 @@ stage-hardware: build-bins build-splash build-glish build-initrd build-generix-c
 	install -Dm755 $(BUILD_BIN) image/hardware/mkosi.extra/usr/local/bin/lilac-build
 	install -Dm755 scripts/lilac-sync-kernel image/hardware/mkosi.extra/usr/local/bin/lilac-sync-kernel
 	install -Dm755 scripts/lilac-pre-upgrade-snapshot image/hardware/mkosi.extra/usr/local/bin/lilac-pre-upgrade-snapshot
+	$(BUILD_BIN) host-baseline image/hardware/mkosi.extra
 	if [ -f "$(HERBARIUM_CA_CERT)" ]; then \
 		install -Dm644 "$(HERBARIUM_CA_CERT)" image/hardware/mkosi.extra/etc/lilac/watson-lan-caddy-ca.crt; \
 	fi
@@ -432,6 +446,7 @@ clean:
 		image/hardware/mkosi.extra/usr/local/bin/lilac-build \
 		image/hardware/mkosi.extra/usr/local/bin/lilac-sync-kernel \
 		image/hardware/mkosi.extra/usr/local/bin/lilac-pre-upgrade-snapshot \
+		image/hardware/mkosi.extra/usr/local/share/lilac/stock \
 		image/hardware/mkosi.extra/etc/lilac/watson-lan-caddy-ca.crt \
 		image/hardware/mkosi.extra/usr/local/bin/glish \
 		image/hardware/mkosi.extra/usr/local/lib/libglish_spawn.so \

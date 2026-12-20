@@ -113,6 +113,8 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
   (format stream "Usage: lilac-build <subcommand> [options]~%~%")
   (format stream "Subcommands:~%")
   (format stream "  desktop [options]              Build, install, or push a :desktop generation bundle~%")
+  (format stream "  host host-ID OUTPUT.tar.zst    Pack hardware userspace from a built checkout~%")
+  (format stream "  host-baseline ROOT             Record stock files in a staged hardware image~%")
   (format stream "  publish <bundle.tar.zst> ...   Sign and publish an existing generation bundle archive~%~%")
   (format stream "Desktop options:~%")
   (format stream "  --plan                         Validate inputs and print build plan without writing artifacts~%")
@@ -122,6 +124,7 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
   (format stream "  --no-trial                     Promote directly without trial probation (with --activate)~%")
   (format stream "  --set-known-good               Mark newly installed generation as active & known-good~%")
   (format stream "  --push REGISTRY|URL            Publish built bundle to configured registry or ssh:///path~%")
+  (format stream "  --slot host --desktop-id ID --desktop-sha256 SHA   Recommend this signed desktop~%")
   (format stream "  --channel CHANNEL              Registry channel (default: <slot>/<arch>, e.g. desktop/x86_64)~%")
   (format stream "  --signing-key PATH             Ed25519 private key to sign index.sexp (or $LILAC_REGISTRY_SIGNING_KEY)~%")
   (format stream "  --registries-config PATH       Registry config file (default: ~~/.config/lilac or /etc/lilac/registries.sexp)~%")
@@ -151,7 +154,7 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
   (let ((bundle-path nil)
         (push-target nil)
         (id nil)
-        (slot :desktop)
+        (slot :desktop) (desktop-id nil) (desktop-sha nil)
         (arch nil)
         (channel nil)
         (signing-key nil)
@@ -178,6 +181,8 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
             ((string= tok "--push") (setf push-target (need-val tok)))
             ((string= tok "--registry") (setf push-target (need-val tok)))
             ((string= tok "--id") (setf id (need-val tok)))
+            ((string= tok "--desktop-id") (setf desktop-id (need-val tok)))
+            ((string= tok "--desktop-sha256") (setf desktop-sha (need-val tok)))
             ((string= tok "--slot")
              (let ((raw (need-val tok)))
                (multiple-value-bind (kw) (%slot-keyword raw)
@@ -208,7 +213,11 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
     (unless id
       (return-from %build-parse-publish-args
         (list :mode :error :error "publish requires --id <generation-id>")))
-    (list :mode :publish
+    (unless (if (eq slot :host) (and (%slug-p desktop-id) (%reg-hex64-p desktop-sha))
+                (not (or desktop-id desktop-sha)))
+      (return-from %build-parse-publish-args
+        (list :mode :error :error "Only --slot host requires --desktop-id and --desktop-sha256")))
+    (list :mode :publish :desktop-id desktop-id :desktop-sha256 desktop-sha
           :bundle-path bundle-path
           :push-target push-target
           :id id
@@ -234,11 +243,15 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
        (return-from parse-build-cli-args (list :mode :help)))
       ((string= first-arg "--version")
        (return-from parse-build-cli-args (list :mode :version)))
+      ((and (string= first-arg "host") (= 3 (length argv)))
+       (return-from parse-build-cli-args (list :mode :host :id (second argv) :output (third argv))))
+      ((and (string= first-arg "host-baseline") (= 2 (length argv)))
+       (return-from parse-build-cli-args (list :mode :host-baseline :root (second argv))))
       ((string= first-arg "publish")
        (return-from parse-build-cli-args (%build-parse-publish-args (rest argv))))
       ((string/= first-arg "desktop")
        (return-from parse-build-cli-args
-         (list :mode :error :error (format nil "Unknown subcommand ~S (expected desktop or publish)" first-arg))))))
+         (list :mode :error :error (format nil "Unknown subcommand ~S (expected desktop, host, host-baseline or publish)" first-arg))))))
   (let ((plan-only nil)
         (install-p nil)
         (activate-p nil)
@@ -358,6 +371,17 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
                    (getf opts :error)))
        (finish-output *error-output*)
        (sb-ext:exit :code 2))
+      ((:host :host-baseline)
+       (handler-case
+           (progn
+             (if (eq mode :host)
+                 (format t "~A~%" (%build-host (getf opts :id) (getf opts :output)))
+                 (let ((root (namestring (truename (getf opts :root)))))
+                   (when (equal root "/") (error "Refusing to baseline the live root"))
+                   (setf root (string-right-trim "/" root))
+                   (%host-write-stock root (%host-manifest "host-image" (%host-file-digests root)))))
+             (sb-ext:exit :code 0))
+         (error (e) (format *error-output* "Host build failed. ~A~%" e) (sb-ext:exit :code 1))))
       (:publish
        (handler-case
            (let* ((arch (if (getf opts :arch)
@@ -390,6 +414,7 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
                         :gen-id (getf opts :id)
                         :description (getf opts :description)
                         :abi-requires abi-req
+                        :git (when (eq slot :host) (%host-publish-source provider opts arch channel))
                         :signing-key signing-key
                         :set-latest (getf opts :set-latest)
                         :on-progress progress-fn))

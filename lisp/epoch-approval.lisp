@@ -157,6 +157,10 @@
       (%session-error :operation-failed "Selections changed. Refresh and review again"))
     (case op
       ((:slot-activate :slot-rollback :slot-confirm) (%epoch-slot-plan op params))
+      (:host-stage
+       (when (and (getf params :desktop) (not (%epoch-allowed srv peer :world-trial)))
+         (%session-error :permission-denied "Host policy denies desktop trials"))
+       (%host-plan provider params state status peer))
       (:os-delete (%epoch-delete-plan provider params state
                                     (%slot-directory (getf status :generations-root) :desktop)))
       ((:os-create :os-activate :os-confirm :os-rollback)
@@ -235,6 +239,10 @@
     (audit-policy-event :allow peer op :details (list :via :epoch :code (subseq (%er-id r) 0 8))
                         :logd-socket-path (hostd-server-logd-socket-path srv))
     (ecase op
+      (:host-stage
+       (%host-stage provider plan (%er-parameters r) peer)
+       (setf (%host-message srv) (format nil "Reboot to try ~A. Sign in to confirm health." id))
+       (return-from %epoch-apply (%epoch-finish r :done (%host-message srv))))
       (:os-create (provider-create-snapshot provider id :source-subvol (getf plan :source)
                                            :description "Generix Epoch"))
       (:os-activate (provider-activate-snapshot provider id :trial t :max-trial-boots 1))
