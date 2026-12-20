@@ -31,31 +31,37 @@
                   (concatenate 'string s "/")))))
 
 (defun %lilac-system-p (name)
-  (member (subseq name 0 (position #\/ name)) '("generix" "cl-side2" "cl-lblm")
+  (member (subseq name 0 (position #\/ name)) '("generix" "cl-side2" "cl-lblm" "glisp")
           :test #'string=))
 
-(defun %lilac-source-roots (root side2 os)
+(defun %lilac-source-roots (root side2 os &optional glisp)
   "Use one explicit set of origins during both compilation and image startup."
   ;; generix.asd also supports standalone checkouts. Require the pinned ASD
   ;; before evaluating it so it cannot fall back to a checkout in $HOME.
   (let ((client (truename (merge-pathnames "cl-side2.asd" side2)))
         (desktop (truename (merge-pathnames "generix.asd" root)))
-        (system (truename (merge-pathnames "cl-lblm.asd" os))))
+        (system (truename (merge-pathnames "cl-lblm.asd" os)))
+        (glisp-asd (when (and glisp (probe-file (merge-pathnames "glisp.asd" glisp)))
+                     (truename (merge-pathnames "glisp.asd" glisp)))))
     (dolist (key '("CL_SOURCE_REGISTRY" "ASDF_OUTPUT_TRANSLATIONS"))
       (sb-posix:unsetenv key))
     (sb-posix:setenv "GENERIX_DIR" (sb-ext:native-namestring root) 1)
     (sb-posix:setenv "CL_SIDE2_DIR" (sb-ext:native-namestring side2) 1)
     (sb-posix:setenv "LILAC_OS_DIR" (sb-ext:native-namestring os) 1)
+    (when glisp-asd
+      (sb-posix:setenv "GLISP_DIR" (sb-ext:native-namestring glisp) 1))
     (asdf:clear-configuration)
     (setf asdf:*central-registry* nil)
     (asdf:initialize-source-registry
-     (list :source-registry (list :directory root) (list :directory side2)
-           (list :directory os) :ignore-inherited-configuration))
+     (append (list :source-registry (list :directory root) (list :directory side2)
+                   (list :directory os))
+             (when glisp-asd (list (list :directory glisp)))
+             (list :ignore-inherited-configuration)))
     (asdf:initialize-output-translations
      '(:output-translations (t :user-cache) :ignore-inherited-configuration))
     (dolist (name (asdf:registered-systems))
       (when (%lilac-system-p name) (asdf:clear-system name)))
-    (mapc #'asdf:load-asd (list system client desktop))))
+    (mapc #'asdf:load-asd (remove nil (list system client glisp-asd desktop)))))
 
 (let* ((os (%lilac-repo-root))
        (root (truename (%lilac-ensure-dir-pathname
@@ -63,8 +69,13 @@
                             (merge-pathnames "../generix/" os)))))
        (side2 (truename (%lilac-ensure-dir-pathname
                          (or (%lilac-env-nonempty "CL_SIDE2_DIR")
-                             (merge-pathnames "../cl-side2/" root))))))
-  (%lilac-source-roots root side2 os)
+                             (merge-pathnames "../cl-side2/" root)))))
+       (glisp-cand (%lilac-ensure-dir-pathname
+                    (or (%lilac-env-nonempty "GLISP_DIR")
+                        (merge-pathnames "../glisp/" root))))
+       (glisp (when (probe-file (merge-pathnames "glisp.asd" glisp-cand))
+                (truename glisp-cand))))
+  (%lilac-source-roots root side2 os glisp)
   (format t "~&[build-generix-core] Loading ~A, ~A and ~A~%" os side2 root)
   (asdf:load-system :cl-lblm)
   (asdf:load-system :generix)
@@ -104,6 +115,7 @@
   (%reset-symbol-value-if-bound :generix.side2  "*GRID-LIBRARY-LOADED*" nil)
   (%reset-symbol-value-if-bound :generix.side2  "*GRID-SERIAL-SAP*" nil)
   (%reset-symbol-value-if-bound :generix.shader-hal "*EGL-LIB-LOADED*" nil)
+  (%reset-symbol-value-if-bound :glisp.egl "*EGL-LIB-LOADED*" nil)
   (%reset-symbol-value-if-bound :generix.side2  "*PENDING-SAP*"          nil)
   (%reset-symbol-value-if-bound :generix.gbc-studio "*GBC-LIBRARY-LOADED*" nil)
   (%reset-symbol-value-if-bound :generix.gbc-studio "*GBC-GAMEPAD-LIBRARY-LOADED*" nil))
@@ -133,7 +145,9 @@
         (sb-posix:setenv "SBCL_HOME" (sb-ext:native-namestring toolchain) 1)
         (sb-posix:unsetenv "SBCL_HOME"))
     (%lilac-source-roots root (merge-pathnames "sources/cl-side2/" root)
-                         (merge-pathnames "sources/lilac-os/" root))
+                         (merge-pathnames "sources/lilac-os/" root)
+                         (let ((g (merge-pathnames "sources/glisp/" root)))
+                           (when (probe-file (merge-pathnames "glisp.asd" g)) g)))
     ;; Plugin :depends-on edges must use the definitions in the dumped image.
     ;; Explicit development reloads use the working tree, independent of ASDF.
     (dolist (name (asdf:registered-systems))

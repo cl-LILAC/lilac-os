@@ -263,6 +263,16 @@ def cmd_init(args: argparse.Namespace) -> None:
         run_cmd(["git", "clone", "--no-checkout", str(repo), str(dest)])
         run_cmd(["git", "-C", str(dest), "checkout", "--detach", sha])
 
+    glisp_repo = generix_repo.parent / "glisp"
+    if (glisp_repo / "glisp.asd").is_file():
+        glisp_sha = git_rev_parse(glisp_repo, "HEAD")
+        pins["glisp"] = glisp_sha
+        dest = ws / "src" / "glisp"
+        if dest.exists():
+            shutil.rmtree(dest)
+        run_cmd(["git", "clone", "--no-checkout", str(glisp_repo), str(dest)])
+        run_cmd(["git", "-C", str(dest), "checkout", "--detach", glisp_sha])
+
     if "handbook" in pins and handbook_repo:
         ed = ws / "src/generix/handbook/edition"
         ed.mkdir(parents=True, exist_ok=True)
@@ -344,6 +354,9 @@ def build_x86(ws: Path, cfg: dict, args: argparse.Namespace) -> None:
     los = ws / "src/lilac-os"
     gen = ws / "src/generix"
     cs2 = ws / "src/cl-side2"
+    glisp = ws / "src/glisp"
+    glisp_env = f'export GLISP_DIR="{glisp}"' if (glisp / "glisp.asd").is_file() else ""
+    glisp_make = f'GLISP_DIR="{glisp}"' if (glisp / "glisp.asd").is_file() else ""
 
     # Build lilac-os tools + Generix C shims + bundles inside one guarded shell step
     host_step = ""
@@ -353,9 +366,10 @@ def build_x86(ws: Path, cfg: dict, args: argparse.Namespace) -> None:
     script = f"""
 set -euo pipefail
 export CL_SIDE2_DIR="{cs2}"
+{glisp_env}
 export SAMEBOY_DIR="{sameboy}"
 make -C "{los}" -j1 build-bins build-splash
-make -C "{gen}" -j2 SIDE2_REQUIRE_NATIVE=1 CL_SIDE2_DIR="{cs2}" SAMEBOY_DIR="{sameboy}" {' '.join(SHIM_TARGETS)}
+make -C "{gen}" -j2 SIDE2_REQUIRE_NATIVE=1 CL_SIDE2_DIR="{cs2}" {glisp_make} SAMEBOY_DIR="{sameboy}" {' '.join(SHIM_TARGETS)}
 {host_step}
 "{los}/build/lilac-build" desktop \\
   --id "{cfg['desktop_id']}" \\
@@ -399,15 +413,20 @@ def build_arm64(ws: Path, cfg: dict, args: argparse.Namespace) -> None:
     arm_gen = arm_root / "generix"
     arm_los = arm_root / "lilac-os"
     arm_cs2 = arm_root / "cl-side2"
+    arm_glisp = arm_root / "glisp"
+    has_glisp = (ws / "src/glisp/glisp.asd").is_file()
     out_dir = ws / "out/aarch64"
 
     if not args.dry_run:
         out_dir.mkdir(parents=True, exist_ok=True)
-        for src, dst in (
+        copies = [
             (ws / "src/generix", arm_gen),
             (ws / "src/lilac-os", arm_los),
             (ws / "src/cl-side2", arm_cs2),
-        ):
+        ]
+        if has_glisp:
+            copies.append((ws / "src/glisp", arm_glisp))
+        for src, dst in copies:
             if dst.exists():
                 shutil.rmtree(dst)
             shutil.copytree(src, dst, symlinks=True)
@@ -415,6 +434,7 @@ def build_arm64(ws: Path, cfg: dict, args: argparse.Namespace) -> None:
         shutil.rmtree(arm_los / "build", ignore_errors=True)
 
     # Step 1: Cross-compile all 10 ARM64 Generix C shims under agent-heavy
+    glisp_arm_make = f'GLISP_DIR="{arm_glisp}"' if has_glisp else ""
     shim_script = f"""
 set -euo pipefail
 export PKG_CONFIG_SYSROOT_DIR="{sysroot}"
@@ -422,7 +442,7 @@ export PKG_CONFIG_LIBDIR="{sysroot}/usr/lib/aarch64-linux-gnu/pkgconfig:{sysroot
 export PKG_CONFIG_PATH=""
 make -C "{arm_gen}" -j2 \\
   CC="{arm_cc}" CXX="{arm_cxx}" \\
-  CL_SIDE2_DIR="{arm_cs2}" SAMEBOY_DIR="{sameboy}" \\
+  CL_SIDE2_DIR="{arm_cs2}" {glisp_arm_make} SAMEBOY_DIR="{sameboy}" \\
   SIDE2_REQUIRE_NATIVE=1 {' '.join(SHIM_TARGETS)}
 readelf -d "{arm_gen}/build/libgenerix_gbc.so" | grep -F '$ORIGIN/../lib'
 """
@@ -443,6 +463,7 @@ readelf -d "{arm_gen}/build/libgenerix_gbc.so" | grep -F '$ORIGIN/../lib'
         "-e", "TMPDIR=/work/container-tmp",
         "-e", "XDG_CACHE_HOME=/work/container-home/.cache",
         "-e", "CL_SIDE2_DIR=/work/cl-side2",
+        *(["-e", "GLISP_DIR=/work/glisp"] if has_glisp else []),
         "-e", "SBCL_HEAP_MB=512",
         "-v", f"{arm_root}:/work:Z",
         "-v", f"{out_dir}:/out:Z",
@@ -502,6 +523,8 @@ def audit_bundle(ws: Path, cfg: dict, arch: str, slot: str) -> None:
         ("lilac-os", "sources/lilac-os/", "cl-lblm.asd lisp scripts plugins"),
         ("cl-side2", "sources/cl-side2/", "cl-side2.asd src"),
     ]
+    if (src_root / "glisp" / "glisp.asd").is_file():
+        forrepo.append(("glisp", "sources/glisp/", "glisp.asd lisp c"))
     sources: dict[str, Path] = {}
     expected_host: dict[str, str] = {}
     host_modes: dict[str, int] = {}

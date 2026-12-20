@@ -150,6 +150,7 @@ Returns (values exit-code stdout stderr)."
 (defparameter *generix-bundled-shims*
   '("libhal_wlroots.so"
     "libgenerix_shader.so"
+    "libglisp_egl.so"
     "libgenerix_font.so"
     "libgenerix_pty.so"
     "libgenerix_term.so"
@@ -203,6 +204,12 @@ Returns (values exit-code stdout stderr)."
 (defun %build-client-dir (gdir)
   ;; A source build may select a checkout. Saved worlds never call detection.
   (or (uiop:getenvp "CL_SIDE2_DIR") (format nil "~A/../cl-side2" gdir)))
+
+(defun %build-glisp-dir (gdir)
+  "Locate optional cl-LILAC/glisp checkout via GLISP_DIR or sibling ../glisp."
+  (let ((cand (or (uiop:getenvp "GLISP_DIR") (format nil "~A/../glisp" gdir))))
+    (when (and cand (%build-file-p (format nil "~A/glisp.asd" cand)))
+      (string-right-trim "/" cand))))
 
 (defun default-desktop-build-spec (&key id generix-dir lilac-os-dir cl-side2-dir side2-bin sameboy-lib
                                         output-path (generations-root *default-generations-root*)
@@ -498,6 +505,10 @@ desktop installs have a distinct namespace and cannot activate on install."
                               '("cl-lblm.asd" "lisp" "scripts" "plugins"))
           (%build-copy-source client (format nil "~A/sources/cl-side2" dir)
                               '("cl-side2.asd" "src"))
+          (let ((glisp (%build-glisp-dir gdir)))
+            (when glisp
+              (%build-copy-source glisp (format nil "~A/sources/glisp" dir)
+                                  '("glisp.asd" "lisp" "c"))))
           (%build-stage-toolchain dir)))
     (dolist (so *generix-bundled-shims*)
       (let ((src (format nil "~A/build/~A" gdir so)))
@@ -583,6 +594,7 @@ Return the completed manifest. No live session state crosses this boundary."
                     (format nil "SBCL_HOME=~A/toolchain/lib/sbcl" dir)
                     (format nil "GENERIX_DIR=~A" dir)
                     (format nil "CL_SIDE2_DIR=~A/sources/cl-side2" dir)
+                    (format nil "GLISP_DIR=~A/sources/glisp" dir)
                     (format nil "GENERIX_CORE_OUT=~A" exe)
                     (if parent "LILAC_BUILD_WORLD=1" "LILAC_BUILD_WORLD=0")))
          (flags '("--noinform" "--no-sysinit" "--no-userinit" "--non-interactive"))
