@@ -1130,6 +1130,9 @@ Returns (values actual-peer policy-peer)."
           ((:gen-install :world-install :world-status :world-ready :world-fork :world-freeze
             :world-thaw :world-discard :world-trial :world-confirm :world-rollback)
            (list :id id :ok t :result (%hostd-world-request srv op args actual-peer)))
+          ((:pkg-status :pkg-install :pkg-activate :pkg-rollback :pkg-mark-unhealthy
+            :pkg-remove :pkg-fork)
+           (list :id id :ok t :result (%hostd-pkg-request srv op args actual-peer)))
           (:power-status
            (let ((p (%require-power-provider srv)))
              (if p

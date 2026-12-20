@@ -27,6 +27,9 @@
 (defparameter *registry-allowed-arches* '(:x86_64 :aarch64 :i686)
   "Supported target CPU architectures in registry channel definitions.")
 
+(defparameter *package-allowed-arches* '(:any :x86_64 :aarch64 :i686)
+  "Supported target architectures in Tier 2 live package channels.")
+
 (defvar *reg-unique-counter* 0
   "Monotonic counter preventing same-tick temp-file or scratch-package collisions.")
 
@@ -459,13 +462,13 @@ Signals REGISTRY-ERROR on malformed URLs or unsafe characters."
          :updated-at updated-at
          :channels nil)))
 
-(defun %reg-validate-abi-requires (abi)
+(defun %reg-validate-abi-requires (abi &key (allowed-arches *registry-allowed-arches*))
   (when abi
     (%reg-check-known-keys abi '(:arch :glibc-min :wlroots) :index ":abi-requires")
     (let ((arch (getf abi :arch))
           (glibc (getf abi :glibc-min))
           (wlr (getf abi :wlroots)))
-      (when (and arch (not (member arch *registry-allowed-arches* :test #'eq)))
+      (when (and arch (not (member arch allowed-arches :test #'eq)))
         (%reg-error :index "Unsupported :arch ~S in :abi-requires" arch))
       (when (and glibc (not (and (stringp glibc) (plusp (length glibc)))))
         (%reg-error :index ":glibc-min must be a non-empty version string, got ~S" glibc))
@@ -498,7 +501,7 @@ Signals REGISTRY-ERROR on malformed URLs or unsafe characters."
             (%reg-error :index "Invalid signed world ancestry for ~A" (getf entry :id)))
           (setf seen world))))))
 
-(defun %reg-validate-index-entry (entry)
+(defun %reg-validate-index-entry (entry &key (allowed-arches *registry-allowed-arches*))
   (%reg-check-known-keys entry
                          '(:id :created-at :description :blob :sha256 :size-bytes :abi-requires :git)
                          :index "channel entry")
@@ -522,7 +525,7 @@ Signals REGISTRY-ERROR on malformed URLs or unsafe characters."
       (%reg-error :index "Entry ~A :sha256 must be 64 lowercase hex characters, got ~S" id sha256))
     (unless (and (integerp size-bytes) (>= size-bytes 0))
       (%reg-error :index "Entry ~A :size-bytes must be a non-negative integer" id))
-    (%reg-validate-abi-requires abi)
+    (%reg-validate-abi-requires abi :allowed-arches allowed-arches)
     (when (and git (not (and (listp git) (every #'%reg-unique-plist-p git))))
       (%reg-error :index "Entry ~A :git must be a list of plists" id))
     (%reg-entry-world entry)
@@ -535,7 +538,7 @@ Signals REGISTRY-ERROR on malformed URLs or unsafe characters."
             (when abi (list :abi-requires abi))
             (when git (list :git git)))))
 
-(defun %reg-validate-index-channel (ch)
+(defun %reg-validate-index-channel (ch &key (allowed-arches *registry-allowed-arches*))
   (%reg-check-known-keys ch '(:name :slot :arch :latest :entries) :index "channel")
   (let ((name (getf ch :name))
         (slot (getf ch :slot))
@@ -546,14 +549,14 @@ Signals REGISTRY-ERROR on malformed URLs or unsafe characters."
       (%reg-error :index "Invalid channel :name ~S" name))
     (unless (%reg-valid-slot-p slot)
       (%reg-error :index "Channel ~A has invalid :slot ~S" name slot))
-    (unless (member arch *registry-allowed-arches* :test #'eq)
+    (unless (member arch allowed-arches :test #'eq)
       (%reg-error :index "Channel ~A has unsupported :arch ~S" name arch))
     (unless (listp entries)
       (%reg-error :index "Channel ~A :entries must be a list" name))
     (let ((seen-ids (make-hash-table :test #'equal))
           (norm-entries nil))
       (dolist (e entries)
-        (let* ((ne (%reg-validate-index-entry e))
+        (let* ((ne (%reg-validate-index-entry e :allowed-arches allowed-arches))
                (eid (getf ne :id)))
           (when (gethash eid seen-ids)
             (%reg-error :index "Duplicate entry :id ~S in channel ~A" eid name))
@@ -569,7 +572,7 @@ Signals REGISTRY-ERROR on malformed URLs or unsafe characters."
             :latest latest
             :entries norm-entries))))
 
-(defun validate-registry-index (index)
+(defun validate-registry-index (index &key (allowed-arches *registry-allowed-arches*))
   "Validate and normalize an index.sexp pure-data plist."
   (%reg-check-known-keys index '(:version :registry :updated-at :channels) :index "registry index")
   (let ((version (getf index :version))
@@ -587,7 +590,7 @@ Signals REGISTRY-ERROR on malformed URLs or unsafe characters."
     (let ((seen (make-hash-table :test #'equal))
           (norm-channels nil))
       (dolist (ch channels)
-        (let* ((nch (%reg-validate-index-channel ch))
+        (let* ((nch (%reg-validate-index-channel ch :allowed-arches allowed-arches))
                (cname (getf nch :name)))
           (when (gethash cname seen)
             (%reg-error :index "Duplicate channel :name ~S" cname))
@@ -598,17 +601,19 @@ Signals REGISTRY-ERROR on malformed URLs or unsafe characters."
             :updated-at updated-at
             :channels (nreverse norm-channels)))))
 
-(defun read-registry-index-string (text)
+(defun read-registry-index-string (text &key (allowed-arches *registry-allowed-arches*))
   "Parse and validate an index.sexp string with *READ-EVAL* NIL."
-  (validate-registry-index (%reg-read-pure-data-string text :index)))
+  (validate-registry-index (%reg-read-pure-data-string text :index)
+                           :allowed-arches allowed-arches))
 
-(defun read-registry-index (path)
+(defun read-registry-index (path &key (allowed-arches *registry-allowed-arches*))
   "Read and validate index.sexp from PATH."
-  (read-registry-index-string (%reg-read-text-file path :index)))
+  (read-registry-index-string (%reg-read-text-file path :index)
+                              :allowed-arches allowed-arches))
 
-(defun render-registry-index-string (index)
+(defun render-registry-index-string (index &key (allowed-arches *registry-allowed-arches*))
   "Serialize a validated registry index plist into canonical pure-data S-expression text."
-  (let ((norm (validate-registry-index index)))
+  (let ((norm (validate-registry-index index :allowed-arches allowed-arches)))
     (with-standard-io-syntax
       (let ((*print-case* :downcase)
             (*print-pretty* t)
@@ -616,9 +621,9 @@ Signals REGISTRY-ERROR on malformed URLs or unsafe characters."
             (*print-readably* nil))
         (format nil "~S~%" norm)))))
 
-(defun write-registry-index (index path)
+(defun write-registry-index (index path &key (allowed-arches *registry-allowed-arches*))
   "Atomically write a validated registry index plist to PATH."
-  (%reg-write-file-atomic path (render-registry-index-string index) :mode #o644))
+  (%reg-write-file-atomic path (render-registry-index-string index :allowed-arches allowed-arches) :mode #o644))
 
 (defun registry-index-find-channel (index channel-name)
   "Find channel plist by CHANNEL-NAME in INDEX, or NIL."
@@ -635,10 +640,11 @@ Signals REGISTRY-ERROR on malformed URLs or unsafe characters."
             :test #'string=))))
 
 (defun registry-index-upsert-entry (index &key channel slot arch entry (set-latest t)
-                                          (updated-at (get-universal-time)))
+                                          (updated-at (get-universal-time))
+                                          (allowed-arches *registry-allowed-arches*))
   "Return a new validated registry index with ENTRY inserted/updated under CHANNEL."
-  (let* ((norm-index (validate-registry-index index))
-         (norm-entry (%reg-validate-index-entry entry))
+  (let* ((norm-index (validate-registry-index index :allowed-arches allowed-arches))
+         (norm-entry (%reg-validate-index-entry entry :allowed-arches allowed-arches))
          (entry-id (getf norm-entry :id))
          (existing-ch (registry-index-find-channel norm-index channel))
          (new-channels nil))
@@ -677,7 +683,8 @@ Signals REGISTRY-ERROR on malformed URLs or unsafe characters."
      (list :version 1
            :registry (getf norm-index :registry)
            :updated-at updated-at
-           :channels new-channels))))
+           :channels new-channels)
+     :allowed-arches allowed-arches)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; SHA-256 checksums & OpenSSH Ed25519 signing / verification (`ssh-keygen -Y`)
@@ -886,7 +893,7 @@ Returns (values compatible-p reasons-list)."
          (host-glibc (getf host-abi :glibc))
          (host-wlr (getf host-abi :wlroots))
          (reasons nil))
-    (when (and req-arch (not (eq req-arch host-arch)))
+    (when (and req-arch (not (eq req-arch :any)) (not (eq req-arch host-arch)))
       (push (format nil "Architecture mismatch: bundle requires ~(~A~), host is ~(~A~)"
                     req-arch host-arch)
             reasons))
@@ -1789,3 +1796,348 @@ and atomically move into place. Deletes partial/corrupt files on failure."
            clean-dest)
       (when (and tmp-dest (%exists-p tmp-dest))
         (ignore-errors (sb-posix:unlink tmp-dest))))))
+
+;;; ---------------------------------------------------------------------------
+;;; Tier 2 Live Packages Index (/v1/packages/*) — Option A
+;;;
+;;; Separate signed index (`packages-index.sexp` + `.sig`, exposed at
+;;; `/v1/packages/index.sexp`, `/v1/packages/index.sexp.sig`, and
+;;; `/v1/packages/publish` on Herbarium) so legacy clients reading `/index.sexp`
+;;; never see `:arch :any` channels. Shares Herbarium's Ed25519 key and blobs/.
+;;; ---------------------------------------------------------------------------
+
+(defun %reg-pkg-channel-p (channel)
+  (and (%reg-safe-token-p channel :allow-slash t)
+       (> (length channel) 4)
+       (string= channel "pkg/" :end1 4)))
+
+(defgeneric registry-fetch-packages-index (provider)
+  (:documentation "Fetch packages-index.sexp and optional packages-index.sexp.sig from PROVIDER.
+Returns (values index-text sig-text-or-nil). Signals REGISTRY-ERROR if missing."))
+
+(defgeneric registry-publish-package-bundle (provider &key blob-path blob-rel-path index-text sig-text on-progress)
+  (:documentation "Publish a package blob, packages-index.sexp, and optional .sig atomically to PROVIDER."))
+
+(defmethod registry-fetch-packages-index ((provider local-dir-registry-provider))
+  (let* ((root (registry-root-dir provider))
+         (idx-path (format nil "~A/packages-index.sexp" root))
+         (sig-path (format nil "~A/packages-index.sexp.sig" root)))
+    (values (%reg-read-text-file idx-path :fetch)
+            (when (%build-file-p sig-path)
+              (%reg-read-text-file sig-path :fetch)))))
+
+(defmethod registry-publish-package-bundle ((provider local-dir-registry-provider)
+                                            &key blob-path blob-rel-path index-text sig-text on-progress)
+  (declare (ignore on-progress))
+  (unless (%reg-safe-blob-relpath-p blob-rel-path)
+    (%reg-error :publish "Unsafe blob path: ~S" blob-rel-path))
+  (unless (%build-file-p blob-path)
+    (%reg-error :publish "Source bundle file missing: ~A" blob-path))
+  (let* ((root (registry-root-dir provider))
+         (blobs-dir (format nil "~A/blobs" root))
+         (blob-dest (format nil "~A/~A" root blob-rel-path))
+         (blob-tmp (format nil "~A.tmp.~A" blob-dest (%reg-next-nonce)))
+         (idx-path (format nil "~A/packages-index.sexp" root))
+         (sig-path (format nil "~A/packages-index.sexp.sig" root)))
+    (%build-ensure-dir root #o755)
+    (%build-ensure-dir blobs-dir #o755)
+    (unwind-protect
+         (progn
+           (%build-copy-file blob-path blob-tmp #o644)
+           (sb-posix:rename blob-tmp blob-dest)
+           (setf blob-tmp nil))
+      (when (and blob-tmp (%exists-p blob-tmp))
+        (ignore-errors (sb-posix:unlink blob-tmp))))
+    (when sig-text
+      (%reg-write-file-atomic sig-path sig-text :mode #o644))
+    (%reg-write-file-atomic idx-path index-text :mode #o644)
+    (list :blob-dest blob-dest :index-path idx-path :sig-path (when sig-text sig-path))))
+
+(defmethod registry-fetch-packages-index ((provider http-registry-provider))
+  (let* ((base (registry-base-url provider))
+         (idx-url (format nil "~A/v1/packages/index.sexp" base))
+         (sig-url (format nil "~A/v1/packages/index.sexp.sig" base)))
+    (%reg-with-curl-auth-args
+     provider
+     (lambda (auth-args)
+       (multiple-value-bind (rc out)
+           (%reg-run "curl" (append auth-args (list "-fsSL" "--" idx-url)) :check t :stage :fetch)
+         (declare (ignore rc))
+         (multiple-value-bind (rc-sig out-sig)
+             (%reg-run "curl" (append auth-args (list "-fsSL" "--" sig-url)) :check nil :stage :fetch)
+           (values out
+                   (when (and (zerop rc-sig) (plusp (length out-sig)))
+                     out-sig))))))))
+
+(defmethod registry-publish-package-bundle ((provider http-registry-provider)
+                                            &key blob-path blob-rel-path index-text sig-text on-progress)
+  (declare (ignore blob-path blob-rel-path index-text sig-text on-progress))
+  (%reg-error :publish "HTTP registry ~A is read-only; publish packages using :herbarium or :local-dir"
+              (registry-name provider)))
+
+(defun list-remote-packages (provider &key channel arch
+                                           (host-abi (detect-host-abi))
+                                           (require-signature t))
+  "Fetch packages-index.sexp from PROVIDER, verify Ed25519 signature (fail-closed by default),
+and return (values entries signature-result index)."
+  (multiple-value-bind (index-text sig-text)
+      (registry-fetch-packages-index provider)
+    (let ((sig-result nil))
+      (when require-signature
+        (unless sig-text
+          (%reg-error :verify "Fail-closed: registry ~A returned no packages-index.sexp.sig"
+                      (registry-name provider)))
+        (let* ((tmp-dir (%reg-make-temp-dir "lilac-pkg-list"))
+               (tmp-idx (format nil "~A/packages-index.sexp" tmp-dir))
+               (tmp-sig (format nil "~A/packages-index.sexp.sig" tmp-dir)))
+          (unwind-protect
+               (progn
+                 (%reg-write-file-atomic tmp-idx index-text :mode #o600)
+                 (%reg-write-file-atomic tmp-sig sig-text :mode #o600)
+                 (setf sig-result
+                       (verify-registry-index-signature
+                        tmp-idx tmp-sig (registry-trusted-keys provider))))
+            (%reg-remove-tree tmp-dir))))
+      (let* ((index (read-registry-index-string index-text :allowed-arches *package-allowed-arches*))
+             (rows nil))
+        (dolist (ch (getf index :channels))
+          (let ((ch-name (getf ch :name))
+                (ch-slot (getf ch :slot))
+                (ch-arch (getf ch :arch))
+                (ch-latest (getf ch :latest)))
+            (when (and (eq ch-slot :pkg)
+                       (or (null channel) (string= channel ch-name))
+                       (or (null arch) (eq arch ch-arch) (eq ch-arch :any)))
+              (dolist (entry (getf ch :entries))
+                (multiple-value-bind (compat-p reasons)
+                    (check-generation-abi entry :host-abi host-abi :entry-arch ch-arch)
+                  (push (list :registry (registry-name provider)
+                              :channel ch-name
+                              :slot ch-slot
+                              :arch ch-arch
+                              :id (getf entry :id)
+                              :latest-p (and ch-latest (string= ch-latest (getf entry :id)))
+                              :created-at (getf entry :created-at)
+                              :size-bytes (getf entry :size-bytes)
+                              :sha256 (getf entry :sha256)
+                              :blob (getf entry :blob)
+                              :description (or (getf entry :description) "")
+                              :abi-requires (getf entry :abi-requires)
+                              :abi-compatible-p compat-p
+                              :abi-reasons reasons
+                              :git (getf entry :git))
+                        rows))))))
+        (values (nreverse rows) sig-result index)))))
+
+(defgeneric publish-package-to-registry
+    (provider &key bundle-path channel arch entry-id description abi-requires git signing-key
+                   set-latest created-at on-progress)
+  (:documentation "Hash, index, sign, and atomically publish a Tier 2 package bundle to PROVIDER."))
+
+(defmethod publish-package-to-registry ((provider generation-registry-provider)
+                                        &key bundle-path channel (arch :any) entry-id
+                                             (description "") abi-requires git signing-key
+                                             (set-latest t) (created-at (get-universal-time))
+                                             on-progress)
+  (unless (%build-file-p bundle-path)
+    (%reg-error :publish "Package bundle archive not found: ~A" bundle-path))
+  (unless (%reg-pkg-channel-p channel)
+    (%reg-error :publish "Package channel must start with pkg/ (got ~S)" channel))
+  (unless (member arch *package-allowed-arches* :test #'eq)
+    (%reg-error :publish "Unsupported package arch ~S" arch))
+  (unless (%slug-p entry-id)
+    (%reg-error :publish "Invalid package entry ID: ~S" entry-id))
+  (let* ((sha256 (compute-file-sha256 bundle-path))
+         (size-bytes (or (%build-file-size bundle-path) 0))
+         (blob-rel (format nil "blobs/~A.tar.zst" sha256))
+         (base-index
+           (handler-case
+               (multiple-value-bind (idx-text)
+                   (registry-fetch-packages-index provider)
+                 (read-registry-index-string idx-text :allowed-arches *package-allowed-arches*))
+             (registry-error ()
+               (empty-registry-index :registry (registry-name provider)
+                                     :updated-at created-at))))
+         (entry (append (list :id entry-id
+                              :created-at created-at
+                              :description description
+                              :blob blob-rel
+                              :sha256 sha256
+                              :size-bytes size-bytes)
+                        (when abi-requires (list :abi-requires abi-requires))
+                        (when git (list :git git))))
+         (new-index (registry-index-upsert-entry
+                     base-index
+                     :channel channel
+                     :slot :pkg
+                     :arch arch
+                     :entry entry
+                     :set-latest set-latest
+                     :updated-at created-at
+                     :allowed-arches *package-allowed-arches*))
+         (index-text (render-registry-index-string new-index :allowed-arches *package-allowed-arches*))
+         (sig-text nil)
+         (tmp-dir (%reg-make-temp-dir "lilac-pkg-pub")))
+    (unwind-protect
+         (progn
+           (when signing-key
+             (let* ((tmp-idx (format nil "~A/packages-index.sexp" tmp-dir))
+                    (tmp-sig (format nil "~A/packages-index.sexp.sig" tmp-dir)))
+               (%reg-write-file-atomic tmp-idx index-text :mode #o644)
+               (sign-registry-index-file tmp-idx signing-key :output-sig-path tmp-sig)
+               (setf sig-text (%reg-read-text-file tmp-sig :sign))))
+           (registry-publish-package-bundle provider
+                                            :blob-path bundle-path
+                                            :blob-rel-path blob-rel
+                                            :index-text index-text
+                                            :sig-text sig-text
+                                            :on-progress on-progress)
+           (list :registry (registry-name provider)
+                 :channel channel
+                 :slot :pkg
+                 :arch arch
+                 :id entry-id
+                 :blob blob-rel
+                 :sha256 sha256
+                 :size-bytes size-bytes
+                 :signed-p (not (null sig-text))
+                 :index new-index))
+      (%reg-remove-tree tmp-dir))))
+
+(defmethod publish-package-to-registry ((provider herbarium-registry-provider)
+                                        &key bundle-path channel (arch :any) entry-id
+                                             (description "") abi-requires git signing-key
+                                             (set-latest t) created-at on-progress)
+  (declare (ignore signing-key created-at))
+  (unless (%build-file-p bundle-path)
+    (%reg-error :publish "Package bundle archive not found: ~A" bundle-path))
+  (unless (%reg-pkg-channel-p channel)
+    (%reg-error :publish "Package channel must start with pkg/ (got ~S)" channel))
+  (unless (member arch *package-allowed-arches* :test #'eq)
+    (%reg-error :publish "Unsupported package arch ~S" arch))
+  (unless (%slug-p entry-id)
+    (%reg-error :publish "Invalid package entry ID: ~S" entry-id))
+  (let* ((sha256 (compute-file-sha256 bundle-path))
+         (size-bytes (or (%build-file-size bundle-path) 0))
+         (blob-rel (format nil "blobs/~A.tar.zst" sha256))
+         (base (registry-base-url provider))
+         (put-url (format nil "~A/v1/blobs/~A.tar.zst" base sha256))
+         (pub-url (format nil "~A/v1/packages/publish" base))
+         (payload (append (list :channel channel
+                                :slot :pkg
+                                :arch arch
+                                :id entry-id
+                                :sha256 sha256
+                                :description (or description "")
+                                :set-latest (and set-latest t))
+                          (when abi-requires (list :abi-requires abi-requires))
+                          (when git (list :git git))))
+         (payload-text (with-standard-io-syntax
+                         (let ((*print-case* :downcase)
+                               (*print-pretty* nil)
+                               (*print-readably* nil))
+                           (format nil "~S~%" payload))))
+         (tmp-dir (%reg-make-temp-dir "lilac-herb-pkg-pub"))
+         (payload-file (format nil "~A/publish.sexp" tmp-dir)))
+    (unwind-protect
+         (%reg-with-curl-auth-args
+          provider
+          (lambda (auth-args)
+            (%reg-emit-progress on-progress :upload-blob 1 2 :running
+                                (format nil "Uploading ~A to Herbarium ~A"
+                                        blob-rel (registry-name provider)))
+            (%reg-run "curl"
+                      (append auth-args (list "-fsSL" "-X" "PUT" "-T" bundle-path "--" put-url))
+                      :check t :stage :publish)
+            (%reg-emit-progress on-progress :publish 2 2 :running
+                                (format nil "Registering ~A on ~A/~A"
+                                        entry-id (registry-name provider) channel))
+            (%reg-write-file-atomic payload-file payload-text :mode #o600)
+            (multiple-value-bind (rc out)
+                (%reg-run "curl"
+                          (append auth-args
+                                  (list "-fsSL" "-X" "POST"
+                                        "-H" "Content-Type: application/x-sexp"
+                                        "--data-binary" (format nil "@~A" payload-file)
+                                        "--" pub-url))
+                          :check t :stage :publish)
+              (declare (ignore rc))
+              (let ((resp (%reg-read-pure-data-string out :publish)))
+                (unless (getf resp :ok)
+                  (%reg-error :publish "Herbarium /v1/packages/publish rejected: ~S" resp))
+                (list :registry (registry-name provider)
+                      :channel channel
+                      :slot :pkg
+                      :arch arch
+                      :id entry-id
+                      :blob blob-rel
+                      :sha256 sha256
+                      :size-bytes size-bytes
+                      :signed-p (and (getf resp :signed-p) t))))))
+      (%reg-remove-tree tmp-dir))))
+
+(defun plan-package-pull (provider &key channel entry-id
+                                        (host-abi (detect-host-abi))
+                                        (require-signature t)
+                                        (allow-abi-mismatch nil)
+                                        include-receipt on-progress)
+  "Fetch packages-index.sexp, verify Ed25519 signature (fail-closed by default), select entry,
+and run ABI compatibility preflight (with :arch :any compatible on all hosts)."
+  (multiple-value-bind (index-text sig-text)
+      (registry-fetch-packages-index provider)
+    (let ((sig-result nil))
+      (when require-signature
+        (unless sig-text
+          (%reg-error :verify "Fail-closed: registry ~A returned no packages-index.sexp.sig"
+                      (registry-name provider)))
+        (let* ((tmp-dir (%reg-make-temp-dir "lilac-pkg-plan"))
+               (tmp-idx (format nil "~A/packages-index.sexp" tmp-dir))
+               (tmp-sig (format nil "~A/packages-index.sexp.sig" tmp-dir)))
+          (unwind-protect
+               (progn
+                 (%reg-write-file-atomic tmp-idx index-text :mode #o600)
+                 (%reg-write-file-atomic tmp-sig sig-text :mode #o600)
+                 (setf sig-result
+                       (verify-registry-index-signature
+                        tmp-idx tmp-sig (registry-trusted-keys provider))))
+            (%reg-remove-tree tmp-dir))))
+      (%reg-emit-progress on-progress :preflight 1 1 :running
+                          (format nil "Checking package channel ~A" channel))
+      (let* ((index (read-registry-index-string index-text :allowed-arches *package-allowed-arches*))
+             (ch (registry-index-find-channel index channel)))
+        (unless ch
+          (%reg-error :plan "Package channel ~S not found in registry ~A" channel (registry-name provider)))
+        (unless (eq (getf ch :slot) :pkg)
+          (%reg-error :plan "Channel ~S is not a :pkg channel (slot ~S)" channel (getf ch :slot)))
+        (let ((entry (registry-index-find-entry ch entry-id)))
+          (unless entry
+            (%reg-error :plan "Package ~A not found in channel ~A of registry ~A"
+                        (or entry-id "<latest>") channel (registry-name provider)))
+          (multiple-value-bind (compat-p reasons)
+              (check-generation-abi entry :host-abi host-abi :entry-arch (getf ch :arch))
+            (when (and (not compat-p) (not allow-abi-mismatch))
+              (%reg-error :abi "ABI incompatibility for ~A/~A: ~{~A~^; ~}"
+                          channel (getf entry :id) reasons))
+            (list :registry (registry-name provider)
+                  :channel channel
+                  :slot :pkg
+                  :arch (getf ch :arch)
+                  :id (getf entry :id)
+                  :blob (getf entry :blob)
+                  :sha256 (getf entry :sha256)
+                  :size-bytes (getf entry :size-bytes)
+                  :description (getf entry :description)
+                  :abi-requires (getf entry :abi-requires)
+                  :abi-compatible-p compat-p
+                  :abi-reasons reasons
+                  :signature sig-result
+                  :receipt (when (and include-receipt sig-result)
+                             (let* ((principal (getf sig-result :principal))
+                                    (n (parse-integer principal :start (length "lilac-signer-"))))
+                               (list :index index-text :signature sig-text
+                                     :key (nth (1- n) (registry-trusted-keys provider)))))
+                  :entry entry)))))))
+
+(defun fetch-verified-package-bundle (provider plan dest-path &key on-progress)
+  "Download and SHA-256 verify the package bundle described by PLAN to DEST-PATH."
+  (fetch-verified-generation-bundle provider plan dest-path :on-progress on-progress))

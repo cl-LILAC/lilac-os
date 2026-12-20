@@ -503,6 +503,33 @@
    #:publish-generation-to-registry
    #:plan-generation-pull
    #:fetch-verified-generation-bundle
+   ;; Tier 2 Live Generix Packages
+   #:*package-allowed-arches*
+   #:*pkg-allowed-reload-modes*
+   #:package-error-condition
+   #:package-error-stage
+   #:package-error-message
+   #:registry-fetch-packages-index
+   #:registry-publish-package-bundle
+   #:list-remote-packages
+   #:publish-package-to-registry
+   #:plan-package-pull
+   #:fetch-verified-package-bundle
+   #:validate-package-manifest
+   #:read-package-manifest-string
+   #:read-package-manifest
+   #:render-package-manifest-string
+   #:build-package-bundle
+   #:build-and-push-package
+   #:verify-installed-package
+   #:pkg-store-status
+   #:pkg-store-install
+   #:pkg-store-activate
+   #:pkg-store-rollback
+   #:pkg-store-mark-unhealthy
+   #:pkg-store-remove
+   #:pkg-store-fork
+   #:pull-package
    ;; Declarative install-spec & persistent btrfs installer (lilac-install)
    #:install-spec-error
    #:install-error

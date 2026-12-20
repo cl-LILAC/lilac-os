@@ -1417,6 +1417,7 @@ Returns a plist describing global socket/format options and the parsed command."
           (:logs       (%ctl-parse-logs tail base))
           (:log-submit (%ctl-parse-log-submit tail base))
           (:world      (%ctl-parse-world tail base))
+          (:pkg        (%ctl-parse-pkg tail base))
           (:gen        (%ctl-parse-gen tail base))
           (:os         (%ctl-parse-os tail base))
           (:mounts     (%ctl-parse-no-arg-command :mounts tail base))
@@ -1680,6 +1681,10 @@ Returns a plist describing global socket/format options and the parsed command."
   (format stream "  world fetch-host host-ID --registry NAME --sha256 DIGEST~%")
   (format stream "  world pull [--id ID] [--sha256 DIGEST] [--channel CH] [--registry NAME] [--registries-config FILE]~%")
   (format stream "  world publish ID --channel CH [--no-latest] [--registry NAME] [--registries-config FILE] [--signing-key FILE]~%")
+  (format stream "  pkg status | list | remote-list [--registry NAME] [--channel CH]~%")
+  (format stream "  pkg pull ID [--version VER] [--channel CH] [--registry NAME] [--activate]~%")
+  (format stream "  pkg install BUNDLE.tar.zst [--activate] | activate ID VER|base | rollback ID [VER|base]~%")
+  (format stream "  pkg mark-unhealthy ID VER | remove ID VER [--force] | verify ID [VER] | fork ID [VER]~%")
   (format stream "  gen install <slot> <bundle.tar.zst> [--id ID] [--activate] [--no-trial]~%")
   (format stream "  gen remote-list [slot] [--registry NAME|URL] [--channel CH] [--arch ARCH] [--unsigned]~%")
   (format stream "  gen pull <slot> [--id ID] [--registry NAME|URL] [--channel CH] [--activate] [--no-trial] [--plan]~%")
@@ -2514,6 +2519,11 @@ output to STREAM. Returns (values structured-result exit-code)."
          (let ((result (%ctl-execute-world backend parsed-opts)))
            (emit result (lambda () (%ctl-print-world sub result stream))
                  (if (and (eq sub :verify) (not (eq (getf result :integrity) :intact))) 1 0))))
+
+        (:pkg
+         (let ((result (%ctl-execute-pkg backend parsed-opts)))
+           (emit result (lambda () (%ctl-print-pkg sub result stream))
+                 (if (and (eq sub :verify) (not (eq (getf result :integrity) :ok))) 1 0))))
 
         (:gen
          (ecase sub

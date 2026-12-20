@@ -116,6 +116,7 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
   (format stream "  host host-ID OUTPUT.tar.zst    Pack hardware userspace from a built checkout~%")
   (format stream "  host-baseline ROOT             Record stock files in a staged hardware image~%")
   (format stream "  publish <bundle.tar.zst> ...   Sign and publish an existing generation bundle archive~%")
+  (format stream "  pkg [options]                  Build and optionally publish a Tier 2 live Generix package~%")
   (format stream "  release <mode> --spec FILE ... Coordinated multi-arch fixture, preflight, publish or verify~%~%")
   (format stream "Desktop options:~%")
   (format stream "  --plan                         Validate inputs and print build plan without writing artifacts~%")
@@ -152,8 +153,98 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
   (format stream "Release options:~%")
   (format stream "  lilac-build release <fixture|preflight|publish|verify> --spec FILE~%")
   (format stream "              [--registry NAME] [--registries-config PATH] [--proof-dir DIR]~%")
-  (format stream "              [--signing-key KEY] [--sexp]~%")
+  (format stream "              [--signing-key KEY] [--sexp]~%~%")
+  (format stream "Package options:~%")
+  (format stream "  lilac-build pkg --source DIR --id ID --version VER [--arch any|x86_64|aarch64]~%")
+  (format stream "              [--entry-asd FILE] [--system SYS ...] [--reload-mode hot|reopen-windows|next-login]~%")
+  (format stream "              [--check-fn PKG:SYM] [--description TEXT] [--tag TAG]~%")
+  (format stream "              [--allow-untagged] [--allow-dirty] [--output PATH.tar.zst]~%")
+  (format stream "              [--push REGISTRY|URL] [--channel CH] [--signing-key KEY]~%")
+  (format stream "              [--registries-config PATH] [--no-latest] [--sexp]~%")
   (finish-output stream))
+
+(defun %build-parse-pkg-args (tail)
+  (let ((source-dir nil) (id nil) (version nil) (arch :any)
+        (systems nil) (entry-asd nil) (desc "") (generix-api 1)
+        (reload-mode :hot) (check-fn nil) (shims nil) (tag nil)
+        (allow-untagged nil) (allow-dirty nil) (repo-name nil)
+        (output-path nil) (push-target nil) (channel nil)
+        (signing-key nil) (reg-cfg nil) (set-latest t) (sexp nil))
+    (flet ((need-val (flag)
+             (unless tail
+               (return-from %build-parse-pkg-args
+                 (list :mode :error :error (format nil "Missing argument after ~A" flag))))
+             (pop tail)))
+      (loop while tail do
+        (let ((tok (pop tail)))
+          (cond
+            ((or (string= tok "-h") (string= tok "--help"))
+             (return-from %build-parse-pkg-args (list :mode :help)))
+            ((string= tok "--sexp") (setf sexp t))
+            ((string= tok "--allow-untagged") (setf allow-untagged t))
+            ((string= tok "--allow-dirty") (setf allow-dirty t))
+            ((string= tok "--no-latest") (setf set-latest nil))
+            ((string= tok "--source") (setf source-dir (need-val tok)))
+            ((string= tok "--id") (setf id (need-val tok)))
+            ((string= tok "--version") (setf version (need-val tok)))
+            ((string= tok "--arch") (setf arch (need-val tok)))
+            ((string= tok "--entry-asd") (setf entry-asd (need-val tok)))
+            ((string= tok "--system") (push (need-val tok) systems))
+            ((string= tok "--systems")
+             (dolist (s (%split-char (need-val tok) #\,))
+               (when (plusp (length s)) (push s systems))))
+            ((string= tok "--reload-mode") (setf reload-mode (need-val tok)))
+            ((string= tok "--check-fn") (setf check-fn (need-val tok)))
+            ((string= tok "--shim") (push (need-val tok) shims))
+            ((string= tok "--description") (setf desc (need-val tok)))
+            ((string= tok "--generix-api")
+             (let ((n (parse-integer (need-val tok) :junk-allowed t)))
+               (unless (and n (>= n 1))
+                 (return-from %build-parse-pkg-args
+                   (list :mode :error :error "--generix-api must be a positive integer")))
+               (setf generix-api n)))
+            ((string= tok "--tag") (setf tag (need-val tok)))
+            ((string= tok "--repo-name") (setf repo-name (need-val tok)))
+            ((or (string= tok "-o") (string= tok "--output")) (setf output-path (need-val tok)))
+            ((or (string= tok "--push") (string= tok "--registry")) (setf push-target (need-val tok)))
+            ((string= tok "--channel") (setf channel (need-val tok)))
+            ((string= tok "--signing-key") (setf signing-key (need-val tok)))
+            ((string= tok "--registries-config") (setf reg-cfg (need-val tok)))
+            (t
+             (return-from %build-parse-pkg-args
+               (list :mode :error :error (format nil "Unknown pkg option ~S" tok))))))))
+    (unless source-dir
+      (return-from %build-parse-pkg-args (list :mode :error :error "pkg requires --source <dir>")))
+    (unless id
+      (return-from %build-parse-pkg-args (list :mode :error :error "pkg requires --id <pkg-id>")))
+    (unless version
+      (return-from %build-parse-pkg-args (list :mode :error :error "pkg requires --version <semver>")))
+    (unless (or output-path push-target)
+      (return-from %build-parse-pkg-args
+        (list :mode :error :error "pkg requires --output PATH and/or --push REGISTRY|URL")))
+    (list :mode :pkg
+          :source-dir source-dir
+          :id id
+          :version version
+          :arch arch
+          :systems (nreverse systems)
+          :entry-asd entry-asd
+          :description desc
+          :generix-api generix-api
+          :reload-mode reload-mode
+          :check-fn check-fn
+          :shims (nreverse shims)
+          :tag tag
+          :allow-untagged allow-untagged
+          :allow-dirty allow-dirty
+          :repo-name repo-name
+          :output-path output-path
+          :push-target push-target
+          :channel channel
+          :signing-key signing-key
+          :registries-config reg-cfg
+          :set-latest set-latest
+          :sexp sexp)))
 
 (defun %build-parse-release-args (tail)
   (when (null tail)
@@ -297,11 +388,13 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
        (return-from parse-build-cli-args (list :mode :host-baseline :root (second argv))))
       ((string= first-arg "publish")
        (return-from parse-build-cli-args (%build-parse-publish-args (rest argv))))
+      ((string= first-arg "pkg")
+       (return-from parse-build-cli-args (%build-parse-pkg-args (rest argv))))
       ((string= first-arg "release")
        (return-from parse-build-cli-args (%build-parse-release-args (rest argv))))
       ((string/= first-arg "desktop")
        (return-from parse-build-cli-args
-         (list :mode :error :error (format nil "Unknown subcommand ~S (expected desktop, host, host-baseline, publish or release)" first-arg))))))
+         (list :mode :error :error (format nil "Unknown subcommand ~S (expected desktop, host, host-baseline, publish, pkg or release)" first-arg))))))
   (let ((plan-only nil)
         (install-p nil)
         (activate-p nil)
@@ -432,6 +525,60 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
                    (%host-write-stock root (%host-manifest "host-image" (%host-file-digests root)))))
              (sb-ext:exit :code 0))
          (error (e) (format *error-output* "Host build failed. ~A~%" e) (sb-ext:exit :code 1))))
+      (:pkg
+       (handler-case
+           (let* ((progress-fn
+                    (lambda (ev)
+                      (if sexp
+                          (%build-print-sexp (list :event :progress :data ev) *error-output*)
+                          (format *standard-output* "[~D/~D] ~A~%"
+                                  (getf ev :step) (getf ev :total) (getf ev :message)))
+                      (finish-output *standard-output*)))
+                  (res (build-and-push-package
+                        :source-dir (getf opts :source-dir)
+                        :id (getf opts :id)
+                        :version (getf opts :version)
+                        :arch (getf opts :arch)
+                        :systems (getf opts :systems)
+                        :entry-asd (getf opts :entry-asd)
+                        :description (getf opts :description)
+                        :generix-api (getf opts :generix-api)
+                        :reload-mode (getf opts :reload-mode)
+                        :check-fn (getf opts :check-fn)
+                        :shims (getf opts :shims)
+                        :tag (getf opts :tag)
+                        :allow-untagged (getf opts :allow-untagged)
+                        :allow-dirty (getf opts :allow-dirty)
+                        :repo-name (getf opts :repo-name)
+                        :output-path (getf opts :output-path)
+                        :push-target (getf opts :push-target)
+                        :channel (getf opts :channel)
+                        :signing-key (getf opts :signing-key)
+                        :registries-config (getf opts :registries-config)
+                        :set-latest (getf opts :set-latest)
+                        :on-progress progress-fn))
+                  (pub (getf res :published)))
+             (if sexp
+                 (%build-print-sexp (list* :ok t res) *standard-output*)
+                 (progn
+                   (format *standard-output*
+                           "~%Built package ~A ~A (:arch ~(~A~), ~D files, ~D bytes)~@[ -> ~A~]"
+                           (getf res :id) (getf res :version) (getf res :arch)
+                           (getf res :file-count) (getf res :size-bytes)
+                           (getf res :output-path))
+                   (when pub
+                     (format *standard-output*
+                             " (pushed: ~A/~A~:[ unsigned~; signed~])"
+                             (getf pub :registry) (getf pub :channel) (getf pub :signed-p)))
+                   (terpri *standard-output*)))
+             (finish-output *standard-output*)
+             (sb-ext:exit :code 0))
+         (error (c)
+           (if sexp
+               (%build-print-sexp (list :ok nil :error (princ-to-string c)) *error-output*)
+               (format *error-output* "lilac-build pkg: ~A~%" c))
+           (finish-output *error-output*)
+           (sb-ext:exit :code 1))))
       (:release
        (handler-case
            (let* ((signing-key (or (getf opts :signing-key)

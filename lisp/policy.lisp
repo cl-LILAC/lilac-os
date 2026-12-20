@@ -23,12 +23,14 @@
     (:match (:group "seat")
      :ops (:power-inhibit :power-release :power-set-backlight :power-set-profile :audio-set-volume :audio-set-mute :audio-set-default
            :world-status :epoch-inventory :epoch-request :epoch-result :epoch-cancel :world-ready :world-fork :world-freeze :world-thaw
-           :world-install :world-trial :world-confirm :world-rollback :world-discard)
+           :world-install :world-trial :world-confirm :world-rollback :world-discard
+           :pkg-status :pkg-install :pkg-activate :pkg-rollback :pkg-mark-unhealthy :pkg-remove :pkg-fork)
      :action :allow)
     (:match (:group "wheel")
      :ops (:power-inhibit :power-release :power-set-backlight :power-set-profile :audio-set-volume :audio-set-mute :audio-set-default
            :world-status :epoch-inventory :epoch-request :epoch-result :epoch-cancel :world-ready :world-fork :world-freeze :world-thaw
-           :world-install :world-trial :world-confirm :world-rollback :world-discard)
+           :world-install :world-trial :world-confirm :world-rollback :world-discard
+           :pkg-status :pkg-install :pkg-activate :pkg-rollback :pkg-mark-unhealthy :pkg-remove :pkg-fork)
      :action :allow)
     (:match (:group "wheel")
      :ops (:net-up :net-down :net-dhcp :net-set-dns
