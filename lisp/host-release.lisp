@@ -18,6 +18,27 @@
                  (%generation-error "Changed owner, mode or file type at /~A. Review before updating." file))))
     path))
 
+(defun %host-diff-lines (path)
+  ;; READ-LINE's second value distinguishes "text" from "text\n".
+  (with-open-file (in path)
+    (loop for (line partial) = (multiple-value-list (read-line in nil))
+          while line collect (cons line partial))))
+
+(defun %host-fallback-diff (stock path)
+  (let* ((before (%host-diff-lines stock)) (after (%host-diff-lines path))
+         (first (mismatch before after :test #'equal)))
+    (when first
+      (let ((suffix (loop for a in (reverse (nthcdr first before))
+                          for b in (reverse (nthcdr first after)) while (equal a b) count t)))
+        (with-output-to-string (out)
+          (format out "@@ line ~D @@~%" (1+ first))
+          (flet ((emit (prefix lines)
+                   (loop for (text . partial) in (subseq lines first (- (length lines) suffix))
+                         do (format out "~A~A~%" prefix text)
+                            (when partial (write-line "\\ No newline at end of file" out)))))
+            (emit "-" before)
+            (emit "+" after)))))))
+
 (defun %host-text-diff (stock path)
   ;; Older hardware images lack diffutils. Show the changed range on those
   ;; machines, without invoking Git or loading any repository configuration.
@@ -25,22 +46,39 @@
     (multiple-value-bind (code output)
         (%reg-run "diff" (list "-u" "--label" "stock" "--label" "local" "--" stock path) :check nil)
       (when (= code 1) (return-from %host-text-diff output))))
-  (let* ((before (uiop:read-file-lines stock)) (after (uiop:read-file-lines path))
-         (first (or (mismatch before after :test #'equal) 0))
-         (suffix (loop for a in (reverse (nthcdr first before))
-                       for b in (reverse (nthcdr first after)) while (equal a b) count t)))
-    (format nil "@@ line ~D @@~%~{+~A~%~}~{-~A~%~}" (1+ first)
-            (subseq after first (- (length after) suffix))
-            (subseq before first (- (length before) suffix)))))
+  (%host-fallback-diff stock path))
 
-(defun %host-conflict (root file path kind expected)
-  (let* ((stock (format nil "~A/~A" (%host-stock root) (%host-leaf file)))
-         (diff (when (and (not (eq kind :binary)) (<= (%build-file-size path) 262144)
-                          (equal expected (compute-file-sha256 stock)))
-                 (ignore-errors (%host-text-diff stock path)))))
-    (%session-error :operation-failed "Local edits to /~A. Review against /usr/local/share/lilac/stock before updating.~%~A"
-                    file (if diff (subseq diff 0 (min 3072 (length diff)))
-                             (format nil "- ~A~%+ ~A" expected (compute-file-sha256 path))))))
+(defun %host-stock-change (root file kind expected)
+  (handler-case
+      (let* ((path (%host-regular root file kind))
+             (actual (compute-file-sha256 path)))
+        (unless (equal expected actual)
+          ;; A missing, untrusted or unreadable reference cannot authorize
+          ;; changes. Report digests even when we cannot show a text diff.
+          (or (when (and (not (eq kind :binary)) (<= (%build-file-size path) 262144))
+                (ignore-errors
+                  (let* ((ref (format nil "usr/local/share/lilac/stock/~A" (%host-leaf file)))
+                         (stock (%host-regular root ref :config)))
+                    (when (and (<= (%build-file-size stock) 262144)
+                               (equal expected (compute-file-sha256 stock)))
+                      (%host-text-diff stock path)))))
+              (format nil "- ~A~%+ ~A" expected actual))))
+    ;; Never read through an unsafe path. Continue checking the other files.
+    ((or os-generation-error sb-posix:syscall-error) (e) (princ-to-string e))))
+
+(defun %host-report-conflicts (changes)
+  ;; Put every path first and share the preview budget across changed files.
+  (let ((limit (floor 3072 (length changes))))
+    (%session-error :operation-failed
+                    "Local edits to ~{/~A~^, ~}. Review against /usr/local/share/lilac/stock before updating.~%~A"
+                    (mapcar #'car changes)
+                    (with-output-to-string (out)
+                      (loop for (file . diff) in changes
+                            for section = (format nil "/~A~%~A~%" file diff)
+                            do (if (<= (length section) limit)
+                                   (write-string section out)
+                                   (progn (write-string section out :end (- limit 4))
+                                          (write-line "..." out))))))))
 
 (defun %host-check-stock (root &optional baseline)
   (when (%exists-p (format nil "~A/var/lib/pacman/db.lck" root))
@@ -48,12 +86,13 @@
   (let* ((manifest (or baseline (%host-read-manifest (%host-stock root))))
          (files (getf manifest :files)))
     (unless (and (equal manifest (%host-manifest (getf manifest :id) files))
-                 (equal (mapcar #'first files) (mapcar #'first *host-files*)))
+                 (equal (mapcar #'first files) (mapcar #'first *host-files*))
+                 (every #'%reg-hex64-p (mapcar #'second files)))
       (%generation-error "Invalid hardware host baseline"))
-    (loop for (file kind) in *host-files* for (nil expected) in files
-          for path = (%host-regular root file kind)
-          unless (and (%reg-hex64-p expected) (equal expected (compute-file-sha256 path)))
-            do (%host-conflict root file path kind expected))
+    (let ((changes (loop for (file kind) in *host-files* for (nil expected) in files
+                         for diff = (%host-stock-change root file kind expected)
+                         when diff collect (cons file diff))))
+      (when changes (%host-report-conflicts changes)))
     manifest))
 
 (defun %host-populate (root payload manifest baseline)
@@ -196,8 +235,20 @@
       (let ((pids (%host-core-pids (list-os-services (make-cl-init-backend :timeout-seconds 1)))))
         (when pids (list (%session-record-id rec) (%session-record-compositor-pid rec) pids))))))
 
-(defun %host-finish-trial (srv provider trial)
-  (let* ((pin (getf trial :desktop)) (uid (getf trial :uid))
+(defun %host-schedule-desktop (srv slot trial pin)
+  (let* ((uid (getf trial :uid)) (selection (%world-selection slot uid))
+         (peer (%epoch-fresh-peer srv (list :uid uid :user (getf trial :user)))))
+    (unless (%epoch-allowed srv peer :world-trial)
+      (%generation-error "Desktop trials denied by the new host policy"))
+    (unless (and (null (getf selection :trial))
+                 (equal (getf trial :login) (getf selection :active))
+                 (equal (getf trial :login) (getf selection :known-good)))
+      (%generation-error "Desktop selection changed"))
+    (%host-desktop slot uid pin (getf trial :registry))
+    (%world-select slot uid :world-trial (getf pin :id))))
+
+(defun %host-finish-trial (srv provider trial session)
+  (let* ((pin (getf trial :desktop))
          (slot (%slot-directory (%session-world-root (%epoch-session-provider srv)) :desktop)))
     (%call-with-generation-lock slot
       (lambda ()
@@ -206,19 +257,18 @@
         ;; Confirm once. Never retry or replay the personal selection if the
         ;; account changed its mind or its pinned archive is no longer usable.
         (provider-confirm-snapshot provider)
-        (setf (%host-check srv) nil (%host-message srv) "Host confirmed. Desktop unchanged.")
-        (when pin
-          (let ((selection (%world-selection slot uid)))
-            (let ((peer (%epoch-fresh-peer srv (list :uid uid :user (getf trial :user)))))
-              (unless (%epoch-allowed srv peer :world-trial)
-                (%generation-error "Desktop trials denied by the new host policy")))
-            (unless (and (null (getf selection :trial))
-                         (equal (getf trial :login) (getf selection :active))
-                         (equal (getf trial :login) (getf selection :known-good)))
-              (%generation-error "Desktop selection changed"))
-            (%host-desktop slot uid pin (getf trial :registry))
-            (%world-select slot uid :world-trial (getf pin :id))
-            (setf (%host-message srv) "Host confirmed. Sign out and back in for the desktop trial.")))))))
+        (setf (%host-check srv) nil)
+        (flet ((notice (text &optional selection)
+                 (make-host-notice :text text :uid (getf trial :uid) :user (getf trial :user)
+                                   :session session :desktop (getf selection :trial)
+                                   :token (getf selection :trial-token))))
+          (setf (%host-notice srv)
+                (if pin
+                    (handler-case
+                        (notice "Host confirmed. Sign out and back in for the desktop trial."
+                                (%host-schedule-desktop srv slot trial pin))
+                      (error (e) (notice (format nil "Host confirmed. Desktop trial skipped. ~A" e))))
+                    (notice "Host confirmed. Desktop unchanged."))))))))
 
 (defun %host-health-tick (srv)
   ;; Only inspect the boot ledger once on normal boots. A process restart or
@@ -229,18 +279,17 @@
           (let* ((provider (find-host-provider srv :snapshot))
                  (trial (%host-current-trial provider)))
             (cond
-              ((null trial) (setf (%host-check srv) nil (%host-message srv) nil))
+              ((null trial) (setf (%host-check srv) nil (%host-notice srv) nil))
               (t
                (let* ((sample (%host-health-sample srv trial))
                       (since (if (and sample (listp check) (equal trial (getf check :trial))
                                       (equal sample (getf check :sample)))
                                  (getf check :since) now)))
                  (setf (%host-check srv) (list :trial trial :next (+ now 2) :sample sample :since since)
-                       (%host-message srv) "Waiting for core services and 20 seconds of stable login.")
+                       (%host-notice srv) (make-host-notice
+                                           :text "Waiting for core services and 20 seconds of stable login."))
                  (when (and sample (>= (- now since) 20) (not (%epoch-busy-p srv)))
-                   (%host-finish-trial srv provider trial))))))
+                   (%host-finish-trial srv provider trial (first sample)))))))
         (error (e)
-          (if (%host-check srv)
-              (setf (%host-check srv) (list :next (+ now 5))
-                    (%host-message srv) (format nil "Health checks pending. ~A" e))
-              (setf (%host-message srv) (format nil "Host confirmed. Desktop trial skipped. ~A" e))))))))
+          (setf (%host-check srv) (list :next (+ now 5))
+                (%host-notice srv) (make-host-notice :text (format nil "Health checks pending. ~A" e))))))))

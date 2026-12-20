@@ -40,7 +40,7 @@
    (power-policy :accessor %power-policy :initform (copy-list *default-power-policy*))
    (inhibitors :accessor %inhibitors :initform nil)
    (host-check :initform :initial :accessor %host-check)
-   (host-message :initform nil :accessor %host-message)
+   (host-notice :initform nil :accessor %host-notice)
    (epoch-requests :initform nil :accessor %epoch-requests)
    (ticket-store       :initarg :ticket-store       :reader   hostd-server-ticket-store
                        :initform (make-auth-ticket-store))
@@ -697,15 +697,19 @@ Returns (values actual-peer policy-peer)."
          (snapshot (find-host-provider srv :snapshot))
          (os (when (typep snapshot 'btrfs-snapshot-provider) (%btrfs-running-id snapshot)))
          (os-meta (and os (getf (%btrfs-read-descriptor snapshot os) :metadata)))
-         (state (copy-list (%world-selection slot uid))))
+         (state (copy-list (%world-selection slot uid)))
+         (token (getf state :trial-token)))
+    ;; Epoch checks the private identifiers from this same observation. Only
+    ;; the primary value is public. Never put a trial token in an RPC reply.
     (remf state :trial-token)
-    (append (list :generations-root root :user-generation-dir personal
-                  :work-root (%world-work-root root uid)
-                  :ids (sort (union local system :test #'equal) #'string<)
-                  :user-ids local :running (and running (%session-world-id running))
-                  :ready-p (and running (%session-record-trial-ready-p running))
-                  :os-snapshot os :os-restore-id (getf os-meta :restore-id))
-            state)))
+    (values (append (list :generations-root root :user-generation-dir personal
+                          :work-root (%world-work-root root uid)
+                          :ids (sort (union local system :test #'equal) #'string<)
+                          :user-ids local :running (and running (%session-world-id running))
+                          :ready-p (and running (%session-record-trial-ready-p running))
+                          :os-snapshot os :os-restore-id (getf os-meta :restore-id))
+                    state)
+            (and running (%session-record-id running)) token)))
 
 (defun %hostd-world-request (srv op args peer)
   (%hostd-world-args op args)

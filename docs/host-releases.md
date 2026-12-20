@@ -49,6 +49,11 @@ ID and digest before approving.
    and the sealed files verify. A failure between these two ledger writes
    leaves the host confirmed. Use Local to retry the desktop. A failed
    desktop login follows the existing [Save World](save-world.md) fallback.
+   The sign-out prompt belongs to the approving login and the exact pending
+   desktop trial. If the desktop stays unchanged, check the approving
+   account's `:host-update` in `lilac-ctl world inventory --sexp` during
+   that login for details. A client that only shows banners for pending
+   trials can hide a skipped trial.
 
 ### Stock conflicts
 
@@ -59,12 +64,56 @@ and kernel-sync scripts and their hook definitions, `services.lisp` and
 staging. Package transactions, PID 1, kernel, firmware and EFI are separate.
 
 Hostd compares each owned file with the installed baseline, including before
-writing the new snapshot. An edit blocks the update. Review the bounded diff
-in Epoch and compare with the full text under `/usr/local/share/lilac/stock/`.
-Binary changes show hashes. Restore the original after preserving local
-changes. Move local services to `/etc/lilac/services.d/`. A custom stock
-policy requires explicit reconciliation. Registry pins, PAM configuration,
-local service definitions, home and desktop forks stay on the machine.
+writing the new snapshot. An edit blocks the update. Epoch lists all
+conflicting paths first, then shares a 3,072-character preview across them.
+A minus marks stock text and a plus marks local text. Compare the full
+files with `/usr/local/share/lilac/stock/`. Binary changes show hashes.
+Preserve local changes before restoring the original. Move local services
+to `/etc/lilac/services.d/`. A custom stock policy requires explicit
+reconciliation. Registry pins, PAM configuration, local service
+definitions, home and desktop forks stay on the machine.
+
+## Future migration from v1 to v2
+
+The current hardware profile is fixed at 14 destinations. Both the archive
+and the saved text copies use unique basenames. The manifest reserves
+`bundle-manifest.sexp`. A v1 receiver checks the exact list, so simply adding
+a fifteenth file would strand existing receivers.
+
+The approved migration uses two ordinary host releases and two boots. This
+is a plan for a future format change. The current bootstrap stays on v1.
+
+1. **Boot the bridge.** Publish a signed v1 release with the same 14 paths,
+   flat layout and v1 stock baseline. Its new hostd must read and verify
+   both v1 and v2 baselines and bundles. Approve it in Epoch, reboot and
+   let the normal health checks confirm it. Keep it discoverable for
+   machines that skip releases. Give it a distinct desktop recommendation
+   if needed so the newest host for a shared desktop cannot hide the bridge
+   in a v1 client.
+2. **Boot v2.** Once the running, confirmed receiver supports v2, offer a
+   separately signed and locally approved v2 release. Verify the old stock
+   against its v1 baseline before migrating the new snapshot. Write and
+   verify the v2 baseline there. Reboot and confirm as usual. A failed
+   trial must still return to the bridge with its original baseline. Keep
+   the earlier v1 rollback pair usable too.
+
+The goal is to cover every installed component the cl-LILAC OS project
+supplies. Add `/usr/local/bin/glish` and `/usr/local/lib/libglish_spawn.so`
+as a matched pair, including on machines that previously omitted them.
+Bring `/usr/local/bin/cl-init` and `/usr/local/libexec/lilac-spawn` under
+the same model once their compatibility, PID 1 handoff and fallback have
+been rehearsed together. Updating the root's PID 1 binary leaves the early
+initramfs and shared ESP untouched. Kernel, firmware, EFI and pacman
+maintenance still have separate recovery requirements.
+
+Store v2 payloads and stock by validated relative path. The receiver must
+explicitly authorize each destination, type and mode. Reject duplicate or
+ambiguous paths, links and traversal. A new destination must be absent
+unless its existing contents can be verified against a trusted previous
+release. Stop for review on an unknown local build, a partial pair or an
+edited file. Retire a managed file only when it still matches its recorded
+stock. Keep machine configuration, trust pins and local overrides outside
+the managed list. A wildcard such as `etc/lilac/*` would include them.
 
 ## Publish a pair
 

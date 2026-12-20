@@ -158,17 +158,38 @@
                   "Sign in to a managed desktop to request system operations."))))
     (list :available (null reason) :reason reason :operations ops)))
 
+(defstruct host-notice text uid user reboot session desktop token)
+
+(defun %host-update-for (srv peer status state session token)
+  ;; A second account may have selected the very same desktop. Even the
+  ;; approving account can cancel and re-queue it during the same login.
+  (let ((note (%host-notice srv)))
+    (when (and note
+               (or (null (host-notice-uid note))
+                   (and (eql (host-notice-uid note) (getf peer :uid))
+                        (equal (host-notice-user note) (getf peer :user))))
+               (or (null (host-notice-reboot note))
+                   (equal (host-notice-reboot note) (getf state :trial)))
+               (or (null (host-notice-session note))
+                   (equal (host-notice-session note) session))
+               (or (null (host-notice-desktop note))
+                   (and token (equal (host-notice-token note) token)
+                        (equal (host-notice-desktop note) (getf status :trial))
+                        (equal (getf status :trial) (getf status :active))
+                        (not (equal (getf status :active) (getf status :running))))))
+      (host-notice-text note))))
+
 (defun %epoch-inventory (srv peer)
   (unless (%epoch-allowed srv peer :world-status)
     (%session-error :permission-denied "World inventory denied by policy"))
-  (let* ((uid (getf peer :uid))
-         (status (%epoch-status srv uid))
-         (mounts (%epoch-mounts))
-         (snapshot (and (%epoch-allowed srv peer :os-list) (find-host-provider srv :snapshot)))
-         (state (%epoch-state snapshot status))
-         (approval (%epoch-approval-availability srv peer state)))
-    (list :status status :forks (%epoch-forks status uid)
-          :snapshots (%epoch-snapshot-rows snapshot status) :os-state state
-          :volumes (remove "/" mounts :test #'equal :key (lambda (vol) (getf vol :mount)))
-          :host-update (%host-message srv) :approval approval
-          :replication (%replica-inventory mounts approval uid))))
+  (let ((uid (getf peer :uid)))
+    (multiple-value-bind (status session token) (%epoch-status srv uid)
+      (let* ((mounts (%epoch-mounts))
+             (snapshot (and (%epoch-allowed srv peer :os-list) (find-host-provider srv :snapshot)))
+             (state (%epoch-state snapshot status))
+             (approval (%epoch-approval-availability srv peer state)))
+        (list :status status :forks (%epoch-forks status uid)
+              :snapshots (%epoch-snapshot-rows snapshot status) :os-state state
+              :volumes (remove "/" mounts :test #'equal :key (lambda (vol) (getf vol :mount)))
+              :host-update (%host-update-for srv peer status state session token)
+              :approval approval :replication (%replica-inventory mounts approval uid))))))

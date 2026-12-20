@@ -241,8 +241,10 @@
     (ecase op
       (:host-stage
        (%host-stage provider plan (%er-parameters r) peer)
-       (setf (%host-message srv) (format nil "Reboot to try ~A. Sign in to confirm health." id))
-       (return-from %epoch-apply (%epoch-finish r :done (%host-message srv))))
+       (let ((text (format nil "Reboot to try ~A. Sign in to confirm health." id)))
+         (setf (%host-notice srv) (make-host-notice :text text :reboot id
+                                                    :uid (getf peer :uid) :user (getf peer :user)))
+         (return-from %epoch-apply (%epoch-finish r :done text))))
       (:os-create (provider-create-snapshot provider id :source-subvol (getf plan :source)
                                            :description "Generix Epoch"))
       (:os-activate (provider-activate-snapshot provider id :trial t :max-trial-boots 1))

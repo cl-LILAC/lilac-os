@@ -176,6 +176,14 @@ healthy core services promotes the host. Then hostd can schedule the approved
 personal desktop trial. The two ledgers have separate rollback boundaries.
 See [Host releases](host-releases.md) for publication, migration and recovery.
 
+On 2026-12-19 we chose a [two-boot bridge to v2](host-releases.md#future-migration-from-v1-to-v2).
+Keep the 14-file v1 bootstrap and ship a dual-format receiver in a normal
+v1 release first. After it boots and confirms, a second approved release
+can expand ownership by explicit relative path. The goal is coverage of
+the whole cl-LILAC OS project, including glish with its spawn library and
+eventually cl-init with lilac-spawn. Retain a working rollback pair at
+each step and keep local overrides and registry trust machine-specific.
+
 ## Active Proposals & Open Design Topics
 
 - **Installation Wizard:** Disk partitioning, `btrfs` subvolume layout (`@root`, `@home`, `@var-log`, `@lilac-generations`), ESP setup, user creation, initial hardware/GPU profile, and network bootstrap. (Come back once `btrfs` image boot + `lilac-hostd` + networking are proven in QEMU.)

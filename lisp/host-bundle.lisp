@@ -21,6 +21,12 @@
 (defun %host-leaf (file)
   (subseq file (1+ (position #\/ file :from-end t))))
 
+;; The v1 archive and the stock directory both flatten paths. Reject any
+;; collision at load time, before either a builder or a receiver copies files.
+(let ((leaves (cons "bundle-manifest.sexp" (mapcar (lambda (entry) (%host-leaf (first entry))) *host-files*))))
+  (unless (= (length leaves) (length (remove-duplicates leaves :test #'equal)))
+    (%generation-error "Duplicate or reserved basename in the v1 host layout")))
+
 (defun %host-mode (kind) (if (eq kind :config) #o644 #o755))
 
 (defun %host-id (id)

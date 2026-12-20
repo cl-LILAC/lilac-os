@@ -32,12 +32,18 @@ host_stage() {
     [[ ! -e /var/lib/lilac/os-generations/os-host-smoke ]]
     echo 'PASS host-only approval cancellation'
     echo ';; local edit' >>/etc/lilac/services.lisp
+    echo '# second edit' >>/etc/pacman.d/hooks/90-lilac-kernel-sync.hook
     expect '(progn (epoch-click :update-pair) :pass)'
     epoch_apply
-    await '(when (and (not generix.world::*pending-job*) (search "local edit" (generix.epoch::message (epoch-app)))) :pass)' 160
+    await '(let ((text (generix.epoch::message (epoch-app))))
+              (when (and (not generix.world::*pending-job*)
+                         (search "/etc/lilac/services.lisp" text)
+                         (search "/etc/pacman.d/hooks/90-lilac-kernel-sync.hook" text)
+                         (search "+;; local edit" text) (search "+# second edit" text)) :pass))' 160
     [[ ! -e /var/lib/lilac/os-generations/os-host-smoke ]]
     cp "$d/services.lisp" /etc/lilac/services.lisp
-    echo 'PASS edited stock stopped with a diff'
+    cp "$d/90-lilac-kernel-sync.hook" /etc/pacman.d/hooks/
+    echo 'PASS edited stock stopped with both paths and diffs in Epoch'
     # Retrying before the local inventory arrives must reuse the inert pull.
     expect '(progn (epoch-click :update-pair) :pass)'
     epoch_console
@@ -49,7 +55,7 @@ host_stage() {
 }
 
 host_boot() {
-    local root
+    local root owner other
     root=$(findmnt -no FSROOT -M /)
     if [[ $1 == host-fallback ]]; then
         [[ $root == /@snapshots/os-001 || $root == /@root ]]
@@ -66,7 +72,8 @@ host_boot() {
     if [[ $1 == host-desktop ]]; then
         hostd autologin
         await_known_good gen-010
-        echo 'PASS independent desktop trial confirmed'
+        world inventory --sexp | grep -iq ':host-update nil'
+        echo 'PASS independent desktop trial confirmed without a stale notice'
         return
     fi
     grep -iq ':trial-boot-attempts 1' "$os_state"
@@ -92,4 +99,16 @@ host_boot() {
     grep -iq ':known-good "os-host-smoke"' "$os_state"
     world status | grep 'Running gen-001  Next login gen-010  Known good gen-001  Trial gen-010'
     echo 'PASS offline host auto-confirmed before scheduling the account trial'
+    owner=$(world inventory --sexp)
+    other=$(lilac-ctl world inventory --sexp)
+    grep -iq ':host-update "Host confirmed. Sign out' <<<"$owner"
+    grep -iq ':host-update nil' <<<"$other"
+    if grep -iq ':trial-token' <<<"$owner$other"; then exit 23; fi
+    echo 'PASS only the approving account sees the sign-out notice, neither sees the token'
+    source "$fixtures/repl.sh"
+    epoch_open
+    expect '(when (and (epoch-node :trial-banner)
+                       (or (not (fboundp (quote generix.epoch::host-update-note)))
+                           (epoch-node :host-update-banner))) :pass)'
+    echo 'PASS pending desktop trial visible on the Epoch overview'
 }
