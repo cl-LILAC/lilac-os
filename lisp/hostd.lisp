@@ -693,6 +693,26 @@ Returns (values actual-peer policy-peer)."
          (personal (%world-user-directory slot uid))
          (local (%world-listed-ids personal uid))
          (system (%world-listed-ids slot nil))
+         (all-ids (sort (union local system :test #'equal) #'string<))
+         (work-root (%world-work-root root uid))
+         (fork-ids (loop for id in all-ids
+                         for path = (format nil "~A/~A" work-root id)
+                         when (ignore-errors (%world-check-workspace path uid) t)
+                           collect id))
+         (system-state (ignore-errors (%read-state slot :desktop)))
+         (system-active (getf system-state :active))
+         (pkg-status (and (typep uid '(integer 1 *))
+                          (ignore-errors (pkg-store-status root uid))))
+         (pkg-storage (or (getf pkg-status :storage) :none))
+         (active-pkgs
+           (loop for p in (getf pkg-status :packages)
+                 for active = (getf p :active)
+                 for unhealthy = (getf p :unhealthy)
+                 when (or (and (stringp active) (plusp (length active))) unhealthy)
+                   collect (list :id (getf p :id)
+                                 :version active
+                                 :known-good (getf p :known-good)
+                                 :unhealthy unhealthy)))
          (running (when provider (%session-user-world provider uid)))
          (snapshot (find-host-provider srv :snapshot))
          (os (when (typep snapshot 'btrfs-snapshot-provider) (%btrfs-running-id snapshot)))
@@ -703,9 +723,13 @@ Returns (values actual-peer policy-peer)."
     ;; the primary value is public. Never put a trial token in an RPC reply.
     (remf state :trial-token)
     (values (append (list :generations-root root :user-generation-dir personal
-                          :work-root (%world-work-root root uid)
-                          :ids (sort (union local system :test #'equal) #'string<)
-                          :user-ids local :running (and running (%session-world-id running))
+                          :work-root work-root
+                          :ids all-ids
+                          :user-ids local :fork-ids fork-ids
+                          :system-active system-active
+                          :pkg-storage pkg-storage
+                          :active-packages active-pkgs
+                          :running (and running (%session-world-id running))
                           :ready-p (and running (%session-record-trial-ready-p running))
                           :os-snapshot os :os-restore-id (getf os-meta :restore-id))
                     state)

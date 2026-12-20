@@ -154,4 +154,59 @@
                (world-client-check "Signed world ID cannot be reused for changed bytes"
                                    (world-rejects (publish git)))))))
     (%reg-remove-tree sandbox)))
+;; World consolidation: remote-list, pull --trial, pure ASCII markers, overlaid vs tainted, and arch host tables
+(let ((p-rem (parse-ctl-args '("world" "remote-list" "--registry" "herbarium" "--arch" "aarch64" "--sexp")))
+      (p-pull (parse-ctl-args '("world" "pull" "--id" "gen-014" "--trial" "--registry" "herbarium"))))
+  (world-client-check "world remote-list parses registry, arch and --sexp"
+                      (and (eq :world (getf p-rem :command))
+                           (eq :remote-list (getf p-rem :subcommand))
+                           (equal "herbarium" (getf p-rem :registry))
+                           (eq :aarch64 (getf p-rem :arch))
+                           (getf p-rem :sexp)))
+  (world-client-check "world pull --trial parses cleanly"
+                      (and (eq :world (getf p-pull :command))
+                           (eq :pull (getf p-pull :subcommand))
+                           (equal "gen-014" (getf p-pull :id))
+                           (getf p-pull :trial))))
+
+(let ((status '(:running "gen-013" :active "gen-013" :known-good "gen-013"
+                :active-packages ((:id "calendar" :version "0.1.1" :known-good "0.1.1" :unhealthy nil))
+                :fork-ids ("gen-012"))))
+  (multiple-value-bind (st reasons)
+      (%world-row-taint status "gen-013" t t nil nil nil)
+    (world-client-check "active signed package classifies world as :overlaid"
+                        (and (eq :overlaid st)
+                             (equal "overlaid(+pkg(calendar@0.1.1))"
+                                    (%ctl-world-overlay st reasons)))))
+  (multiple-value-bind (st reasons)
+      (%world-row-taint status "gen-013" t t nil nil '(:generation "gen-013" :definitions 2))
+    (world-client-check "unsaved live definitions classify world as :tainted"
+                        (and (eq :tainted st)
+                             (search "tainted(" (%ctl-world-overlay st reasons))
+                             (search "+live(2)" (%ctl-world-overlay st reasons)))))
+  (multiple-value-bind (st reasons)
+      (%world-row-taint status "gen-012" nil nil nil t nil)
+    (world-client-check "editable fork classifies world as :overlaid"
+                        (and (eq :overlaid st)
+                             (equal "overlaid(+fork)" (%ctl-world-overlay st reasons)))))
+  (multiple-value-bind (st reasons)
+      (%world-row-taint status "gen-001" nil nil nil nil nil)
+    (world-client-check "unmodified world classifies as :clean"
+                        (and (eq :clean st)
+                             (equal "clean" (%ctl-world-overlay st reasons))))))
+
+(world-client-check "pure ASCII world markers distinguish running, next-login, trial and unhealthy"
+                    (and (equal "*>" (%ctl-world-mark '(:running-p t :active-p t)))
+                         (equal ">~" (%ctl-world-mark '(:active-p t :trial-p t)))
+                         (equal "!" (%ctl-world-mark '(:unhealthy-p t)))
+                         (equal "" (%ctl-world-mark '()))))
+
+(world-client-check "host file tables define 14 files for x86_64 and 10 files for aarch64"
+                    (and (= 14 (length (%host-files-for-arch :x86_64)))
+                         (= 10 (length (%host-files-for-arch :aarch64)))
+                         (equal "image/reform/etc/lilac/services.lisp"
+                                (%host-source-path "etc/lilac/services.lisp" :config :aarch64))
+                         (equal "image/hardware/mkosi.extra/etc/lilac/services.lisp"
+                                (%host-source-path "etc/lilac/services.lisp" :config :x86_64))))
+
 (format t "World client: ~D checks passed.~%" *world-client-checks*)

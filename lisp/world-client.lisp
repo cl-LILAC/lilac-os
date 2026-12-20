@@ -36,9 +36,73 @@
            (%generation-error "Existing path ~A does not point to ~A" link path)))
     link))
 
+(defun %world-live-state-path ()
+  (let ((runtime (sb-ext:posix-getenv "XDG_RUNTIME_DIR")))
+    (when (and (stringp runtime) (plusp (length runtime)) (char= #\/ (char runtime 0)))
+      (format nil "~A/lilac/world-live.sexp" (string-right-trim "/" runtime)))))
+
+(defun %world-read-live-state ()
+  "Read optional live Workbench/REPL taint marker written by the active Generix session."
+  (let ((path (%world-live-state-path)))
+    (when (and path (%build-file-p path) (<= 1 (%build-file-size path) 16384))
+      (let ((data (ignore-errors
+                    (%reg-read-pure-data-string (%reg-read-text-file path :verify) :verify))))
+        (when (and (listp data) (keywordp (first data)))
+          (let ((defs (getf data :definitions))
+                (journal (getf data :journal-p)))
+            (when (or (and (integerp defs) (plusp defs)) journal)
+              data)))))))
+
+(defun %world-row-taint (status id running-p active-p unhealthy-p fork-p &optional live-state)
+  "Classify a desktop world as :CLEAN, :OVERLAID (signed pkgs/forks), or :TAINTED (live/faults)."
+  (let* ((applies-pkg-p (or running-p (and (null (getf status :running)) active-p)))
+         (all-pkgs (when applies-pkg-p (getf status :active-packages)))
+         (overlay-pkgs (loop for p in all-pkgs
+                             when (and (stringp (getf p :version)) (plusp (length (getf p :version))))
+                               collect p))
+         (reasons nil))
+    (dolist (p overlay-pkgs)
+      (push (list :pkg (format nil "~A@~A" (getf p :id) (getf p :version))) reasons))
+    (when fork-p
+      (push (list :fork id) reasons))
+    (when (and running-p live-state
+               (or (null (getf live-state :generation))
+                   (equal id (getf live-state :generation))))
+      (push (list :live (or (getf live-state :definitions) 1)) reasons))
+    (dolist (p all-pkgs)
+      (dolist (ver (getf p :unhealthy))
+        (push (list :pkg-unhealthy (format nil "~A@~A" (getf p :id) ver)) reasons)))
+    (when unhealthy-p
+      (push (list :unhealthy-world id) reasons))
+    (setf reasons (nreverse reasons))
+    (let ((taint-status
+            (cond ((some (lambda (r)
+                           (member (car r) '(:live :pkg-unhealthy :unhealthy-world :tree-modified)))
+                         reasons)
+                   :tainted)
+                  (reasons :overlaid)
+                  (t :clean))))
+      (values taint-status reasons overlay-pkgs))))
+
+(defun %world-enrich-status (status &optional (live-state (%world-read-live-state)))
+  (let* ((target (or (getf status :running) (getf status :active)))
+         (running-p (not (null (getf status :running))))
+         (active-p (not (null (getf status :active))))
+         (unhealthy-p (and target (not (null (member target (getf status :unhealthy) :test #'equal)))))
+         (fork-p (and target (not (null (member target (getf status :fork-ids) :test #'equal))))))
+    (multiple-value-bind (taint-status taint-reasons overlay-pkgs)
+        (if target
+            (%world-row-taint status target running-p active-p unhealthy-p fork-p live-state)
+            (values :clean nil nil))
+      (append status
+              (list :live-state live-state
+                    :overlay-packages overlay-pkgs
+                    :taint-status taint-status
+                    :taint-reasons taint-reasons)))))
+
 (defun desktop-world-status (backend)
-  "Return the current user's selection, probation state and running generation."
-  (%world-rpc backend :world-status))
+  "Return the current user's selection, probation state, overlays and running generation."
+  (%world-enrich-status (%world-rpc backend :world-status)))
 
 (defun %world-base (status &optional requested)
   (let ((env (sb-ext:posix-getenv "LILAC_DESKTOP_GENERATION")))
@@ -46,7 +110,7 @@
                    (getf status :active)
                    (%generation-error "No desktop generation selected")))))
 
-(defun %world-info (status id)
+(defun %world-info (status id &optional (live-state (getf status :live-state)))
   (%world-id id)
   (let* ((personal (member id (getf status :user-ids) :test #'equal))
          (dir (if personal (getf status :user-generation-dir)
@@ -54,21 +118,36 @@
          (desc (and (member id (getf status :ids) :test #'equal)
                     (%read-descriptor dir id))))
     (unless desc (%generation-error "No accessible desktop generation ~A" id))
-    (list :id id :slot :desktop :command (getf desc :command) :path (format nil "~A/~A" dir id)
-          :scope (if personal :user :system)
-          :description (getf desc :description) :created-at (getf desc :created-at)
-          :metadata (getf desc :metadata)
-          :running-p (equal id (getf status :running))
-          :active-p (equal id (getf status :active))
-          :known-good-p (equal id (getf status :known-good))
-          :trial-p (equal id (getf status :trial))
-          :unhealthy-p (not (null (member id (getf status :unhealthy) :test #'equal))))))
+    (let* ((running-p (equal id (getf status :running)))
+           (active-p (equal id (getf status :active)))
+           (known-good-p (equal id (getf status :known-good)))
+           (trial-p (equal id (getf status :trial)))
+           (unhealthy-p (not (null (member id (getf status :unhealthy) :test #'equal))))
+           (system-default-p (equal id (getf status :system-active)))
+           (fork-p (not (null (member id (getf status :fork-ids) :test #'equal)))))
+      (multiple-value-bind (taint-status taint-reasons overlay-pkgs)
+          (%world-row-taint status id running-p active-p unhealthy-p fork-p live-state)
+        (list :id id :slot :desktop :command (getf desc :command) :path (format nil "~A/~A" dir id)
+              :scope (if personal :user :system)
+              :description (getf desc :description) :created-at (getf desc :created-at)
+              :metadata (getf desc :metadata)
+              :running-p running-p
+              :active-p active-p
+              :known-good-p known-good-p
+              :trial-p trial-p
+              :unhealthy-p unhealthy-p
+              :system-default-p system-default-p
+              :fork-p fork-p
+              :overlay-packages overlay-pkgs
+              :taint-status taint-status
+              :taint-reasons taint-reasons)))))
 
 (defun list-desktop-worlds (backend)
   "List the public and private desktop generations selectable by this user."
-  (let ((status (desktop-world-status backend)))
+  (let* ((live (%world-read-live-state))
+         (status (%world-enrich-status (%world-rpc backend :world-status) live)))
     (loop for id in (sort (copy-list (getf status :ids)) #'string<)
-          collect (%world-info status id))))
+          collect (%world-info status id live))))
 
 (defun %world-archive-path (digest)
   (unless (%reg-hex64-p digest) (%generation-error "Missing bundle digest"))
@@ -94,11 +173,15 @@
 (defun desktop-world-inventory (backend)
   "Read desktops, forks, selection, storage and recovery for the calling account."
   (let* ((info (%world-rpc backend :epoch-inventory))
-         (status (getf info :status)))
-    (unless status (%generation-error "Missing Epoch inventory"))
-    (list* :desktops (loop for id in (getf status :ids)
-                           collect (%world-transfer-info (%world-info status id)))
-           info)))
+         (live (%world-read-live-state))
+         (raw-status (getf info :status)))
+    (unless raw-status (%generation-error "Missing Epoch inventory"))
+    (let* ((status (%world-enrich-status raw-status live))
+           (patched (copy-list info)))
+      (setf (getf patched :status) status)
+      (list* :desktops (loop for id in (getf status :ids)
+                             collect (%world-transfer-info (%world-info status id live)))
+             patched))))
 
 (defun %world-restore-point (metadata snapshots)
   ;; Two hosts can each have an os-001. A matching name alone neither

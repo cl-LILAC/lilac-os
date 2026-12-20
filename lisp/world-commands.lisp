@@ -3,6 +3,7 @@
 (defparameter *world-commands*
   '((:status 0 0)
     (:list 0 0)
+    (:remote-list 0 0 :registry :registries-config :channel :arch :unsigned)
     (:inventory 0 0)
     (:fork 0 0 :id)
     (:discard 0 0 :id :yes)
@@ -13,7 +14,7 @@
     (:confirm 0 0)
     (:rollback 0 1)
     (:fetch-host 1 1 :registry :sha256)
-    (:pull 0 0 :registry :registries-config :channel :id :sha256)
+    (:pull 0 0 :registry :registries-config :channel :id :sha256 :trial)
     (:publish 1 1 :registry :registries-config :channel :signing-key :no-latest)))
 
 (defun %ctl-parse-world (rest base)
@@ -31,7 +32,7 @@
                 (unless key (fail "Unknown world ~A option ~A" cmd s))
                 (when (getf values key) (fail "Repeated option ~A" s))
                 (setf (getf values key)
-                      (cond ((member key '(:yes :no-latest)) t)
+                      (cond ((member key '(:yes :no-latest :unsigned :trial)) t)
                             ((or (null args) (zerop (length (first args)))
                                  (eql (search "--" (first args)) 0))
                              (fail "Expected a value after ~A" s))
@@ -44,6 +45,10 @@
           (let ((v (getf values key)))
             (when (and v (not (ignore-errors (%world-id v))))
               (fail "Invalid world identifier ~S" v))))
+        (when (getf values :arch)
+          (let ((norm (ignore-errors (%build-normalize-registry-arch (getf values :arch)))))
+            (unless norm (fail "Invalid architecture ~S" (getf values :arch)))
+            (setf (getf values :arch) norm)))
         (when (and (getf values :sha256) (not (%reg-hex64-p (getf values :sha256))))
           (fail "Expected a lowercase SHA-256 digest"))
         (when (and (eq sub :discard) (not (getf values :yes)))
@@ -60,6 +65,16 @@
       (ecase sub
         (:status (desktop-world-status backend))
         (:list (list-desktop-worlds backend))
+        (:remote-list
+         (multiple-value-bind (entries signature index)
+             (list-remote-generations
+              (provider)
+              :slot :desktop
+              :arch (getf options :arch)
+              :channel (getf options :channel)
+              :require-signature (not (getf options :unsigned)))
+           (when signature (%attach-host-releases entries index))
+           entries))
         (:inventory (desktop-world-inventory backend))
         (:fork (fork-desktop-world backend :id id))
         (:save (save-desktop-world backend :base (getf options :base) :id id
@@ -69,11 +84,63 @@
         ((:trial :rollback :confirm :discard)
          (change-desktop-world backend sub :id id :confirm (getf options :yes)))
         (:fetch-host (%fetch-host (getf options :registry) id (getf options :sha256)))
-        (:pull (pull-desktop-world backend (provider) :id id :channel (getf options :channel)
-                                   :expected-sha256 (getf options :sha256)))
+        (:pull
+         (let ((res (pull-desktop-world backend (provider) :id id :channel (getf options :channel)
+                                        :expected-sha256 (getf options :sha256))))
+           (if (getf options :trial)
+               (progn
+                 (change-desktop-world backend :trial :id (getf res :id))
+                 (append res (list :trial t)))
+               res)))
         (:publish (publish-desktop-world backend (provider) id (getf options :channel)
                                          :set-latest (not (getf options :no-latest))
                                          :signing-key (getf options :signing-key)))))))
+
+(defun %ctl-world-mark (g)
+  "Pure ASCII marker: * running, > next-login, ~ trial, ! unhealthy."
+  (with-output-to-string (out)
+    (when (getf g :running-p) (write-char #\* out))
+    (when (getf g :active-p) (write-char #\> out))
+    (when (getf g :trial-p) (write-char #\~ out))
+    (when (getf g :unhealthy-p) (write-char #\! out))))
+
+(defun %ctl-world-state (g)
+  (let ((flags nil))
+    (when (getf g :running-p) (push "running" flags))
+    (when (and (getf g :active-p) (not (getf g :running-p))) (push "next-login" flags))
+    (when (getf g :trial-p) (push "trial" flags))
+    (when (getf g :known-good-p) (push "known-good" flags))
+    (when (getf g :unhealthy-p) (push "unhealthy" flags))
+    (when (and (getf g :system-default-p)
+               (not (getf g :running-p)) (not (getf g :active-p)))
+      (push "system-default" flags))
+    (if flags
+        (format nil "~{~A~^,~}" (nreverse flags))
+        "available")))
+
+(defun %ctl-world-reason-token (reason)
+  (case (car reason)
+    (:pkg (format nil "+pkg(~A)" (second reason)))
+    (:fork "+fork")
+    (:live (let ((n (second reason)))
+             (if (and (integerp n) (> n 1))
+                 (format nil "+live(~D)" n)
+                 "+live")))
+    (:pkg-unhealthy (format nil "+pkg-unhealthy(~A)" (second reason)))
+    (:unhealthy-world "+unhealthy")
+    (:tree-modified "+tree-modified")
+    (otherwise (format nil "+~(~A~)" (car reason)))))
+
+(defun %ctl-world-overlay (taint-status taint-reasons)
+  (let ((tokens (mapcar #'%ctl-world-reason-token taint-reasons)))
+    (ecase (or taint-status :clean)
+      (:clean "clean")
+      (:overlaid (if tokens
+                     (format nil "overlaid(~{~A~^,~})" tokens)
+                     "overlaid"))
+      (:tainted (if tokens
+                    (format nil "tainted(~{~A~^,~})" tokens)
+                    "tainted")))))
 
 (defun %ctl-print-world (sub result stream)
   (ecase sub
@@ -87,9 +154,15 @@
                (getf row :boot-mode) (getf row :restore-mode)))
      (dolist (vol (getf result :volumes))
        (format stream "Volume ~A  ~A  ~A~%" (getf vol :mount) (getf vol :type) (or (getf vol :subvol) ""))))
+    (:remote-list
+     (%ctl-print-remote-generations-table result stream))
     (:fork (format stream "~A~%" (getf result :path)))
     (:fetch-host (format stream "Verified ~A in ~A~%" (getf result :id) (getf result :bundle-path)))
-    ((:pull :save) (format stream "~A~%" (getf result :id)))
+    (:pull
+     (if (getf result :trial)
+         (format stream "~A (queued for next-login trial)~%" (getf result :id))
+         (format stream "~A~%" (getf result :id))))
+    (:save (format stream "~A~%" (getf result :id)))
     (:publish (format stream "Published ~A to ~A/~A (~A)~%"
                       (getf result :id) (getf result :registry) (getf result :channel)
                       (getf result :sha256)))
@@ -109,20 +182,33 @@
      (format stream "Current ABI ~:[incompatible~;compatible~]~{  ~A~}~%"
              (getf result :abi-compatible-p) (getf result :abi-reasons)))
     (:list
-     (%ctl-print-table stream '("ID" "SCOPE" "STATE" "ORIGIN" "PARENT" "OS AT SAVE" "DESCRIPTION")
+     (%ctl-print-table stream '("MARK" "ID" "SCOPE" "STATE" "OVERLAY" "ORIGIN" "OS AT SAVE" "DESCRIPTION")
                        (loop for g in result for meta = (getf g :metadata)
-                             collect (list (getf g :id) (%ctl-str (getf g :scope))
-                                           (cond ((getf g :unhealthy-p) "unhealthy")
-                                                 ((getf g :trial-p) "trial")
-                                                 ((getf g :known-good-p) "known-good")
-                                                 ((getf g :active-p) "active")
-                                                 (t "available"))
+                             collect (list (%ctl-world-mark g)
+                                           (getf g :id)
+                                           (%ctl-str (getf g :scope))
+                                           (%ctl-world-state g)
+                                           (%ctl-world-overlay (getf g :taint-status)
+                                                               (getf g :taint-reasons))
                                            (%ctl-str (getf meta :origin) "legacy")
-                                           (%ctl-str (getf meta :parent))
                                            (%ctl-str (getf meta :os-snapshot))
                                            (%ctl-str (getf g :description))))))
     ((:status :trial :confirm :rollback)
-     (format stream "Running ~A  Next login ~A  Known good ~A  Trial ~A  Failures ~D~%"
-             (%ctl-str (getf result :running)) (%ctl-str (getf result :active))
-             (%ctl-str (getf result :known-good)) (%ctl-str (getf result :trial))
-             (or (getf result :trial-failures) 0)))))
+     (let* ((running (getf result :running))
+            (active (getf result :active))
+            (overlay (%ctl-world-overlay (getf result :taint-status)
+                                         (getf result :taint-reasons)))
+            (pkgs (getf result :overlay-packages)))
+       (format stream "Running:     ~A  [~A]~%" (%ctl-str running) overlay)
+       (format stream "Next login:  ~A~:[~; (unchanged)~]~%"
+               (%ctl-str active) (and running active (equal running active)))
+       (format stream "Known good:  ~A   Trial: ~A   Failures: ~D~%"
+               (%ctl-str (getf result :known-good))
+               (%ctl-str (getf result :trial))
+               (or (getf result :trial-failures) 0))
+       (when (or (getf result :os-snapshot) pkgs)
+         (format stream "OS root:     ~A   Packages: ~D active~@[ (~(~A~))~]~%"
+                 (%ctl-str (getf result :os-snapshot))
+                 (length pkgs)
+                 (let ((st (getf result :pkg-storage)))
+                   (and st (not (eq st :none)) st))))))))

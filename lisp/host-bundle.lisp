@@ -2,7 +2,7 @@
 ;;;; and permissions. No install scripts, service execution or package actions.
 (in-package #:cl-lblm)
 
-(defparameter *host-files*
+(defparameter *host-files-x86-64*
   '(("usr/local/bin/lilac-hostd" :binary)
     ("usr/local/bin/lilac-ctl" :binary)
     ("usr/local/bin/lilac-build" :binary)
@@ -18,14 +18,32 @@
     ("etc/lilac/services.lisp" :config)
     ("etc/lilac/policy.sexp" :config)))
 
+(defparameter *host-files-aarch64*
+  '(("usr/local/bin/lilac-hostd" :binary)
+    ("usr/local/bin/lilac-ctl" :binary)
+    ("usr/local/bin/lilac-build" :binary)
+    ("usr/local/bin/lilac-logd" :binary)
+    ("usr/local/bin/lilac-install" :binary)
+    ("usr/local/bin/lilac-splash" :binary)
+    ("usr/local/libexec/lilac-auth" :binary)
+    ("usr/local/libexec/lilac-approve" :binary)
+    ("etc/lilac/services.lisp" :config)
+    ("etc/lilac/policy.sexp" :config)))
+
+(defun %host-files-for-arch (&optional (arch (detect-host-arch)))
+  (if (eq arch :aarch64) *host-files-aarch64* *host-files-x86-64*))
+
+(defparameter *host-files* (%host-files-for-arch (detect-host-arch)))
+
 (defun %host-leaf (file)
   (subseq file (1+ (position #\/ file :from-end t))))
 
 ;; The v1 archive and the stock directory both flatten paths. Reject any
 ;; collision at load time, before either a builder or a receiver copies files.
-(let ((leaves (cons "bundle-manifest.sexp" (mapcar (lambda (entry) (%host-leaf (first entry))) *host-files*))))
-  (unless (= (length leaves) (length (remove-duplicates leaves :test #'equal)))
-    (%generation-error "Duplicate or reserved basename in the v1 host layout")))
+(dolist (table (list *host-files-x86-64* *host-files-aarch64*))
+  (let ((leaves (cons "bundle-manifest.sexp" (mapcar (lambda (entry) (%host-leaf (first entry))) table))))
+    (unless (= (length leaves) (length (remove-duplicates leaves :test #'equal)))
+      (%generation-error "Duplicate or reserved basename in the v1 host layout"))))
 
 (defun %host-mode (kind) (if (eq kind :config) #o644 #o755))
 
@@ -37,8 +55,8 @@
 (defun %host-stock (root)
   (format nil "~A/usr/local/share/lilac/stock" root))
 
-(defun %host-manifest (id files)
-  (list :format 1 :profile :hardware :slot :host :arch (detect-host-arch)
+(defun %host-manifest (id files &optional (arch (detect-host-arch)))
+  (list :format 1 :profile :hardware :slot :host :arch arch
         :id (%host-id id) :files files))
 
 (defun %host-read-manifest (directory)
@@ -51,39 +69,49 @@
   ;; Only text files are retained for three-way review. Binaries need a digest.
   (let ((stock (%host-stock root)))
     (%world-safe-directory stock)
-    (loop for (file kind) in *host-files* unless (eq kind :binary)
+    (loop for (file kind) in (%host-files-for-arch (or (getf manifest :arch) (detect-host-arch)))
+          unless (eq kind :binary)
           do (let ((to (format nil "~A/~A" stock (%host-leaf file))))
                (when (%exists-p to) (sb-posix:unlink to))
                (%build-copy-file (format nil "~A/~A" root file) to #o644)))
     (%btrfs-write-sexp-atomic (format nil "~A/bundle-manifest.sexp" stock) manifest)))
 
-(defun %host-file-digests (base &key flat)
-  (loop for (file) in *host-files*
+(defun %host-file-digests (base &key flat (arch (detect-host-arch)))
+  (loop for (file) in (%host-files-for-arch arch)
         for path = (format nil "~A/~A" base (if flat (%host-leaf file) file))
         collect (list file (compute-file-sha256 path))))
 
+(defun %host-source-path (file kind &optional (arch (detect-host-arch)))
+  (let ((leaf (%host-leaf file)))
+    (ecase kind
+      (:binary (format nil "build/~A" leaf))
+      (:script (format nil "scripts/~A" leaf))
+      (:config (if (and (eq arch :aarch64) (equal file "etc/lilac/services.lisp"))
+                   "image/reform/etc/lilac/services.lisp"
+                   (format nil "image/hardware/mkosi.extra/~A" file))))))
+
 (defun %build-host (id output)
   (%host-id id)
-  (let* ((dir (%reg-make-temp-dir "lilac-host"))
+  (let* ((arch (detect-host-arch))
+         (table (%host-files-for-arch arch))
+         (dir (%reg-make-temp-dir "lilac-host"))
          (tree (format nil "~A/~A" dir id)))
     (unwind-protect
          (progn
-           (loop for (file kind) in *host-files* for leaf = (%host-leaf file)
-                 for source = (ecase kind
-                                (:binary (format nil "build/~A" leaf))
-                                (:script (format nil "scripts/~A" leaf))
-                                (:config (format nil "image/hardware/mkosi.extra/~A" file)))
+           (loop for (file kind) in table for leaf = (%host-leaf file)
+                 for source = (%host-source-path file kind arch)
                  do (%build-copy-file source (format nil "~A/~A" tree leaf) (%host-mode kind)))
            (%btrfs-write-sexp-atomic (format nil "~A/bundle-manifest.sexp" tree)
-                                     (%host-manifest id (%host-file-digests tree :flat t)))
+                                     (%host-manifest id (%host-file-digests tree :flat t :arch arch) arch))
            (%build-pack-tar-zst dir id output))
       (%reg-remove-tree dir))))
 
-(defun %unpack-host (path tree id)
+(defun %unpack-host (path tree id &optional (arch (detect-host-arch)))
   (sb-posix:mkdir tree #o700)
   (let* ((top (%world-extract-archive path tree))
+         (table (%host-files-for-arch arch))
          (expected (cons "bundle-manifest.sexp"
-                         (loop for (file) in *host-files* collect (%host-leaf file)))))
+                         (loop for (file) in table collect (%host-leaf file)))))
     (unless (and (equal top (%host-id id))
                  (null (set-exclusive-or expected (%directory-entries tree) :test #'equal))
                  (loop for leaf in expected
@@ -91,7 +119,7 @@
                                                 (sb-posix:lstat (format nil "~A/~A" tree leaf))))))
       (%generation-error "Unexpected host payload layout or release ID"))
     (let ((manifest (%host-read-manifest tree)))
-      (unless (equal manifest (%host-manifest id (%host-file-digests tree :flat t)))
+      (unless (equal manifest (%host-manifest id (%host-file-digests tree :flat t :arch arch) arch))
         (%generation-error "Wrong host profile, architecture, format or file digest"))
       manifest)))
 
@@ -109,10 +137,9 @@
   (let ((id (%host-id (getf opts :id))) (dir (%reg-make-temp-dir "host-check")))
     (unwind-protect
          (progn
-           (unless (and (eq arch (detect-host-arch))
-                        (equal channel (default-registry-channel :host arch)))
+           (unless (equal channel (default-registry-channel :host arch))
              (%generation-error "Publish on the matching hardware host channel"))
-           (%unpack-host (getf opts :bundle-path) (format nil "~A/tree" dir) id))
+           (%unpack-host (getf opts :bundle-path) (format nil "~A/tree" dir) id arch))
       (%reg-remove-tree dir)))
   (let* ((ch (default-registry-channel :desktop arch))
          (plan (plan-generation-pull provider :channel ch :gen-id (getf opts :desktop-id)

@@ -143,7 +143,7 @@
         (if (eq slot :host)
             (progn
               (unless (equal (mapcar #'first (getf manifest :files))
-                             (mapcar #'first *host-files*))
+                             (mapcar #'first (%host-files-for-arch arch)))
                 (%reg-error :verify "Host manifest file table differs from *host-files* in ~A" bundle))
               (setf desc (or (getf target :description)
                              (getf spec :host-description)

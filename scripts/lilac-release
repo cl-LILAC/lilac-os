@@ -147,21 +147,22 @@ def write_release_spec(ws: Path, cfg: dict) -> Path:
                 f"  (:arch :{arch} :slot :desktop :bundle {sexp_str(f'out/{arch}/{did}.tar.zst')}"
                 f"{man_part}{sums_part}{abi_part})"
             )
-    if hid and "x86_64" in arches:
-        hbundle = ws / "out" / "x86_64" / f"{hid}.tar.zst"
-        sums = ws / "out" / "x86_64" / "SHA256SUMS"
-        manifest = ws / "out" / "x86_64" / f"{hid}.sexp"
-        if hbundle.is_file():
-            abi = abi_map.get("x86_64")
-            abi_part = ""
-            if abi:
-                abi_part = f" :abi (:glibc-min {sexp_str(abi['glibc_min'])} :wlroots {sexp_str(abi['wlroots'])})"
-            sums_part = f" :sums {sexp_str('out/x86_64/SHA256SUMS')}" if sums.is_file() else ""
-            man_part = f" :manifest {sexp_str(f'out/x86_64/{hid}.sexp')}" if manifest.is_file() else ""
-            target_entries.append(
-                f"  (:arch :x86_64 :slot :host :bundle {sexp_str(f'out/x86_64/{hid}.tar.zst')}"
-                f"{man_part}{sums_part}{abi_part})"
-            )
+    if hid:
+        for arch in arches:
+            hbundle = ws / "out" / arch / f"{hid}.tar.zst"
+            sums = ws / "out" / arch / "SHA256SUMS"
+            manifest = ws / "out" / arch / f"{hid}.sexp"
+            if hbundle.is_file():
+                abi = abi_map.get(arch)
+                abi_part = ""
+                if abi:
+                    abi_part = f" :abi (:glibc-min {sexp_str(abi['glibc_min'])} :wlroots {sexp_str(abi['wlroots'])})"
+                sums_part = f" :sums {sexp_str(f'out/{arch}/SHA256SUMS')}" if sums.is_file() else ""
+                man_part = f" :manifest {sexp_str(f'out/{arch}/{hid}.sexp')}" if manifest.is_file() else ""
+                target_entries.append(
+                    f"  (:arch :{arch} :slot :host :bundle {sexp_str(f'out/{arch}/{hid}.tar.zst')}"
+                    f"{man_part}{sums_part}{abi_part})"
+                )
 
     if target_entries:
         lines.append(" :targets\n (" + "\n ".join(target_entries) + "))")
@@ -456,6 +457,15 @@ readelf -d "{arm_gen}/build/libgenerix_gbc.so" | grep -F '$ORIGIN/../lib'
         container_tmp.mkdir(parents=True, exist_ok=True)
         container_home.mkdir(parents=True, exist_ok=True)
 
+    arm_host_step = ""
+    if cfg.get("host_id") and not args.no_host:
+        arm_host_step = (
+            "make -j1 build-bins build-splash && "
+            f"build/lilac-build host {cfg['host_id']} /out/{cfg['host_id']}.tar.zst && "
+        )
+    else:
+        arm_host_step = "make build-builder && "
+
     podman_cmd = [
         "podman", "run", "--rm",
         f"--memory={args.mem_max.lower()}", f"--memory-swap={args.mem_max.lower()}", "--cpus=2",
@@ -474,7 +484,7 @@ readelf -d "{arm_gen}/build/libgenerix_gbc.so" | grep -F '$ORIGIN/../lib'
         "bash", "-euo", "pipefail", "-c",
         (
             "uname -m | grep -qx aarch64 && "
-            "make build-builder && "
+            f"{arm_host_step}"
             f"build/lilac-build desktop --id {cfg['desktop_id']} "
             f"--description {json.dumps(cfg['description'])} "
             "--generix-dir /work/generix --lilac-os-dir /work/lilac-os "
@@ -541,23 +551,32 @@ def audit_bundle(ws: Path, cfg: dict, arch: str, slot: str) -> None:
                 if item:
                     sources[prefix + item] = rdir / item
     else:
-        los_dir = src_root / "lilac-os"
-        table = (los_dir / "lisp/host-bundle.lisp").read_text(encoding="utf-8").split("(defun %host-leaf", 1)[0]
+        los_dir = (ws / "arm64/lilac-os") if arch == "aarch64" else (src_root / "lilac-os")
+        hb_text = (los_dir / "lisp/host-bundle.lisp").read_text(encoding="utf-8")
+        marker = "*host-files-aarch64*" if arch == "aarch64" else "*host-files-x86-64*"
+        if marker in hb_text:
+            table = hb_text.split(marker, 1)[1].split("))", 1)[0]
+        else:
+            table = hb_text.split("(defun %host-leaf", 1)[0]
         layout = re.findall(r'\("([^"]+)" :(binary|script|config)\)', table)
         for dest, kind in layout:
             leaf = PurePosixPath(dest).name
-            src_rel = {
-                "binary": f"build/{leaf}",
-                "script": f"scripts/{leaf}",
-                "config": f"image/hardware/mkosi.extra/{dest}",
-            }[kind]
+            if kind == "config" and arch == "aarch64" and dest == "etc/lilac/services.lisp":
+                src_rel = "image/reform/etc/lilac/services.lisp"
+            else:
+                src_rel = {
+                    "binary": f"build/{leaf}",
+                    "script": f"scripts/{leaf}",
+                    "config": f"image/hardware/mkosi.extra/{dest}",
+                }[kind]
             src_file = los_dir / src_rel
             if not src_file.is_file():
                 sys.exit(f"Missing host payload input {src_file}")
             sources[leaf] = src_file
             host_modes[leaf] = 0o644 if kind == "config" else 0o755
             expected_host[dest] = sha256_file(src_file)
-        assert len(layout) == len(sources) == 14
+        expected_count = 10 if arch == "aarch64" else 14
+        assert len(layout) == len(sources) == expected_count
 
     paths: set[PurePosixPath] = set()
     native: set[str] = set()
@@ -626,7 +645,7 @@ def cmd_audit(args: argparse.Namespace) -> None:
     selected = cfg["arches"] if args.arch == "all" else [args.arch]
     for arch in selected:
         audit_bundle(ws, cfg, arch, "desktop")
-        if arch == "x86_64" and cfg.get("host_id") and (ws / "out/x86_64" / f"{cfg['host_id']}.tar.zst").is_file():
+        if cfg.get("host_id") and (ws / "out" / arch / f"{cfg['host_id']}.tar.zst").is_file():
             audit_bundle(ws, cfg, arch, "host")
     write_release_spec(ws, cfg)
 
