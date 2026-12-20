@@ -474,7 +474,7 @@ readelf -d "{arm_gen}/build/libgenerix_gbc.so" | grep -F '$ORIGIN/../lib'
         "-e", "XDG_CACHE_HOME=/work/container-home/.cache",
         "-e", "CL_SIDE2_DIR=/work/cl-side2",
         *(["-e", "GLISP_DIR=/work/glisp"] if has_glisp else []),
-        "-e", "SBCL_HEAP_MB=512",
+        "-e", "SBCL_HEAP_MB=1024",
         "-v", f"{arm_root}:/work:Z",
         "-v", f"{out_dir}:/out:Z",
         "-v", f"{side2}:/inputs/side2d:ro",
@@ -551,11 +551,11 @@ def audit_bundle(ws: Path, cfg: dict, arch: str, slot: str) -> None:
                 if item:
                     sources[prefix + item] = rdir / item
     else:
-        los_dir = (ws / "arm64/lilac-os") if arch == "aarch64" else (src_root / "lilac-os")
+        los_dir = (ws / "build/arm64/lilac-os") if arch == "aarch64" else (src_root / "lilac-os")
         hb_text = (los_dir / "lisp/host-bundle.lisp").read_text(encoding="utf-8")
-        marker = "*host-files-aarch64*" if arch == "aarch64" else "*host-files-x86-64*"
+        marker = "(defparameter *host-files-aarch64*" if arch == "aarch64" else "(defparameter *host-files-x86-64*"
         if marker in hb_text:
-            table = hb_text.split(marker, 1)[1].split("))", 1)[0]
+            table = hb_text.split(marker, 1)[1].split(")))", 1)[0] + ")"
         else:
             table = hb_text.split("(defun %host-leaf", 1)[0]
         layout = re.findall(r'\("([^"]+)" :(binary|script|config)\)', table)
@@ -631,9 +631,9 @@ def audit_bundle(ws: Path, cfg: dict, arch: str, slot: str) -> None:
         assert got_shas == want_shas, f"Manifest git SHAs {got_shas} != pinned {want_shas}"
         assert ":DIRTY-P T" not in manifest, f"Dirty source tree recorded in {bundle}"
     else:
-        assert len(native) == 8 and len(paths) == 16, f"Unexpected host layout: {len(native)} ELFs, {len(paths)} entries"
+        assert len(native) == 8 and len(paths) == expected_count + 2, f"Unexpected host layout: {len(native)} ELFs, {len(paths)} entries"
         listed = re.findall(r'\("([^"]+)"\s+"([0-9a-f]{64})"\)', manifest)
-        assert len(listed) == 14 and dict(listed) == expected_host, "Host manifest digests mismatch"
+        assert len(listed) == expected_count and dict(listed) == expected_host, "Host manifest digests mismatch"
 
     (folder / f"{slug}.sexp").write_text(manifest, encoding="utf-8")
     print(f"PASS audit {arch} {slug}: {len(paths)} entries, {matched} matched inputs, {len(native)} ELFs, sha256 {digest}")
