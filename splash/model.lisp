@@ -103,6 +103,69 @@
       (setf (panel-bar-start p) (progress p) (panel-bar-target p) fraction
             (panel-bar-tick p) (panel-tick p)))))
 
+(defparameter *sessions-dir* "/etc/lilac/sessions.d")
+(defparameter *max-session-entry-bytes* 4096)
+
+(defun %valid-session-label-p (label)
+  (and (stringp label)
+       (<= 1 (length label) 48)
+       (every (lambda (ch) (<= 32 (char-code ch) 126)) label)))
+
+(defun %executable-file-p (path)
+  (and (cl-lblm::%valid-session-abs-path-p path)
+       (ignore-errors
+         (let ((st (sb-posix:stat path)))
+           (and (sb-posix:s-isreg (sb-posix:stat-mode st))
+                (plusp (logand (sb-posix:stat-mode st) #o111))
+                (zerop (sb-posix:access path sb-posix:x-ok)))))))
+
+(defun read-session-entry (path)
+  "Read one pure-data session drop-in from PATH (*read-eval* NIL, strict readtable).
+Expects (:name \"Label\" :command (\"/abs/exe\" ...)) where the executable exists
+and is executable. Returns (LABEL . COMMAND) or NIL on any rejection."
+  (ignore-errors
+    (with-open-file (in path :direction :input :external-format :utf-8 :if-does-not-exist nil)
+      (when in
+        (let ((len (file-length in)))
+          (when (and len (<= len *max-session-entry-bytes*))
+            (let ((rt (cl-lblm::%make-strict-policy-readtable)))
+              (with-standard-io-syntax
+                (let ((*readtable* rt)
+                      (*read-eval* nil)
+                      (*package* (find-package :cl-lblm)))
+                  (let* ((eof '#:eof)
+                         (form (read in nil eof)))
+                    (when (and (not (eq form eof))
+                               (eq (read in nil eof) eof)
+                               (cl-lblm::%plist-p form))
+                      (let ((valid-keys t))
+                        (loop for (k nil) on form by #'cddr do
+                          (unless (member k '(:name :command) :test #'eq)
+                            (setf valid-keys nil)))
+                        (when valid-keys
+                          (let ((name (getf form :name))
+                                (cmd (getf form :command)))
+                            (when (and (%valid-session-label-p name)
+                                       (cl-lblm::%valid-session-command-p cmd)
+                                       (%executable-file-p (first cmd)))
+                              (cons name cmd))))))))))))))))
+
+(defun extra-sessions (&optional (dir *sessions-dir*))
+  "Return sorted (LABEL . COMMAND) pairs from valid pure-data *.sexp files in DIR."
+  (when (and (stringp dir) (plusp (length dir)))
+    (let* ((pattern (merge-pathnames "*.sexp"
+                                     (sb-ext:parse-native-namestring
+                                      (concatenate 'string (string-right-trim "/" dir) "/"))))
+           (paths (sort (copy-list (ignore-errors (directory pattern)))
+                        #'string< :key #'namestring))
+           (seen (list "Generix Desktop"))
+           (out nil))
+      (dolist (path paths (nreverse out))
+        (let ((entry (read-session-entry path)))
+          (when (and entry (not (member (car entry) seen :test #'string-equal)))
+            (push (car entry) seen)
+            (push entry out)))))))
+
 (defun public-session (generation)
   ;; One-session override of a public, self-contained desktop. Do not activate
   ;; a slot, inspect a user's World ledger, or execute arbitrary descriptor args.
@@ -128,7 +191,9 @@
     (setf (panel-epoch p) (if active (os-generation-id active) "--")
           (panel-os p) (cond (os (os-snapshot-id os)) (root root) (t "--"))
           (panel-sessions p)
-          (cons '("Generix Desktop") (remove nil (mapcar #'public-session gens)))
+          (append (list '("Generix Desktop"))
+                  (extra-sessions)
+                  (remove nil (mapcar #'public-session gens)))
           (panel-selection p) 0)))
 
 (defun new-panel (mode)
@@ -142,11 +207,12 @@
        (replay p))
       (:greetd
        (setf (panel-sessions p)
-             (list (list "Generix Desktop" (or (sb-ext:posix-getenv "LILAC_SESSION")
-                                               "/opt/generix/generix-desktop"))
-                   (if (probe-file "/usr/local/bin/glish")
-                       '("Glish shell" "/usr/local/bin/glish")
-                       '("Recovery shell" "/bin/sh" "-l"))))
+             (append (list (list "Generix Desktop" (or (sb-ext:posix-getenv "LILAC_SESSION")
+                                                       "/opt/generix/generix-desktop")))
+                     (extra-sessions)
+                     (list (if (probe-file "/usr/local/bin/glish")
+                               '("Glish shell" "/usr/local/bin/glish")
+                               '("Recovery shell" "/bin/sh" "-l")))))
        (set-phase p :login)))
     p))
 

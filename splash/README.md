@@ -38,6 +38,12 @@ and exits. The demo never contacts PAM, greetd, hostd or PID 1.
   starts its installed executable for this session only. It leaves both
   generation ledgers unchanged. Hostd redirects compositor stdin to
   `/dev/null`. On hardware use Ctrl+Alt+F2 for the separate recovery TTY.
+- **Additional login targets (`/etc/lilac/sessions.d/*.sexp`)** let an
+  installed alternate environment (such as Cadrlet) appear alongside
+  Generix Desktop in the session picker. Each pure-data file holds a
+  single plist `(:name "Cadrlet" :command ("/usr/local/bin/cadrlet-session"))`,
+  parsed with `*read-eval*` disabled and a strict readtable, and is listed
+  only when the absolute executable path exists and is executable.
 - **greetd** can launch `/usr/local/bin/lilac-splash --greeter` with
   `GREETD_SOCK` set. There is no implicit demo fallback. Set `LILAC_SESSION`
   to a desktop launcher executable if `/opt/generix/generix-desktop` is

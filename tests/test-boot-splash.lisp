@@ -233,8 +233,68 @@
                               "{\"type\":\"error\"}")
                         (list cancel ok)) :failed)))
 
+(defun test-extra-sessions ()
+  (let* ((dir (format nil "/tmp/lilac-splash-sessions-~D" (sb-posix:getpid)))
+         (exe (format nil "~A/cadrlet-session" dir))
+         (noexec (format nil "~A/not-exec" dir)))
+    (sb-posix:mkdir dir #o755)
+    (unwind-protect
+         (progn
+           (with-open-file (out exe :direction :output :if-exists :supersede)
+             (write-line "#!/bin/sh" out))
+           (sb-posix:chmod exe #o755)
+           (with-open-file (out noexec :direction :output :if-exists :supersede)
+             (write-line "#!/bin/sh" out))
+           (sb-posix:chmod noexec #o644)
+           (flet ((write-entry (name content)
+                    (with-open-file (out (format nil "~A/~A" dir name)
+                                         :direction :output :if-exists :supersede)
+                      (write-string content out))))
+             (write-entry "10-cadrlet.sexp"
+                          (format nil "(:name \"Cadrlet\" :command (~S \"--no-intro\"))~%" exe))
+             (write-entry "20-missing.sexp"
+                          "(:name \"Missing\" :command (\"/nonexistent/cadrlet-session\"))")
+             (write-entry "30-noexec.sexp"
+                          (format nil "(:name \"NoExec\" :command (~S))~%" noexec))
+             (write-entry "40-relative.sexp"
+                          "(:name \"Rel\" :command (\"cadrlet-session\"))")
+             (write-entry "50-eval.sexp"
+                          "(:name \"Eval\" :command #.(list \"/bin/sh\"))")
+             (write-entry "60-extra-key.sexp"
+                          (format nil "(:name \"BadKey\" :command (~S) :evil t)~%" exe))
+             (write-entry "70-shadow.sexp"
+                          (format nil "(:name \"Generix Desktop\" :command (~S))~%" exe))
+             (write-entry "80-dup.sexp"
+                          (format nil "(:name \"cadrlet\" :command (~S))~%" exe))
+             (write-entry "90-second.sexp"
+                          "(:name \"Shell\" :command (\"/bin/sh\" \"-l\"))"))
+           (let ((*sessions-dir* dir))
+             (let ((entries (extra-sessions))
+                   (expected (list (list "Cadrlet" exe "--no-intro")
+                                   (list "Shell" "/bin/sh" "-l"))))
+               (unless (equal entries expected)
+                 (format *error-output* "~&  GOT: ~S~%  EXP: ~S~%" entries expected))
+               (check "extra-sessions loads only valid executable drop-ins in sorted order"
+                      (equal entries expected)))
+             (let ((p (make-panel :mode :native))
+                   (b (make-instance 'fake-seat)))
+               (inventory p b)
+               (check "inventory places sessions.d targets right after Generix Desktop"
+                      (equal (panel-sessions p)
+                             (list (list "Generix Desktop")
+                                   (list "Cadrlet" exe "--no-intro")
+                                   (list "Shell" "/bin/sh" "-l"))))
+               (set-phase p :login)
+               (key-action p :right)
+               (check "session picker selects Cadrlet drop-in"
+                      (equal (selected p) (list "Cadrlet" exe "--no-intro"))))))
+      (dolist (p (ignore-errors (directory (format nil "~A/*" dir))))
+        (ignore-errors (delete-file p)))
+      (ignore-errors (sb-posix:rmdir dir)))))
+
 (test-frames)
 (test-seat)
 (test-terminal)
 (test-greetd)
+(test-extra-sessions)
 (format t "~&Boot splash: ~D checks passed~%" *checks*)
