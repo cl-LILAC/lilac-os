@@ -265,7 +265,7 @@ def cmd_init(args: argparse.Namespace) -> None:
 
     glisp_repo = generix_repo.parent / "glisp"
     if (glisp_repo / "glisp.asd").is_file():
-        glisp_sha = git_rev_parse(glisp_repo, "HEAD")
+        glisp_sha = git_rev(glisp_repo, "HEAD")
         pins["glisp"] = glisp_sha
         dest = ws / "src" / "glisp"
         if dest.exists():
