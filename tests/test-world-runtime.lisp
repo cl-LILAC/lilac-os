@@ -40,6 +40,8 @@
              (dolist (file '(".sbclrc" "Repos/lilac/cl-side2/cl-side2.asd" ".config/generix/config.lisp"))
                (world-test-write (format nil "~A/~A" home file) "(error \"used the wrong HOME\")"))
              (sb-posix:setenv "HOME" home 1)
+             ;; The child is dumped with a different, short-lived build TMPDIR.
+             (sb-posix:setenv "TMPDIR" tmp 1)
              (generix.worker::test-dumped-worker parent "0xFFBE")
              (%build-run "cp" (list "-a" "--reflink=auto" base working))
              (world-test-edit (edit "lisp/protocol.lisp") "(#xFFFF \"Del\")"
@@ -95,6 +97,9 @@
                         "(and (equal \"gen-002\" (uiop:getenv \"LILAC_DESKTOP_GENERATION\"))
                               (equal \"original snapshot\" (uiop:read-file-string
                                 (asdf:system-relative-pathname :generix \"assets/new.txt\")))
+                              (uiop:with-temporary-file (:pathname p)
+                                (equal (uiop:pathname-directory-pathname p)
+                                       (uiop:default-temporary-directory)))
                               (equal *captured-marker* \"first\")
                               (equal (generix.protocol::world-marker) \"second ☀\")
                               (not (fboundp 'generix.motion:motion-target))

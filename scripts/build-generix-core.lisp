@@ -120,6 +120,9 @@
     (sb-posix:chdir dir)
     (setf *default-pathname-defaults* root
           generix.worker::*generation-executable* executable)
+    ;; SAVE-LISP-AND-DIE preserves UIOP's cache of the builder's private
+    ;; TMPDIR. Both the desktop and --worker need the login environment.
+    (uiop:setup-temporary-directory)
     ;; A shell used to launch the image may itself be a development shell.
     ;; Prefer this generation's shims, even when such a shell has overrides.
     (dolist (key '("GENERIX_SIDE2_GRID_LIBRARY" "GENERIX_TS_LIB" "GENERIX_SHADER_LIB"
