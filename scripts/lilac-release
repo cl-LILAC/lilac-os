@@ -595,7 +595,8 @@ def audit_bundle(ws: Path, cfg: dict, arch: str, slot: str) -> None:
                 native.add(rel)
             if rel == "bin/side2d":
                 print(f"  {arch} side2d sha256: {sha256_bytes(data)}")
-            if b"-----BEGIN OPENSSH PRIVATE KEY-----" in data or b"-----BEGIN RSA PRIVATE KEY-----" in data:
+            key_pat = b"^-----BEGIN " + b"(OPENSSH |RSA |EC )?PRIVATE KEY-----"
+            if re.search(key_pat, data, re.MULTILINE):
                 raise ValueError(f"Private key header detected in {p}")
 
     assert not sources, f"Missing expected source entries in {bundle}: {sorted(sources)[:6]}"
