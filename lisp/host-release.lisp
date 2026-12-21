@@ -48,7 +48,7 @@
       (when (= code 1) (return-from %host-text-diff output))))
   (%host-fallback-diff stock path))
 
-(defun %host-stock-change (root file kind expected)
+(defun %host-stock-change (root file kind expected &optional (format 1))
   (handler-case
       (let* ((path (%host-regular root file kind))
              (actual (compute-file-sha256 path)))
@@ -57,7 +57,7 @@
           ;; changes. Report digests even when we cannot show a text diff.
           (or (when (and (not (eq kind :binary)) (<= (%build-file-size path) 262144))
                 (ignore-errors
-                  (let* ((ref (format nil "usr/local/share/lilac/stock/~A" (%host-leaf file)))
+                  (let* ((ref (%host-stock-ref-relpath file format))
                          (stock (%host-regular root ref :config)))
                     (when (and (<= (%build-file-size stock) 262144)
                                (equal expected (compute-file-sha256 stock)))
@@ -80,29 +80,93 @@
                                    (progn (write-string section out :end (- limit 4))
                                           (write-line "..." out))))))))
 
+(defun %host-new-destination-conflict (root file)
+  "Verify a newly managed destination is cleanly absent on ROOT (no local file,
+symlink, or unsafe parent directory). Return NIL if absent, or a review message."
+  (let ((path root)
+        (parts (%split-char file #\/)))
+    (loop for (part . more) on parts
+          do (setf path (format nil "~A/~A" path part))
+             (handler-case
+                 (let* ((st (sb-posix:lstat path))
+                        (mode (sb-posix:stat-mode st)))
+                   (if more
+                       (unless (and (= (sb-posix:geteuid) (sb-posix:stat-uid st))
+                                    (sb-posix:s-isdir mode)
+                                    (zerop (logand mode #o022)))
+                         (return-from %host-new-destination-conflict
+                           (format nil "Unsafe parent directory for new destination /~A. Review before updating."
+                                   file)))
+                       (return-from %host-new-destination-conflict
+                         (if (and (sb-posix:s-isreg mode) (= 1 (sb-posix:stat-nlink st)))
+                             (format nil "Unmanaged local file at new destination /~A (sha256 ~A). Remove or move it aside before updating."
+                                     file (compute-file-sha256 path))
+                             (format nil "Unexpected file type at new destination /~A. Review before updating."
+                                     file)))))
+               (sb-posix:syscall-error (c)
+                 (if (= (sb-posix:syscall-errno c) sb-posix:enoent)
+                     (return-from %host-new-destination-conflict nil)
+                     (return-from %host-new-destination-conflict (princ-to-string c))))))
+    nil))
+
+(defun %host-check-new-destinations (root manifest baseline)
+  (let* ((old-paths (mapcar #'first (getf baseline :files)))
+         (new-paths (remove-if (lambda (p) (member p old-paths :test #'equal))
+                               (mapcar #'first (getf manifest :files))))
+         (conflicts (loop for file in new-paths
+                          for msg = (%host-new-destination-conflict root file)
+                          when msg collect (cons file msg))))
+    (when conflicts (%host-report-conflicts conflicts))))
+
+(defun %host-ensure-parent-dirs (root file)
+  (let ((path root))
+    (dolist (part (butlast (%split-char file #\/)))
+      (setf path (format nil "~A/~A" path part))
+      (handler-case (sb-posix:mkdir path #o755)
+        (sb-posix:syscall-error (c)
+          (unless (= (sb-posix:syscall-errno c) sb-posix:eexist) (error c))))
+      (let* ((st (sb-posix:lstat path))
+             (mode (sb-posix:stat-mode st)))
+        (unless (and (= (sb-posix:geteuid) (sb-posix:stat-uid st))
+                     (sb-posix:s-isdir mode)
+                     (zerop (logand mode #o022)))
+          (%generation-error "Unsafe parent directory while staging /~A. Review before updating." file))))
+    path))
+
 (defun %host-check-stock (root &optional baseline)
   (when (%exists-p (format nil "~A/var/lib/pacman/db.lck" root))
     (%generation-error "Package transaction in progress"))
-  (let* ((manifest (or baseline (%host-read-manifest (%host-stock root))))
-         (files (getf manifest :files)))
-    (unless (and (equal manifest (%host-manifest (getf manifest :id) files))
-                 (equal (mapcar #'first files) (mapcar #'first *host-files*))
-                 (every #'%reg-hex64-p (mapcar #'second files)))
-      (%generation-error "Invalid hardware host baseline"))
-    (let ((changes (loop for (file kind) in *host-files* for (nil expected) in files
-                         for diff = (%host-stock-change root file kind expected)
-                         when diff collect (cons file diff))))
-      (when changes (%host-report-conflicts changes)))
-    manifest))
+  (let ((manifest (or baseline (%host-read-manifest (%host-stock root)))))
+    (multiple-value-bind (valid table fmt)
+        (handler-case (%host-validate-manifest manifest :arch (detect-host-arch))
+          (error () (%generation-error "Invalid hardware host baseline")))
+      (let ((changes (loop for (file kind) in table
+                           for (nil expected) in (getf valid :files)
+                           for diff = (%host-stock-change root file kind expected fmt)
+                           when diff collect (cons file diff))))
+        (when changes (%host-report-conflicts changes)))
+      valid)))
 
 (defun %host-populate (root payload manifest baseline)
-  (%host-check-stock root baseline)
-  (loop for (file kind) in *host-files* for path = (format nil "~A/~A" root file)
-        do (sb-posix:unlink path)
-           (%build-copy-file (format nil "~A/~A" payload (%host-leaf file)) path (%host-mode kind)))
-  (%host-write-stock root manifest)
-  (unless (equal manifest (%host-check-stock root))
-    (%generation-error "Staged host did not verify")))
+  (let ((verified-baseline (%host-check-stock root baseline)))
+    (multiple-value-bind (valid target-table target-fmt)
+        (%host-validate-manifest manifest :arch (detect-host-arch))
+      (%host-check-new-destinations root valid verified-baseline)
+      (let* ((old-paths (mapcar #'first (getf verified-baseline :files)))
+             (new-paths (mapcar #'first (getf valid :files)))
+             (retired (set-difference old-paths new-paths :test #'equal)))
+        ;; Every retired path was verified unmodified against recorded stock above.
+        (dolist (file retired)
+          (sb-posix:unlink (format nil "~A/~A" root file)))
+        (loop for (file kind) in target-table
+              for path = (format nil "~A/~A" root file)
+              do (%host-ensure-parent-dirs root file)
+                 (when (member file old-paths :test #'equal)
+                   (sb-posix:unlink path))
+                 (%build-copy-file (%host-payload-path payload file target-fmt) path (%host-mode kind))))
+      (%host-write-stock root valid)
+      (unless (equal valid (%host-check-stock root))
+        (%generation-error "Staged host did not verify")))))
 
 (defun %host-receipt (path proof)
   (unless (and (%reg-unique-plist-p proof) (eq :registry (getf proof :type))
@@ -151,7 +215,6 @@
       (%session-error :operation-failed "Require a confirmed OS, stable login and separate generation storage"))
     (%host-delivery provider params uid
       (lambda (receipt path tree)
-        (declare (ignore path tree))
         (let* ((id (format nil "os-~A" (%host-id (getf receipt :id))))
                (registry (getf receipt :registry)) (sha (getf receipt :bundle-sha256)))
           (when (%btrfs-read-descriptor provider id)
@@ -160,18 +223,25 @@
             (unless (equal pin (getf receipt :desktop))
               (%generation-error "Desktop recommendation changed"))
             (%host-desktop slot uid pin registry))
-          (list :id id :source source :previous running :baseline (%host-check-stock "")
-                :receipt receipt :login login :desktop pin
-                :lines (append
-                        (list (format nil "Install ~A from ~A for all users" id registry)
-                              (format nil "SHA256 ~A" sha)
-                              "Replace LILAC tools, splash, stock services, policy and hooks."
-                              (format nil "One boot. Fall back to ~A if health checks fail." running)
-                              (format nil "Auto-confirm after core services and stable login on ~A." login))
-                        (if pin
-                            (list (format nil "Then try ~A for ~A on next login." (getf pin :id) (getf peer :user))
-                                  (format nil "SHA256 ~A" (getf pin :sha256)))
-                            (list "Keep the current desktop.")))))))))
+          (let* ((manifest (%unpack-host path tree (getf receipt :id)))
+                 (baseline (%host-check-stock ""))
+                 (has-glish (not (null (assoc "usr/local/bin/glish" (getf manifest :files)
+                                              :test #'equal)))))
+            (%host-check-new-destinations "" manifest baseline)
+            (list :id id :source source :previous running :baseline baseline
+                  :manifest manifest :receipt receipt :login login :desktop pin
+                  :lines (append
+                          (list (format nil "Install ~A from ~A for all users" id registry)
+                                (format nil "SHA256 ~A" sha)
+                                (if has-glish
+                                    "Replace LILAC tools, splash, glish, stock services, policy and hooks."
+                                    "Replace LILAC tools, splash, stock services, policy and hooks.")
+                                (format nil "One boot. Fall back to ~A if health checks fail." running)
+                                (format nil "Auto-confirm after core services and stable login on ~A." login))
+                          (if pin
+                              (list (format nil "Then try ~A for ~A on next login." (getf pin :id) (getf peer :user))
+                                    (format nil "SHA256 ~A" (getf pin :sha256)))
+                              (list "Keep the current desktop."))))))))))
 
 (defun %host-install-pair (provider plan payload manifest peer)
   (let* ((id (getf plan :id)) (old (getf plan :previous))
@@ -200,6 +270,8 @@
     (lambda (receipt path tree)
       (unless (equal receipt (getf plan :receipt)) (%generation-error "Host receipt changed"))
       (let ((manifest (%unpack-host path tree (getf receipt :id))))
+        (unless (equal manifest (getf plan :manifest))
+          (%generation-error "Host manifest changed"))
         (%host-install-pair provider plan tree manifest peer)))))
 
 (defun %host-trial-matches (trial state running tag)

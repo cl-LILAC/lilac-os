@@ -144,7 +144,49 @@
                                                  :bundle "dirty/gen-098.tar.zst"
                                                  :abi '(:glibc-min "2.40" :wlroots "0.20")))))
                      (check-release "Rejects desktop built from dirty sources"
-                       (search "dirty" (release-rejected (run-coordinated-release :fixture dirty-spec)))))))))))
+                       (search "dirty" (release-rejected (run-coordinated-release :fixture dirty-spec))))))
+                 ;; Format 2 host bundle with matched glish pair passes coordinated release fixture
+                 (let* ((v2-stage (%reg-make-temp-dir "host-v2-stage"))
+                        (v2-tree (format nil "~A/host-098" v2-stage))
+                        (v2-bundle (format nil "~A/host-098.tar.zst" host-dir))
+                        (v2-table (append (%host-files-for-arch host-arch) *host-v2-glish-files*)))
+                   (unwind-protect
+                        (progn
+                          (loop for (file kind) in v2-table
+                                for p = (%host-payload-path v2-tree file 2)
+                                do (ensure-directories-exist p)
+                                   (%reg-write-file-atomic p (format nil "v2-~A" file) :mode (%host-mode kind)))
+                          (%btrfs-write-sexp-atomic
+                           (format nil "~A/bundle-manifest.sexp" v2-tree)
+                           (%host-manifest "host-098"
+                                           (%host-file-digests (format nil "~A/files" v2-tree)
+                                                               :arch host-arch :table v2-table)
+                                           host-arch 2))
+                          (%build-pack-tar-zst v2-stage "host-098" v2-bundle)
+                          (let* ((v2-sum (compute-file-sha256 v2-bundle))
+                                 (v2-spec (format nil "~A/v2-spec.sexp" tmp)))
+                            (%reg-write-file-atomic
+                             (format nil "~A/SHA256SUMS" host-dir)
+                             (format nil "~A  gen-099.tar.zst~%~A  host-098.tar.zst~%" d1-sum v2-sum))
+                            (%btrfs-write-sexp-atomic
+                             v2-spec
+                             (list :format 1
+                                   :desktop-id "gen-099"
+                                   :host-id "host-098"
+                                   :targets
+                                   (list (list :arch host-arch :slot :desktop
+                                               :bundle (format nil "out/~(~A~)/gen-099.tar.zst" host-arch)
+                                               :sums (format nil "out/~(~A~)/SHA256SUMS" host-arch)
+                                               :abi '(:glibc-min "2.40" :wlroots "0.20"))
+                                         (list :arch host-arch :slot :host
+                                               :bundle (format nil "out/~(~A~)/host-098.tar.zst" host-arch)
+                                               :sums (format nil "out/~(~A~)/SHA256SUMS" host-arch)
+                                               :abi '(:glibc-min "2.40" :wlroots "0.20")))))
+                            (let ((res (run-coordinated-release :fixture v2-spec
+                                                                :stream (make-broadcast-stream))))
+                              (check-release "Fixture round trip accepts and pairs format 2 host bundle with glish"
+                                (and (eq t (getf res :ok)) (= 2 (length (getf res :targets))))))))
+                     (%reg-remove-tree v2-stage))))))))
     (%reg-remove-tree tmp)))
 
 (format t "~D coordinated release checks passed~%" *release-test-count*)

@@ -73,47 +73,58 @@ to `/etc/lilac/services.d/`. A custom stock policy requires explicit
 reconciliation. Registry pins, PAM configuration, local service
 definitions, home and desktop forks stay on the machine.
 
-## Future migration from v1 to v2
+## Migration from v1 to v2
 
-The current hardware profile is fixed at 14 destinations. Both the archive
-and the saved text copies use unique basenames. The manifest reserves
-`bundle-manifest.sexp`. A v1 receiver checks the exact list, so simply adding
-a fifteenth file would strand existing receivers.
+The original v1 hardware profile is fixed at 14 destinations on `x86_64` (10
+on `aarch64`). Both the v1 archive and the saved v1 text copies use flat
+basenames, reserving `bundle-manifest.sexp`. A v1-only receiver checks the
+exact list, so adding new destinations directly would strand existing
+receivers.
 
-The approved migration uses two ordinary host releases and two boots. This
-is a plan for a future format change. The current bootstrap stays on v1.
+The migration uses two ordinary host releases and two boots:
 
-1. **Boot the bridge.** Publish a signed v1 release with the same 14 paths,
-   flat layout and v1 stock baseline. Its new hostd must read and verify
-   both v1 and v2 baselines and bundles. Approve it in Epoch, reboot and
-   let the normal health checks confirm it. Keep it discoverable for
-   machines that skip releases. Give it a distinct desktop recommendation
-   if needed so the newest host for a shared desktop cannot hide the bridge
-   in a v1 client.
-2. **Boot v2.** Once the running, confirmed receiver supports v2, offer a
-   separately signed and locally approved v2 release. Verify the old stock
-   against its v1 baseline before migrating the new snapshot. Write and
-   verify the v2 baseline there. Reboot and confirm as usual. A failed
-   trial must still return to the bridge with its original baseline. Keep
-   the earlier v1 rollback pair usable too.
+1. **Boot the bridge (v1 archive, dual-format receiver).** Build and publish
+   a signed `:format 1` release (`lilac-build host host-NNN OUT.tar.zst`, the
+   default) with the same 14/10 paths, flat layout and v1 stock baseline. Its
+   upgraded `lilac-hostd` reads, verifies and applies **both v1 and v2**
+   baselines and bundles. Approve it in Epoch, reboot and let the normal
+   health checks confirm it. Keep it discoverable for machines that skip
+   releases.
+2. **Boot v2 (`:format 2` archive).** Once the running, confirmed receiver
+   supports v2, offer a separately signed and locally approved `:format 2`
+   release:
+   ```sh
+   build/lilac-build host host-NNN build/host-NNN.tar.zst --format 2 \
+     --glish-bin ../glish/build/glish --glish-shim ../glish/build/libglish_spawn.so
+   ```
+   The receiver verifies the existing v1 stock against its v1 baseline first,
+   verifies every newly added destination is absent (stopping for review on
+   an unmanaged local build, a partial pair or a symlink), stages the files
+   into the new Btrfs snapshot, and writes and re-verifies the v2 baseline
+   there. The previous Btrfs snapshot retains its original v1 baseline for
+   rollback.
 
-The goal is to cover every installed component the cl-LILAC OS project
-supplies. Add `/usr/local/bin/glish` and `/usr/local/lib/libglish_spawn.so`
-as a matched pair, including on machines that previously omitted them.
-Bring `/usr/local/bin/cl-init` and `/usr/local/libexec/lilac-spawn` under
-the same model once their compatibility, PID 1 handoff and fallback have
-been rehearsed together. Updating the root's PID 1 binary leaves the early
-initramfs and shared ESP untouched. Kernel, firmware, EFI and pacman
-maintenance still have separate recovery requirements.
+The v2 format stores payload files under `<id>/files/<relpath>` and stock
+text copies under `/usr/local/share/lilac/stock/files/<relpath>` by validated
+relative path. The receiver explicitly authorizes every destination, type and
+mode in `lisp/host-bundle.lisp` (no wildcards such as `etc/lilac/*`). Optional
+components are grouped as all-or-nothing pairs:
 
-Store v2 payloads and stock by validated relative path. The receiver must
-explicitly authorize each destination, type and mode. Reject duplicate or
-ambiguous paths, links and traversal. A new destination must be absent
-unless its existing contents can be verified against a trusted previous
-release. Stop for review on an unknown local build, a partial pair or an
-edited file. Retire a managed file only when it still matches its recorded
-stock. Keep machine configuration, trust pins and local overrides outside
-the managed list. A wildcard such as `etc/lilac/*` would include them.
+- **glish (`:glish`):** `/usr/local/bin/glish` and `/usr/local/lib/libglish_spawn.so`
+  must either both be present or both be absent in a v2 payload and baseline.
+  `lilac-build host-baseline ROOT --format 2` records both if present on a
+  fresh image and rejects a partial pair.
+- **Future PID 1 group:** `/usr/local/bin/cl-init` and
+  `/usr/local/libexec/lilac-spawn` can join `*host-v2-optional-groups*` once
+  their compatibility, PID 1 handoff and fallback have been rehearsed together.
+
+An unmanaged local file at a newly managed destination (for example a local
+`/usr/local/bin/glish` installed before v2 migration) stops installation for
+review before any write; remove or move the local files aside before retrying.
+A previously managed file is retired during a v2 update only when it still
+matches its recorded stock. Machine configuration, trust pins and local
+overrides (`/etc/lilac/registries.sexp`, `/etc/lilac/services.d/`, PAM
+configuration, home and desktop forks) stay outside the managed list.
 
 ## Publish a pair
 

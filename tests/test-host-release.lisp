@@ -174,4 +174,180 @@
              (check-host "Changed payload invalidates the approved receipt"
                (host-rejected (%host-receipt bundle proof))))))
     (%reg-remove-tree tmp)))
+
+;;; ---------------------------------------------------------------------------
+;;; Host v1 -> v2 bridge & format 2 tests
+;;; ---------------------------------------------------------------------------
+
+(check-host "CLI parses v1/v2 host and host-baseline flags and rejects partial glish"
+  (let ((v1 (parse-build-cli-args '("host" "host-016" "/tmp/h.tar.zst")))
+        (v2 (parse-build-cli-args '("host" "host-017" "/tmp/h2.tar.zst" "--format" "2"
+                                    "--glish-bin" "/a/glish" "--glish-shim" "/a/libglish_spawn.so")))
+        (b1 (parse-build-cli-args '("host-baseline" "/tmp/r")))
+        (b2 (parse-build-cli-args '("host-baseline" "/tmp/r" "--format" "2"))))
+    (and (eq :host (getf v1 :mode)) (eql 1 (getf v1 :format))
+         (eq :host (getf v2 :mode)) (eql 2 (getf v2 :format))
+         (equal "/a/glish" (getf v2 :glish-bin))
+         (equal "/a/libglish_spawn.so" (getf v2 :glish-shim))
+         (eq :host-baseline (getf b1 :mode)) (eql 1 (getf b1 :format))
+         (eq :host-baseline (getf b2 :mode)) (eql 2 (getf b2 :format))
+         (eq :error (getf (parse-build-cli-args '("host" "host-017" "/tmp/h.tar.zst" "--format" "2" "--glish-bin" "/a")) :mode))
+         (eq :error (getf (parse-build-cli-args '("host" "host-017" "/tmp/h.tar.zst" "--glish-bin" "/a" "--glish-shim" "/b")) :mode))
+         (eq :error (getf (parse-build-cli-args '("host" "host-017" "/tmp/h.tar.zst" "--format" "3")) :mode)))))
+
+(check-host "Relative path validator rejects traversal, leading slash and reserved names"
+  (and (%host-valid-relpath-p "usr/local/bin/glish")
+       (%host-valid-relpath-p "etc/lilac/services.lisp")
+       (not (%host-valid-relpath-p "/usr/local/bin/glish"))
+       (not (%host-valid-relpath-p "usr/local/bin/"))
+       (not (%host-valid-relpath-p "usr/../bin/glish"))
+       (not (%host-valid-relpath-p "usr/./bin/glish"))
+       (not (%host-valid-relpath-p "usr//bin/glish"))
+       (not (%host-valid-relpath-p "bundle-manifest.sexp"))
+       (not (%host-valid-relpath-p "files"))
+       (not (%host-valid-relpath-p "files/usr/local/bin/glish"))))
+
+(let* ((arch (detect-host-arch))
+       (sha (make-string 64 :initial-element #\c))
+       (core-files (loop for (f) in (%host-files-for-arch arch) collect (list f sha)))
+       (v2-glish (append core-files (loop for (f) in *host-v2-glish-files* collect (list f sha))))
+       (v2-partial (append core-files (list (list "usr/local/bin/glish" sha))))
+       (v2-unauth (append core-files (list (list "etc/lilac/registries.sexp" sha)))))
+  (check-host "v2 manifest validator accepts core and core+glish, rejects partial/unauthorized/reordered"
+    (and (%host-validate-manifest (%host-manifest "host-v2core" core-files arch 2) :arch arch)
+         (%host-validate-manifest (%host-manifest "host-v2glish" v2-glish arch 2) :arch arch)
+         (host-rejected (%host-validate-manifest (%host-manifest "host-bad1" v2-partial arch 2) :arch arch))
+         (host-rejected (%host-validate-manifest (%host-manifest "host-bad2" v2-unauth arch 2) :arch arch))
+         (host-rejected (%host-validate-manifest (%host-manifest "host-bad3" (reverse core-files) arch 2) :arch arch))
+         (host-rejected (%host-validate-manifest (%host-manifest "host-bad4" (cdr core-files) arch 2) :arch arch)))))
+
+;; End-to-end v1 -> v2 migration, new-destination review guards, v2 stock diffs, retirement & unpacker
+(let* ((tmp (%reg-make-temp-dir "host-v2-test"))
+       (arch (detect-host-arch))
+       (root (format nil "~A/root" tmp))
+       (v2-payload-glish (format nil "~A/payload-v2-glish" tmp))
+       (v2-payload-core (format nil "~A/payload-v2-core" tmp))
+       (override (format nil "~A/etc/lilac/services.d/local.lisp" root))
+       (glish-dst (format nil "~A/usr/local/bin/glish" root))
+       (shim-dst (format nil "~A/usr/local/lib/libglish_spawn.so" root))
+       (glish-table (append (%host-files-for-arch arch) *host-v2-glish-files*))
+       (core-table (%host-files-for-arch arch)))
+  (unwind-protect
+       (progn
+         ;; Populate initial v1 root
+         (loop for (file kind) in core-table
+               for p = (format nil "~A/~A" root file)
+               do (ensure-directories-exist p)
+                  (%reg-write-file-atomic p "v1-original" :mode (%host-mode kind)))
+         (ensure-directories-exist override)
+         (%reg-write-file-atomic override "custom service")
+         (let ((v1-base (%host-manifest "host-v1base" (%host-file-digests root :arch arch :table core-table) arch 1)))
+           (%host-write-stock root v1-base)
+           ;; Populate v2 payload trees (with glish pair and without glish pair)
+           (loop for (file kind) in glish-table
+                 for p = (%host-payload-path v2-payload-glish file 2)
+                 do (ensure-directories-exist p)
+                    (%reg-write-file-atomic p "v2-with-glish" :mode (%host-mode kind)))
+           (loop for (file kind) in core-table
+                 for p = (%host-payload-path v2-payload-core file 2)
+                 do (ensure-directories-exist p)
+                    (%reg-write-file-atomic p "v2-core-only" :mode (%host-mode kind)))
+           (let ((m-v2-glish (%host-manifest "host-v2a"
+                                             (%host-file-digests (format nil "~A/files" v2-payload-glish)
+                                                                 :arch arch :table glish-table)
+                                             arch 2))
+                 (m-v2-core (%host-manifest "host-v2b"
+                                            (%host-file-digests (format nil "~A/files" v2-payload-core)
+                                                                :arch arch :table core-table)
+                                            arch 2)))
+             ;; Pack & unpack v2 archive round trip
+             (let* ((stage (format nil "~A/stage-pack" tmp))
+                    (tree (format nil "~A/host-v2a" stage))
+                    (tarball (format nil "~A/host-v2a.tar.zst" tmp))
+                    (unpack-dir (format nil "~A/unpacked" tmp)))
+               (loop for (file kind) in glish-table
+                     for p = (%host-payload-path tree file 2)
+                     do (ensure-directories-exist p)
+                        (%reg-write-file-atomic p "v2-with-glish" :mode (%host-mode kind)))
+               (%btrfs-write-sexp-atomic (format nil "~A/bundle-manifest.sexp" tree) m-v2-glish)
+               (%build-pack-tar-zst stage "host-v2a" tarball)
+               (check-host "v2 archive unpacks and verifies exact relative paths and digests"
+                 (equal m-v2-glish (%unpack-host tarball unpack-dir "host-v2a" arch)))
+               ;; Reject v2 archive with extra file inside files/
+               (let* ((bad-tar (format nil "~A/host-v2a-extra.tar.zst" tmp))
+                      (extra (format nil "~A/files/usr/local/bin/extra" tree)))
+                 (%reg-write-file-atomic extra "sneaky" :mode #o755)
+                 (%build-pack-tar-zst stage "host-v2a" bad-tar)
+                 (sb-posix:unlink extra)
+                 (check-host "v2 unpacker rejects unexpected extra files under files/"
+                   (host-rejected (%unpack-host bad-tar (format nil "~A/bad1" tmp) "host-v2a" arch))))
+               ;; Reject v2 archive with symlink inside files/
+               (let* ((bad-sym-tar (format nil "~A/host-v2a-sym.tar.zst" tmp))
+                      (g-in (format nil "~A/files/usr/local/bin/glish" tree)))
+                 (sb-posix:unlink g-in)
+                 (sb-posix:symlink "lilac-ctl" g-in)
+                 (%build-pack-tar-zst stage "host-v2a" bad-sym-tar)
+                 (%reg-write-file-atomic g-in "v2-with-glish" :mode #o755)
+                 (check-host "v2 unpacker rejects symlinks inside files/"
+                   (host-rejected (%unpack-host bad-sym-tar (format nil "~A/bad2" tmp) "host-v2a" arch)))))
+
+             ;; Guard: unmanaged local glish stops v1 -> v2 migration for review
+             (%reg-write-file-atomic glish-dst "local-glish-build" :mode #o755)
+             (check-host "v1->v2 stops for review on unmanaged local glish without writing"
+               (let ((err (host-rejected (%host-populate root v2-payload-glish m-v2-glish v1-base))))
+                 (and (search "/usr/local/bin/glish" err)
+                      (search "Unmanaged local file" err)
+                      (equal "v1-original" (uiop:read-file-string (format nil "~A/usr/local/bin/lilac-ctl" root)))
+                      (equal v1-base (%host-read-manifest (%host-stock root))))))
+             ;; Guard: both local glish and shim listed together
+             (ensure-directories-exist shim-dst)
+             (%reg-write-file-atomic shim-dst "local-shim-build" :mode #o755)
+             (check-host "v1->v2 lists both unmanaged local glish pair paths"
+               (let ((err (host-rejected (%host-populate root v2-payload-glish m-v2-glish v1-base))))
+                 (and (search "/usr/local/bin/glish" err)
+                      (search "/usr/local/lib/libglish_spawn.so" err))))
+             ;; Guard: symlink at new destination stops migration
+             (sb-posix:unlink glish-dst)
+             (sb-posix:unlink shim-dst)
+             (sb-posix:symlink override glish-dst)
+             (check-host "v1->v2 rejects symlink at new destination"
+               (let ((err (host-rejected (%host-populate root v2-payload-glish m-v2-glish v1-base))))
+                 (and (search "/usr/local/bin/glish" err)
+                      (search "file type" err))))
+             (sb-posix:unlink glish-dst)
+
+             ;; Clean v1 -> v2 migration succeeds
+             (%host-populate root v2-payload-glish m-v2-glish v1-base)
+             (check-host "v1->v2 migrates cleanly, writes relative stock, cleans flat stock, keeps overrides"
+               (and (equal m-v2-glish (%host-check-stock root))
+                    (equal "v2-with-glish" (uiop:read-file-string glish-dst))
+                    (equal "v2-with-glish" (uiop:read-file-string shim-dst))
+                    (%build-file-p (format nil "~A/files/etc/lilac/services.lisp" (%host-stock root)))
+                    (not (%exists-p (format nil "~A/services.lisp" (%host-stock root))))
+                    (equal "custom service" (uiop:read-file-string override))))
+
+             ;; v2 text diff uses relative stock/files/<relpath>
+             (let ((services (format nil "~A/etc/lilac/services.lisp" root)))
+               (%reg-write-file-atomic services "v2-local-edit")
+               (check-host "v2 stock check diffs against stock/files/<relpath>"
+                 (let ((err (host-rejected (%host-check-stock root))))
+                   (and (search "-v2-with-glish" err)
+                        (search "+v2-local-edit" err))))
+               (%reg-write-file-atomic services "v2-with-glish"))
+
+             ;; Safe retirement: modified glish blocks retirement; unmodified glish retires cleanly
+             (%reg-write-file-atomic glish-dst "edited-glish" :mode #o755)
+             (check-host "v2 refuses to retire a locally edited managed file"
+               (and (search "/usr/local/bin/glish"
+                            (host-rejected (%host-populate root v2-payload-core m-v2-core m-v2-glish)))
+                    (%exists-p glish-dst)))
+             (%reg-write-file-atomic glish-dst "v2-with-glish" :mode #o755)
+             (%host-populate root v2-payload-core m-v2-core m-v2-glish)
+             (check-host "v2 retires unmodified managed files cleanly and re-verifies baseline"
+               (and (equal m-v2-core (%host-check-stock root))
+                    (not (%exists-p glish-dst))
+                    (not (%exists-p shim-dst))
+                    (equal "v2-core-only" (uiop:read-file-string (format nil "~A/usr/local/bin/lilac-ctl" root))))))))
+    (%reg-remove-tree tmp)))
+
 (format t "~D host release checks passed~%" *host-test-count*)

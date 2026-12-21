@@ -539,6 +539,9 @@ def audit_bundle(ws: Path, cfg: dict, arch: str, slot: str) -> None:
     expected_host: dict[str, str] = {}
     host_modes: dict[str, int] = {}
 
+    host_fmt = 1
+    host_has_glish = False
+    host_expected_files: set[str] = set()
     if slot == "desktop":
         for repo, prefix, items in forrepo:
             rdir = src_root / repo
@@ -551,6 +554,10 @@ def audit_bundle(ws: Path, cfg: dict, arch: str, slot: str) -> None:
                 if item:
                     sources[prefix + item] = rdir / item
     else:
+        pre_manifest = subprocess.check_output(
+            ["tar", "--zstd", "-xOf", str(bundle), f"{slug}/bundle-manifest.sexp"], text=True
+        )
+        host_fmt = 2 if ":format 2" in " ".join(pre_manifest.lower().split()) else 1
         los_dir = (ws / "build/arm64/lilac-os") if arch == "aarch64" else (src_root / "lilac-os")
         hb_text = (los_dir / "lisp/host-bundle.lisp").read_text(encoding="utf-8")
         marker = "(defparameter *host-files-aarch64*" if arch == "aarch64" else "(defparameter *host-files-x86-64*"
@@ -559,8 +566,37 @@ def audit_bundle(ws: Path, cfg: dict, arch: str, slot: str) -> None:
         else:
             table = hb_text.split("(defun %host-leaf", 1)[0]
         layout = re.findall(r'\("([^"]+)" :(binary|script|config)\)', table)
+        core_count = 10 if arch == "aarch64" else 14
+        assert len(layout) == core_count, f"Unexpected core host table length {len(layout)}"
+
+        pre_listed = re.findall(r'\("([^"]+)"\s+"([0-9a-f]{64})"\)', pre_manifest)
+        pre_paths = {p for p, _ in pre_listed}
+        glish_pair = [
+            ("usr/local/bin/glish", "binary"),
+            ("usr/local/lib/libglish_spawn.so", "binary"),
+        ]
+        glish_present = [dest for dest, _ in glish_pair if dest in pre_paths]
+        if host_fmt == 1:
+            assert not glish_present, "Format 1 host bundle cannot contain glish files"
+        elif glish_present:
+            assert len(glish_present) == 2, f"Incomplete glish pair in v2 host manifest: {glish_present}"
+            host_has_glish = True
+            layout.extend(glish_pair)
+
+        glish_build_dir = (ws / "build/arm64/glish/build") if arch == "aarch64" else (src_root / "glish/build")
         for dest, kind in layout:
             leaf = PurePosixPath(dest).name
+            rel_key = f"files/{dest}" if host_fmt == 2 else leaf
+            host_expected_files.add(rel_key)
+            host_modes[rel_key] = 0o644 if kind == "config" else 0o755
+            if dest in ("usr/local/bin/glish", "usr/local/lib/libglish_spawn.so"):
+                gfile = glish_build_dir / leaf
+                if gfile.is_file():
+                    sources[rel_key] = gfile
+                    expected_host[dest] = sha256_file(gfile)
+                else:
+                    expected_host[dest] = dict(pre_listed)[dest]
+                continue
             if kind == "config" and arch == "aarch64" and dest == "etc/lilac/services.lisp":
                 src_rel = "image/reform/etc/lilac/services.lisp"
             else:
@@ -572,14 +608,15 @@ def audit_bundle(ws: Path, cfg: dict, arch: str, slot: str) -> None:
             src_file = los_dir / src_rel
             if not src_file.is_file():
                 sys.exit(f"Missing host payload input {src_file}")
-            sources[leaf] = src_file
-            host_modes[leaf] = 0o644 if kind == "config" else 0o755
+            sources[rel_key] = src_file
             expected_host[dest] = sha256_file(src_file)
-        expected_count = 10 if arch == "aarch64" else 14
-        assert len(layout) == len(sources) == expected_count
+        expected_count = core_count + (2 if host_has_glish else 0)
+        assert len(layout) == expected_count
 
     paths: set[PurePosixPath] = set()
     native: set[str] = set()
+    host_regular: set[str] = set()
+    host_digests: dict[str, str] = {}
     matched = 0
     manifest = ""
 
@@ -593,7 +630,9 @@ def audit_bundle(ws: Path, cfg: dict, arch: str, slot: str) -> None:
             if entry.isdir():
                 continue
             if entry.issym():
-                assert rel in ("bin/side2ctl", "bin/side2") and entry.linkname == "side2d", f"Bad symlink: {p} -> {entry.linkname}"
+                assert slot == "desktop" and rel in ("bin/side2ctl", "bin/side2") and entry.linkname == "side2d", (
+                    f"Bad symlink: {p} -> {entry.linkname}"
+                )
                 continue
             assert entry.isfile() and not (entry.mode & 0o6000), f"Non-regular or setuid/setgid entry: {p}"
             fobj = tf.extractfile(entry)
@@ -601,9 +640,13 @@ def audit_bundle(ws: Path, cfg: dict, arch: str, slot: str) -> None:
             data = fobj.read()
             if rel == "bundle-manifest.sexp":
                 manifest = data.decode("utf-8")
+            elif slot == "host":
+                assert rel in host_expected_files, f"Unexpected host entry {p}"
+                assert entry.mode == host_modes[rel], f"Mode mismatch on {rel}: {oct(entry.mode)} vs {oct(host_modes[rel])}"
+                host_regular.add(rel)
+                dest_key = rel[len("files/"):] if host_fmt == 2 else rel
+                host_digests[dest_key] = sha256_bytes(data)
             if rel in sources:
-                if slot == "host":
-                    assert entry.mode == host_modes[rel], f"Mode mismatch on {rel}: {oct(entry.mode)} vs {oct(host_modes[rel])}"
                 assert sources.pop(rel).read_bytes() == data, f"Source byte mismatch on {p}"
                 matched += 1
             elif slot == "desktop" and rel.split("/")[0] not in ("handbook", "bin", "build", "toolchain", "lib"):
@@ -631,9 +674,15 @@ def audit_bundle(ws: Path, cfg: dict, arch: str, slot: str) -> None:
         assert got_shas == want_shas, f"Manifest git SHAs {got_shas} != pinned {want_shas}"
         assert ":DIRTY-P T" not in manifest, f"Dirty source tree recorded in {bundle}"
     else:
-        assert len(native) == 8 and len(paths) == expected_count + 2, f"Unexpected host layout: {len(native)} ELFs, {len(paths)} entries"
+        expected_elfs = 8 + (2 if host_has_glish else 0)
+        assert len(native) == expected_elfs, f"Unexpected host ELF count: {len(native)} vs {expected_elfs}"
+        assert host_regular == host_expected_files, f"Host file set mismatch: {host_regular ^ host_expected_files}"
+        if host_fmt == 1:
+            assert len(paths) == expected_count + 2, f"Unexpected v1 host entry count: {len(paths)}"
         listed = re.findall(r'\("([^"]+)"\s+"([0-9a-f]{64})"\)', manifest)
         assert len(listed) == expected_count and dict(listed) == expected_host, "Host manifest digests mismatch"
+        if host_fmt == 2:
+            assert host_digests == expected_host, "Host v2 archive payload digest mismatch"
 
     (folder / f"{slug}.sexp").write_text(manifest, encoding="utf-8")
     print(f"PASS audit {arch} {slug}: {len(paths)} entries, {matched} matched inputs, {len(native)} ELFs, sha256 {digest}")

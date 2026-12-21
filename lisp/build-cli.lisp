@@ -113,8 +113,10 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
   (format stream "Usage: lilac-build <subcommand> [options]~%~%")
   (format stream "Subcommands:~%")
   (format stream "  desktop [options]              Build, install, or push a :desktop generation bundle~%")
-  (format stream "  host host-ID OUTPUT.tar.zst    Pack hardware userspace from a built checkout~%")
-  (format stream "  host-baseline ROOT             Record stock files in a staged hardware image~%")
+  (format stream "  host host-ID OUTPUT.tar.zst [--format 1|2] [--glish-bin P --glish-shim P]~%")
+  (format stream "                                 Pack hardware userspace from a built checkout~%")
+  (format stream "  host-baseline ROOT [--format 1|2]~%")
+  (format stream "                                 Record stock files in a staged hardware image~%")
   (format stream "  publish <bundle.tar.zst> ...   Sign and publish an existing generation bundle archive~%")
   (format stream "  pkg [options]                  Build and optionally publish a Tier 2 live Generix package~%")
   (format stream "  release <mode> --spec FILE ... Coordinated multi-arch fixture, preflight, publish or verify~%~%")
@@ -372,6 +374,76 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
           :set-latest set-latest
           :sexp sexp)))
 
+(defun %build-parse-host-args (tail)
+  (let ((id nil) (output nil) (fmt 1) (glish-bin nil) (glish-shim nil))
+    (flet ((need-val (flag)
+             (unless tail
+               (return-from %build-parse-host-args
+                 (list :mode :error :error (format nil "Missing argument after ~A" flag))))
+             (pop tail)))
+      (loop while tail do
+        (let ((tok (pop tail)))
+          (cond
+            ((or (string= tok "-h") (string= tok "--help"))
+             (return-from %build-parse-host-args (list :mode :help)))
+            ((string= tok "--format")
+             (let ((n (parse-integer (need-val tok) :junk-allowed t)))
+               (unless (member n '(1 2))
+                 (return-from %build-parse-host-args
+                   (list :mode :error :error "--format must be 1 or 2")))
+               (setf fmt n)))
+            ((string= tok "--glish-bin") (setf glish-bin (need-val tok)))
+            ((string= tok "--glish-shim") (setf glish-shim (need-val tok)))
+            ((and (plusp (length tok)) (char= (char tok 0) #\-))
+             (return-from %build-parse-host-args
+               (list :mode :error :error (format nil "Unknown host option ~S" tok))))
+            ((null id) (setf id tok))
+            ((null output) (setf output tok))
+            (t
+             (return-from %build-parse-host-args
+               (list :mode :error :error (format nil "Unexpected extra argument ~S" tok))))))))
+    (unless (and id output)
+      (return-from %build-parse-host-args
+        (list :mode :error :error "host requires <host-ID> <OUTPUT.tar.zst>")))
+    (when (and (= fmt 1) (or glish-bin glish-shim))
+      (return-from %build-parse-host-args
+        (list :mode :error :error "--glish-bin/--glish-shim require --format 2")))
+    (when (and (or glish-bin glish-shim) (not (and glish-bin glish-shim)))
+      (return-from %build-parse-host-args
+        (list :mode :error :error "Pass both --glish-bin and --glish-shim as a matched pair")))
+    (list :mode :host :id id :output output :format fmt
+          :glish-bin glish-bin :glish-shim glish-shim)))
+
+(defun %build-parse-host-baseline-args (tail)
+  (let ((root nil) (fmt 1))
+    (flet ((need-val (flag)
+             (unless tail
+               (return-from %build-parse-host-baseline-args
+                 (list :mode :error :error (format nil "Missing argument after ~A" flag))))
+             (pop tail)))
+      (loop while tail do
+        (let ((tok (pop tail)))
+          (cond
+            ((or (string= tok "-h") (string= tok "--help"))
+             (return-from %build-parse-host-baseline-args (list :mode :help)))
+            ((string= tok "--format")
+             (let ((n (parse-integer (need-val tok) :junk-allowed t)))
+               (unless (member n '(1 2))
+                 (return-from %build-parse-host-baseline-args
+                   (list :mode :error :error "--format must be 1 or 2")))
+               (setf fmt n)))
+            ((and (plusp (length tok)) (char= (char tok 0) #\-))
+             (return-from %build-parse-host-baseline-args
+               (list :mode :error :error (format nil "Unknown host-baseline option ~S" tok))))
+            ((null root) (setf root tok))
+            (t
+             (return-from %build-parse-host-baseline-args
+               (list :mode :error :error (format nil "Unexpected extra argument ~S" tok))))))))
+    (unless root
+      (return-from %build-parse-host-baseline-args
+        (list :mode :error :error "host-baseline requires <ROOT>")))
+    (list :mode :host-baseline :root root :format fmt)))
+
 (defun parse-build-cli-args (argv)
   "Parse argv list for `lilac-build` into a pure-data options plist."
   (when (null argv)
@@ -382,10 +454,10 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
        (return-from parse-build-cli-args (list :mode :help)))
       ((string= first-arg "--version")
        (return-from parse-build-cli-args (list :mode :version)))
-      ((and (string= first-arg "host") (= 3 (length argv)))
-       (return-from parse-build-cli-args (list :mode :host :id (second argv) :output (third argv))))
-      ((and (string= first-arg "host-baseline") (= 2 (length argv)))
-       (return-from parse-build-cli-args (list :mode :host-baseline :root (second argv))))
+      ((string= first-arg "host")
+       (return-from parse-build-cli-args (%build-parse-host-args (rest argv))))
+      ((string= first-arg "host-baseline")
+       (return-from parse-build-cli-args (%build-parse-host-baseline-args (rest argv))))
       ((string= first-arg "publish")
        (return-from parse-build-cli-args (%build-parse-publish-args (rest argv))))
       ((string= first-arg "pkg")
@@ -516,13 +588,21 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
        (sb-ext:exit :code 2))
       ((:host :host-baseline)
        (handler-case
-           (progn
+           (let ((fmt (or (getf opts :format) 1)))
              (if (eq mode :host)
-                 (format t "~A~%" (%build-host (getf opts :id) (getf opts :output)))
-                 (let ((root (namestring (truename (getf opts :root)))))
+                 (format t "~A~%" (%build-host (getf opts :id) (getf opts :output)
+                                               :format fmt
+                                               :glish-bin (getf opts :glish-bin)
+                                               :glish-shim (getf opts :glish-shim)))
+                 (let* ((root (namestring (truename (getf opts :root))))
+                        (arch (detect-host-arch)))
                    (when (equal root "/") (error "Refusing to baseline the live root"))
                    (setf root (string-right-trim "/" root))
-                   (%host-write-stock root (%host-manifest "host-image" (%host-file-digests root)))))
+                   (let ((table (%host-baseline-table root :format fmt :arch arch)))
+                     (%host-write-stock root
+                                        (%host-manifest "host-image"
+                                                        (%host-file-digests root :arch arch :table table)
+                                                        arch fmt)))))
              (sb-ext:exit :code 0))
          (error (e) (format *error-output* "Host build failed. ~A~%" e) (sb-ext:exit :code 1))))
       (:pkg
