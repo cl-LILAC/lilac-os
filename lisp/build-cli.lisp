@@ -43,6 +43,7 @@
                                           &key push-target
                                                channel
                                                signing-key
+                                               lease-id
                                                registries-config
                                                abi-requires
                                                (set-latest t)
@@ -78,7 +79,10 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
                     (effective-channel (or channel (default-registry-channel (getf plan :slot) arch)))
                     (effective-key (or signing-key
                                        (let ((env (sb-ext:posix-getenv "LILAC_REGISTRY_SIGNING_KEY")))
-                                         (when (and env (plusp (length env))) env)))))
+                                         (when (and env (plusp (length env))) env))))
+                    (effective-lease (or lease-id
+                                         (let ((env (sb-ext:posix-getenv "LILAC_REGISTRY_LEASE_ID")))
+                                           (when (and env (plusp (length env))) env)))))
                (setf push-res
                      (publish-generation-to-registry
                       provider
@@ -91,6 +95,7 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
                       :abi-requires abi-requires
                       :git (%build-git-revs-to-registry-git (getf build-res :git-revs))
                       :signing-key effective-key
+                      :lease-id effective-lease
                       :set-latest set-latest
                       :on-progress on-progress))))
            (let ((result (copy-list build-res)))
@@ -131,6 +136,7 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
   (format stream "  --slot host --desktop-id ID --desktop-sha256 SHA   Recommend this signed desktop~%")
   (format stream "  --channel CHANNEL              Registry channel (default: <slot>/<arch>, e.g. desktop/x86_64)~%")
   (format stream "  --signing-key PATH             Ed25519 private key to sign index.sexp (or $LILAC_REGISTRY_SIGNING_KEY)~%")
+  (format stream "  --lease-id ID                  Herbarium publish lease ID (or $LILAC_REGISTRY_LEASE_ID)~%")
   (format stream "  --registries-config PATH       Registry config file (default: ~~/.config/lilac or /etc/lilac/registries.sexp)~%")
   (format stream "  --abi-glibc VER                Override recorded :glibc-min ABI requirement~%")
   (format stream "  --abi-wlroots VER              Override recorded :wlroots ABI requirement~%")
@@ -151,17 +157,17 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
   (format stream "  lilac-build publish <bundle.tar.zst> --push REGISTRY|URL --id ID~%")
   (format stream "              [--slot desktop] [--arch x86_64] [--channel CH] [--signing-key KEY]~%")
   (format stream "              [--description TEXT] [--abi-glibc VER] [--abi-wlroots VER]~%")
-  (format stream "              [--no-abi-requires] [--no-latest] [--registries-config PATH] [--sexp]~%~%")
+  (format stream "              [--no-abi-requires] [--no-latest] [--lease-id ID] [--registries-config PATH] [--sexp]~%~%")
   (format stream "Release options:~%")
   (format stream "  lilac-build release <fixture|preflight|publish|verify> --spec FILE~%")
   (format stream "              [--registry NAME] [--registries-config PATH] [--proof-dir DIR]~%")
-  (format stream "              [--signing-key KEY] [--sexp]~%~%")
+  (format stream "              [--signing-key KEY] [--desktop-lease-id ID] [--host-lease-id ID] [--sexp]~%~%")
   (format stream "Package options:~%")
   (format stream "  lilac-build pkg --source DIR --id ID --version VER [--arch any|x86_64|aarch64]~%")
   (format stream "              [--entry-asd FILE] [--system SYS ...] [--reload-mode hot|reopen-windows|next-login]~%")
   (format stream "              [--check-fn PKG:SYM] [--description TEXT] [--tag TAG]~%")
   (format stream "              [--allow-untagged] [--allow-dirty] [--output PATH.tar.zst]~%")
-  (format stream "              [--push REGISTRY|URL] [--channel CH] [--signing-key KEY]~%")
+  (format stream "              [--push REGISTRY|URL] [--channel CH] [--signing-key KEY] [--lease-id ID]~%")
   (format stream "              [--registries-config PATH] [--no-latest] [--sexp]~%")
   (finish-output stream))
 
@@ -171,7 +177,7 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
         (reload-mode :hot) (check-fn nil) (shims nil) (tag nil)
         (allow-untagged nil) (allow-dirty nil) (repo-name nil)
         (output-path nil) (push-target nil) (channel nil)
-        (signing-key nil) (reg-cfg nil) (set-latest t) (sexp nil))
+        (signing-key nil) (lease-id nil) (reg-cfg nil) (set-latest t) (sexp nil))
     (flet ((need-val (flag)
              (unless tail
                (return-from %build-parse-pkg-args
@@ -211,6 +217,7 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
             ((or (string= tok "--push") (string= tok "--registry")) (setf push-target (need-val tok)))
             ((string= tok "--channel") (setf channel (need-val tok)))
             ((string= tok "--signing-key") (setf signing-key (need-val tok)))
+            ((string= tok "--lease-id") (setf lease-id (need-val tok)))
             ((string= tok "--registries-config") (setf reg-cfg (need-val tok)))
             (t
              (return-from %build-parse-pkg-args
@@ -244,6 +251,7 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
           :push-target push-target
           :channel channel
           :signing-key signing-key
+          :lease-id lease-id
           :registries-config reg-cfg
           :set-latest set-latest
           :sexp sexp)))
@@ -265,7 +273,7 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
                              (format nil "Unknown release phase ~S (expected fixture, preflight, publish or verify)"
                                      phase-str))))))
          (spec nil) (registry "herbarium") (reg-cfg nil) (proof-dir nil)
-         (signing-key nil) (sexp nil))
+         (signing-key nil) (desktop-lease-id nil) (host-lease-id nil) (sexp nil))
     (flet ((need-val (flag)
              (unless tail
                (return-from %build-parse-release-args
@@ -281,6 +289,8 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
             ((string= tok "--registries-config") (setf reg-cfg (need-val tok)))
             ((string= tok "--proof-dir") (setf proof-dir (need-val tok)))
             ((string= tok "--signing-key") (setf signing-key (need-val tok)))
+            ((string= tok "--desktop-lease-id") (setf desktop-lease-id (need-val tok)))
+            ((string= tok "--host-lease-id") (setf host-lease-id (need-val tok)))
             ((string= tok "--sexp") (setf sexp t))
             (t (return-from %build-parse-release-args
                  (list :mode :error :error (format nil "Unknown release option ~S" tok))))))))
@@ -289,7 +299,10 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
         (list :mode :error :error "release requires --spec <release-spec.sexp>")))
     (list :mode :release :phase phase :spec spec :registry registry
           :registries-config reg-cfg :proof-dir proof-dir
-          :signing-key signing-key :sexp sexp)))
+          :signing-key signing-key
+          :desktop-lease-id desktop-lease-id
+          :host-lease-id host-lease-id
+          :sexp sexp)))
 
 (defun %build-parse-publish-args (tail)
   (let ((bundle-path nil)
@@ -299,6 +312,7 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
         (arch nil)
         (channel nil)
         (signing-key nil)
+        (lease-id nil)
         (reg-cfg nil)
         (desc "")
         (abi-glibc nil)
@@ -334,6 +348,7 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
             ((string= tok "--arch") (setf arch (need-val tok)))
             ((string= tok "--channel") (setf channel (need-val tok)))
             ((string= tok "--signing-key") (setf signing-key (need-val tok)))
+            ((string= tok "--lease-id") (setf lease-id (need-val tok)))
             ((string= tok "--registries-config") (setf reg-cfg (need-val tok)))
             ((string= tok "--description") (setf desc (need-val tok)))
             ((string= tok "--abi-glibc") (setf abi-glibc (need-val tok)))
@@ -366,6 +381,7 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
           :arch arch
           :channel channel
           :signing-key signing-key
+          :lease-id lease-id
           :registries-config reg-cfg
           :description desc
           :abi-glibc abi-glibc
@@ -479,6 +495,7 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
         (push-target nil)
         (channel nil)
         (signing-key nil)
+        (lease-id nil)
         (reg-cfg nil)
         (abi-glibc nil)
         (abi-wlroots nil)
@@ -516,6 +533,7 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
             ((string= tok "--push") (setf push-target (need-val tok)))
             ((string= tok "--channel") (setf channel (need-val tok)))
             ((string= tok "--signing-key") (setf signing-key (need-val tok)))
+            ((string= tok "--lease-id") (setf lease-id (need-val tok)))
             ((string= tok "--registries-config") (setf reg-cfg (need-val tok)))
             ((string= tok "--abi-glibc") (setf abi-glibc (need-val tok)))
             ((string= tok "--abi-wlroots") (setf abi-wlroots (need-val tok)))
@@ -544,6 +562,7 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
           :push-target push-target
           :channel channel
           :signing-key signing-key
+          :lease-id lease-id
           :registries-config reg-cfg
           :abi-glibc abi-glibc
           :abi-wlroots abi-wlroots
@@ -634,6 +653,7 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
                         :push-target (getf opts :push-target)
                         :channel (getf opts :channel)
                         :signing-key (getf opts :signing-key)
+                        :lease-id (getf opts :lease-id)
                         :registries-config (getf opts :registries-config)
                         :set-latest (getf opts :set-latest)
                         :on-progress progress-fn))
@@ -664,6 +684,12 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
            (let* ((signing-key (or (getf opts :signing-key)
                                    (let ((env (sb-ext:posix-getenv "LILAC_REGISTRY_SIGNING_KEY")))
                                      (when (and env (plusp (length env))) env))))
+                  (desktop-lease-id (or (getf opts :desktop-lease-id)
+                                        (let ((env (sb-ext:posix-getenv "LILAC_DESKTOP_LEASE_ID")))
+                                          (when (and env (plusp (length env))) env))))
+                  (host-lease-id (or (getf opts :host-lease-id)
+                                     (let ((env (sb-ext:posix-getenv "LILAC_HOST_LEASE_ID")))
+                                       (when (and env (plusp (length env))) env))))
                   (res (run-coordinated-release
                         (getf opts :phase)
                         (getf opts :spec)
@@ -671,6 +697,8 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
                         :registries-config (getf opts :registries-config)
                         :proof-dir (getf opts :proof-dir)
                         :signing-key signing-key
+                        :desktop-lease-id desktop-lease-id
+                        :host-lease-id host-lease-id
                         :stream *standard-output*
                         :sexp sexp)))
              (when sexp (%build-print-sexp res *standard-output*))
@@ -694,6 +722,9 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
                   (signing-key (or (getf opts :signing-key)
                                    (let ((env (sb-ext:posix-getenv "LILAC_REGISTRY_SIGNING_KEY")))
                                      (when (and env (plusp (length env))) env))))
+                  (lease-id (or (getf opts :lease-id)
+                                (let ((env (sb-ext:posix-getenv "LILAC_REGISTRY_LEASE_ID")))
+                                  (when (and env (plusp (length env))) env))))
                   (abi-req (%build-compute-abi-requires
                             :no-abi-requires (getf opts :no-abi-requires)
                             :abi-glibc (getf opts :abi-glibc)
@@ -716,6 +747,7 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
                         :abi-requires abi-req
                         :git (when (eq slot :host) (%host-publish-source provider opts arch channel))
                         :signing-key signing-key
+                        :lease-id lease-id
                         :set-latest (getf opts :set-latest)
                         :on-progress progress-fn))
                   (out (list :ok t
@@ -782,6 +814,7 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
                              :push-target (getf opts :push-target)
                              :channel (getf opts :channel)
                              :signing-key (getf opts :signing-key)
+                             :lease-id (getf opts :lease-id)
                              :registries-config (getf opts :registries-config)
                              :abi-requires abi-req
                              :set-latest (getf opts :set-latest)

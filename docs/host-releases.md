@@ -166,21 +166,26 @@ release from pinned commits, use `scripts/lilac-release` together with
 `lilac-build release`:
 
 ```sh
-scripts/lilac-release init /tmp/release-013 --id gen-013 --host-id host-013 \
+scripts/lilac-release init /tmp/release-018 --id gen-018 --host-id host-018 \
+  --host-format 2 --glish-repo ../glish \
   --description "Generix release description" \
-  --preserve-default x86_64:desktop:gen-004 \
-  --preserve-default aarch64:desktop:gen-001
-scripts/lilac-release build /tmp/release-013 --arch all
-scripts/lilac-release audit /tmp/release-013 --arch all
-scripts/lilac-release verify-workers /tmp/release-013 --arch all
-scripts/lilac-release fixture /tmp/release-013
-scripts/lilac-release preflight /tmp/release-013 --registry herbarium
-scripts/lilac-release publish /tmp/release-013 --registry herbarium --confirm-publish
-scripts/lilac-release verify /tmp/release-013 --registry herbarium
+  --preserve-default x86_64:desktop:gen-017 \
+  --preserve-default aarch64:desktop:gen-017
+scripts/lilac-release build /tmp/release-018 --arch all
+scripts/lilac-release audit /tmp/release-018 --arch all
+scripts/lilac-release verify-workers /tmp/release-018 --arch all
+scripts/lilac-release fixture /tmp/release-018
+scripts/lilac-release preflight /tmp/release-018 --registry herbarium
+scripts/lilac-release publish /tmp/release-018 --registry herbarium \
+  --lease-file /tmp/release-018/train-leases.json --confirm-publish
+scripts/lilac-release verify /tmp/release-018 --registry herbarium
 ```
 
 `lilac-build release <fixture|preflight|publish|verify> --spec release-spec.sexp`
-can also be invoked directly against any pure-data release spec. It enforces
-clean git pins (`:DIRTY-P NIL`), exact `SHA256SUMS` and manifest agreement,
-preserved channel defaults, exact host-to-desktop digest pairing, and
-re-downloaded signature/byte proofs.
+can also be invoked directly against any pure-data release spec (accepting
+`--desktop-lease-id` / `--host-lease-id` or `LILAC_DESKTOP_LEASE_ID` /
+`LILAC_HOST_LEASE_ID` for Herbarium release-train publish fencing; single-slot
+`desktop`, `publish`, and `pkg` accept `--lease-id` or `LILAC_REGISTRY_LEASE_ID`).
+It enforces clean git pins (`:DIRTY-P NIL`), exact `SHA256SUMS` and manifest
+agreement, preserved channel defaults, exact host-to-desktop digest pairing,
+and re-downloaded signature/byte proofs.

@@ -368,7 +368,24 @@
                                                (list :name "bad2" :kind :herbarium
                                                      :url "https://herb.watson.lan"
                                                      :trusted-keys (list trusted-pub)
-                                                     :ca-cert "../ca.crt"))))))))))
+                                                     :ca-cert "../ca.crt")))))
+                   (check "herbarium publish payload includes :lease-id when provided and omits when nil"
+                          (let ((without (cl-lblm::%herbarium-publish-payload
+                                          :channel "desktop/x86_64" :slot :desktop :arch :x86_64
+                                          :id "gen-018" :sha256 (make-string 64 :initial-element #\a)
+                                          :description "test" :set-latest nil))
+                                (with (cl-lblm::%herbarium-publish-payload
+                                       :channel "desktop/x86_64" :slot :desktop :arch :x86_64
+                                       :id "gen-018" :sha256 (make-string 64 :initial-element #\a)
+                                       :description "test" :set-latest nil :lease-id "lease-abc-123")))
+                            (and (null (member :lease-id without))
+                                 (string= (getf with :lease-id) "lease-abc-123"))))
+                   (check "herbarium publish payload rejects unsafe :lease-id"
+                          (signals-stage :publish
+                                         (cl-lblm::%herbarium-publish-payload
+                                          :channel "desktop/x86_64" :slot :desktop :arch :x86_64
+                                          :id "gen-018" :sha256 (make-string 64 :initial-element #\a)
+                                          :lease-id "../bad lease"))))))))
       (ignore-errors
         (sb-ext:run-program "/usr/bin/rm" (list "-rf" tmp) :wait t))))
   (format t "~&Registry tests complete: ~D passed, ~D failed.~%" *pass* *fail*)

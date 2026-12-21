@@ -237,6 +237,8 @@ def cmd_init(args: argparse.Namespace) -> None:
     lilac_os_repo = Path(args.lilac_os_repo).resolve()
     cl_side2_repo = Path(args.cl_side2_repo).resolve()
     handbook_repo = Path(args.handbook_repo).resolve() if args.handbook_repo else None
+    glish_repo = Path(args.glish_repo).resolve() if args.glish_repo else None
+    host_format = args.host_format
 
     pins = {
         "generix": git_rev(generix_repo, args.generix_rev),
@@ -245,6 +247,10 @@ def cmd_init(args: argparse.Namespace) -> None:
     }
     if handbook_repo and (handbook_repo / ".git").exists():
         pins["handbook"] = git_rev(handbook_repo, args.handbook_rev)
+    if host_format == 2 and not args.no_host and args.host_id:
+        if not glish_repo or not (glish_repo / ".git").exists():
+            sys.exit(f"--host-format 2 requires a git glish repo (missing {glish_repo})")
+        pins["glish"] = git_rev(glish_repo, args.glish_rev)
 
     if args.dry_run:
         print(f"[dry-run] Would initialize {ws} for {args.id} (host={args.host_id}) arches={arches}")
@@ -275,6 +281,13 @@ def cmd_init(args: argparse.Namespace) -> None:
         run_cmd(["git", "clone", "--no-checkout", str(glisp_repo), str(dest)])
         run_cmd(["git", "-C", str(dest), "checkout", "--detach", glisp_sha])
 
+    if "glish" in pins and glish_repo:
+        dest = ws / "src" / "glish"
+        if dest.exists():
+            shutil.rmtree(dest)
+        run_cmd(["git", "clone", "--no-checkout", str(glish_repo), str(dest)])
+        run_cmd(["git", "-C", str(dest), "checkout", "--detach", pins["glish"]])
+
     if "handbook" in pins and handbook_repo:
         ed = ws / "src/generix/handbook/edition"
         ed.mkdir(parents=True, exist_ok=True)
@@ -304,6 +317,7 @@ def cmd_init(args: argparse.Namespace) -> None:
     cfg = {
         "desktop_id": args.id,
         "host_id": None if args.no_host else args.host_id,
+        "host_format": host_format,
         "description": args.description,
         "host_description": args.host_description,
         "arches": arches,
@@ -338,6 +352,8 @@ def cmd_init(args: argparse.Namespace) -> None:
     ]
     if "handbook" in pins:
         pins_md.append(f"- Handbook: `{pins['handbook']}`")
+    if "glish" in pins:
+        pins_md.append(f"- glish: `{pins['glish']}` (host format {host_format})")
     (ws / "PINS.md").write_text("\n".join(pins_md) + "\n", encoding="utf-8")
     print(f"PASS initialized {ws} (spec: {spec})")
 
@@ -362,8 +378,20 @@ def build_x86(ws: Path, cfg: dict, args: argparse.Namespace) -> None:
 
     # Build lilac-os tools + Generix C shims + bundles inside one guarded shell step
     host_step = ""
+    host_fmt = int(cfg.get("host_format", 1))
+    glish_dir = ws / "src/glish"
     if cfg.get("host_id") and not args.no_host:
-        host_step = f'(cd "{los}" && build/lilac-build host "{cfg["host_id"]}" "{out_dir / (cfg["host_id"] + ".tar.zst")}")'
+        if host_fmt == 2 and (glish_dir / "glish.asd").is_file():
+            host_step = (
+                f'make -C "{glish_dir}" SBCL_HEAP_MB=512 all\n'
+                f'"{glish_dir}/build/glish" --version\n'
+                f'(cd "{los}" && build/lilac-build host "{cfg["host_id"]}" "{out_dir / (cfg["host_id"] + ".tar.zst")}" '
+                f'--format 2 --glish-bin "{glish_dir}/build/glish" --glish-shim "{glish_dir}/build/libglish_spawn.so")'
+            )
+        elif host_fmt == 2:
+            host_step = f'(cd "{los}" && build/lilac-build host "{cfg["host_id"]}" "{out_dir / (cfg["host_id"] + ".tar.zst")}" --format 2)'
+        else:
+            host_step = f'(cd "{los}" && build/lilac-build host "{cfg["host_id"]}" "{out_dir / (cfg["host_id"] + ".tar.zst")}")'
 
     script = f"""
 set -euo pipefail
@@ -416,7 +444,10 @@ def build_arm64(ws: Path, cfg: dict, args: argparse.Namespace) -> None:
     arm_los = arm_root / "lilac-os"
     arm_cs2 = arm_root / "cl-side2"
     arm_glisp = arm_root / "glisp"
+    arm_glish = arm_root / "glish"
     has_glisp = (ws / "src/glisp/glisp.asd").is_file()
+    host_fmt = int(cfg.get("host_format", 1))
+    has_glish = host_fmt == 2 and (ws / "src/glish/glish.asd").is_file()
     out_dir = ws / "out/aarch64"
 
     if not args.dry_run:
@@ -428,12 +459,16 @@ def build_arm64(ws: Path, cfg: dict, args: argparse.Namespace) -> None:
         ]
         if has_glisp:
             copies.append((ws / "src/glisp", arm_glisp))
+        if has_glish:
+            copies.append((ws / "src/glish", arm_glish))
         for src, dst in copies:
             if dst.exists():
                 shutil.rmtree(dst)
             shutil.copytree(src, dst, symlinks=True)
         shutil.rmtree(arm_gen / "build", ignore_errors=True)
         shutil.rmtree(arm_los / "build", ignore_errors=True)
+        if has_glish:
+            shutil.rmtree(arm_glish / "build", ignore_errors=True)
 
     # Step 1: Cross-compile all ARM64 Generix C shims under agent-heavy
     glisp_arm_make = f'GLISP_DIR="{arm_glisp}"' if has_glisp else ""
@@ -460,10 +495,24 @@ readelf -d "{arm_gen}/build/libgenerix_gbc.so" | grep -F '$ORIGIN/../lib'
 
     arm_host_step = ""
     if cfg.get("host_id") and not args.no_host:
-        arm_host_step = (
-            "make -j1 build-bins build-splash && "
-            f"build/lilac-build host {cfg['host_id']} /out/{cfg['host_id']}.tar.zst && "
-        )
+        if host_fmt == 2 and has_glish:
+            arm_host_step = (
+                "make -C /work/glish SBCL_HEAP_MB=1024 all && "
+                "/work/glish/build/glish --version && "
+                "make -j1 build-bins build-splash && "
+                f"build/lilac-build host {cfg['host_id']} /out/{cfg['host_id']}.tar.zst "
+                "--format 2 --glish-bin /work/glish/build/glish --glish-shim /work/glish/build/libglish_spawn.so && "
+            )
+        elif host_fmt == 2:
+            arm_host_step = (
+                "make -j1 build-bins build-splash && "
+                f"build/lilac-build host {cfg['host_id']} /out/{cfg['host_id']}.tar.zst --format 2 && "
+            )
+        else:
+            arm_host_step = (
+                "make -j1 build-bins build-splash && "
+                f"build/lilac-build host {cfg['host_id']} /out/{cfg['host_id']}.tar.zst && "
+            )
     else:
         arm_host_step = "make build-builder && "
 
@@ -1089,7 +1138,20 @@ def cmd_registry_phase(args: argparse.Namespace) -> None:
         cmd += ["--proof-dir", str(Path(args.proof_dir).resolve())]
     if args.sexp:
         cmd.append("--sexp")
-    run_cmd(cmd, dry_run=args.dry_run)
+    env = os.environ.copy()
+    if args.command == "publish":
+        d_lease = getattr(args, "desktop_lease_id", None)
+        h_lease = getattr(args, "host_lease_id", None)
+        lease_file = getattr(args, "lease_file", None)
+        if lease_file:
+            ldata = json.loads(Path(lease_file).read_text(encoding="utf-8"))
+            d_lease = d_lease or (ldata.get("desktop") or {}).get("lease_id")
+            h_lease = h_lease or (ldata.get("host") or {}).get("lease_id")
+        if d_lease:
+            env["LILAC_DESKTOP_LEASE_ID"] = d_lease
+        if h_lease:
+            env["LILAC_HOST_LEASE_ID"] = h_lease
+    run_cmd(cmd, env=env, dry_run=args.dry_run)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1102,8 +1164,10 @@ def build_parser() -> argparse.ArgumentParser:
     pi = sub.add_parser("init", help="Create an isolated release workspace with pinned clean checkouts")
     pi.add_argument("dir", help="Release workspace directory")
     pi.add_argument("--id", required=True, help="Desktop generation ID (e.g. gen-013)")
-    pi.add_argument("--host-id", help="x86_64 hardware host ID (e.g. host-013)")
-    pi.add_argument("--no-host", action="store_true", help="Desktop-only release (no x86_64 host)")
+    pi.add_argument("--host-id", help="Hardware host ID (e.g. host-017)")
+    pi.add_argument("--host-format", type=int, default=1, choices=(1, 2),
+                    help="Host bundle format (1=flat v1 bridge, 2=relative-path v2 with glish)")
+    pi.add_argument("--no-host", action="store_true", help="Desktop-only release (no host)")
     pi.add_argument("--description", default="LILAC Generix desktop release")
     pi.add_argument("--host-description", default="LILAC hardware host generation")
     pi.add_argument("--arches", default="x86_64,aarch64", help="Comma-separated architectures")
@@ -1115,6 +1179,8 @@ def build_parser() -> argparse.ArgumentParser:
     pi.add_argument("--cl-side2-rev", default="HEAD")
     pi.add_argument("--handbook-repo", default=str(DEFAULT_LILAC_ROOT / "generix-handbook"))
     pi.add_argument("--handbook-rev", default="HEAD")
+    pi.add_argument("--glish-repo", default=str(DEFAULT_LILAC_ROOT / "glish"))
+    pi.add_argument("--glish-rev", default="HEAD")
     pi.add_argument("--side2d-x86", default=str(DEFAULT_LILAC_ROOT / "side2d/dist/side2d"))
     pi.add_argument("--side2d-arm64")
     pi.add_argument("--sameboy-x86", default=str(Path.home() / "Repos/SameBoy"))
@@ -1180,6 +1246,12 @@ def build_parser() -> argparse.ArgumentParser:
         if phase == "publish":
             px.add_argument("--confirm-publish", action="store_true",
                             help="Explicitly confirm publishing to the shared registry")
+            px.add_argument("--lease-file",
+                            help="0600 JSON file holding Herbarium train lease IDs (desktop/host)")
+            px.add_argument("--desktop-lease-id",
+                            help="Herbarium desktop train/channel publish lease ID")
+            px.add_argument("--host-lease-id",
+                            help="Herbarium host train/channel publish lease ID")
         px.set_defaults(func=cmd_registry_phase)
 
     return p

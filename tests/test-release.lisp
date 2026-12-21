@@ -16,12 +16,20 @@
 ;; 1. CLI argument parsing
 (check-release "parse-build-cli-args parses release phases and options"
   (let ((opts (parse-build-cli-args
-               '("release" "fixture" "--spec" "/tmp/r.sexp" "--proof-dir" "/tmp/p" "--sexp"))))
+               '("release" "fixture" "--spec" "/tmp/r.sexp" "--proof-dir" "/tmp/p"
+                 "--desktop-lease-id" "d-lease-1" "--host-lease-id" "h-lease-2" "--sexp"))))
     (and (eq :release (getf opts :mode))
          (eq :fixture (getf opts :phase))
          (equal "/tmp/r.sexp" (getf opts :spec))
          (equal "/tmp/p" (getf opts :proof-dir))
+         (equal "d-lease-1" (getf opts :desktop-lease-id))
+         (equal "h-lease-2" (getf opts :host-lease-id))
          (eq t (getf opts :sexp)))))
+
+(check-release "parse-build-cli-args parses --lease-id on publish, desktop and pkg"
+  (and (equal "l1" (getf (parse-build-cli-args '("publish" "/tmp/a.tar.zst" "--push" "herbarium" "--id" "gen-018" "--lease-id" "l1")) :lease-id))
+       (equal "l2" (getf (parse-build-cli-args '("desktop" "--push" "herbarium" "--lease-id" "l2")) :lease-id))
+       (equal "l3" (getf (parse-build-cli-args '("pkg" "--source" "/tmp/s" "--id" "cal" "--version" "1.0.0" "--push" "herbarium" "--lease-id" "l3")) :lease-id))))
 
 (check-release "parse-build-cli-args rejects missing spec and unknown phase"
   (and (eq :error (getf (parse-build-cli-args '("release")) :mode))

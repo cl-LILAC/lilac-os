@@ -262,7 +262,8 @@
                           attached (getf row :channel) (getf row :id))))))))
 
 (defun %release-run-on-provider (provider mode spec candidates
-                                 &key signing-key proof-dir (stream *standard-output*) sexp)
+                                 &key signing-key desktop-lease-id host-lease-id
+                                      proof-dir (stream *standard-output*) sexp)
   (let* ((desktop-hashes (make-hash-table :test #'eq))
          (channels (remove-duplicates (mapcar (lambda (c) (getf c :channel)) candidates) :test #'equal))
          (initial-index (%release-fetch-verified-index provider))
@@ -303,7 +304,9 @@
                      provider :channel ch :slot slot :arch arch :gen-id id
                      :bundle-path (getf c :bundle) :description (getf c :description)
                      :abi-requires (getf c :abi) :git git
-                     :signing-key signing-key :set-latest nil)))
+                     :signing-key signing-key
+                     :lease-id (if (eq slot :host) host-lease-id desktop-lease-id)
+                     :set-latest nil)))
           (unless (and (getf res :signed-p) (equal (getf res :sha256) (getf c :digest)))
             (%reg-error :publish "Registry response mismatch for ~A/~A" ch id))
           (unless sexp
@@ -328,7 +331,8 @@
       (list :ok t :mode mode :targets verified))))
 
 (defun run-coordinated-release (mode spec-path &key (registry "herbarium") registries-config
-                                                    proof-dir signing-key (stream *standard-output*) sexp)
+                                                    proof-dir signing-key desktop-lease-id host-lease-id
+                                                    (stream *standard-output*) sexp)
   "Validate, fixture-test, publish, or verify a coordinated multi-arch release defined by SPEC-PATH."
   (multiple-value-bind (spec base-dir) (%release-validate-spec spec-path)
     (let ((candidates (mapcar (lambda (tgt) (%release-load-candidate spec tgt))
@@ -365,6 +369,8 @@
            (%release-run-on-provider
             provider mode spec candidates
             :signing-key signing-key
+            :desktop-lease-id desktop-lease-id
+            :host-lease-id host-lease-id
             :proof-dir (when (member mode '(:publish :verify) :test #'eq)
                          (or proof-dir (format nil "~A/proof" base-dir)))
             :stream stream :sexp sexp)))))))

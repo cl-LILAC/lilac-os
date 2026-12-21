@@ -1519,9 +1519,26 @@ annotated with :registry, :channel, :slot, :arch, :latest-p, :abi-compatible-p, 
 ;;; GUI-ready high-level orchestrators (publish / plan-pull / fetch-verified)
 ;;; ---------------------------------------------------------------------------
 
+(defun %herbarium-publish-payload (&key channel slot arch id sha256 description
+                                        set-latest abi-requires git lease-id)
+  "Build pure-data S-expression payload plist for Herbarium /v1/publish endpoints."
+  (when lease-id
+    (unless (%reg-safe-token-p lease-id)
+      (%reg-error :publish "Invalid Herbarium :lease-id ~S" lease-id)))
+  (append (list :channel channel
+                :slot slot
+                :arch arch
+                :id id
+                :sha256 sha256
+                :description (or description "")
+                :set-latest (and set-latest t))
+          (when abi-requires (list :abi-requires abi-requires))
+          (when git (list :git git))
+          (when lease-id (list :lease-id lease-id))))
+
 (defgeneric publish-generation-to-registry
     (provider &key bundle-path channel slot arch gen-id description abi-requires git signing-key
-                   set-latest created-at on-progress)
+                   lease-id set-latest created-at on-progress)
   (:documentation "Hash, index, sign, and atomically publish BUNDLE-PATH to PROVIDER.
 Returns a pure-data summary plist."))
 
@@ -1529,10 +1546,11 @@ Returns a pure-data summary plist."))
                                            &key bundle-path channel (slot :desktop)
                                                 (arch (detect-host-arch))
                                                 gen-id (description "")
-                                                abi-requires git signing-key
+                                                abi-requires git signing-key lease-id
                                                 (set-latest t)
                                                 (created-at (get-universal-time))
                                                 on-progress)
+  (declare (ignore lease-id))
   (unless (%build-file-p bundle-path)
     (%reg-error :publish "Bundle archive not found: ~A" bundle-path))
   (unless (%reg-safe-token-p channel :allow-slash t)
@@ -1615,7 +1633,7 @@ Returns a pure-data summary plist."))
                                            &key bundle-path channel (slot :desktop)
                                                 (arch (detect-host-arch))
                                                 gen-id (description "")
-                                                abi-requires git signing-key
+                                                abi-requires git signing-key lease-id
                                                 (set-latest t)
                                                 created-at
                                                 on-progress)
@@ -1635,15 +1653,11 @@ Returns a pure-data summary plist."))
            (base (registry-base-url provider))
            (put-url (format nil "~A/v1/blobs/~A.tar.zst" base sha256))
            (pub-url (format nil "~A/v1/publish" base))
-           (payload (append (list :channel channel
-                                  :slot slot
-                                  :arch arch
-                                  :id gen-id
-                                  :sha256 sha256
-                                  :description (or description "")
-                                  :set-latest (and set-latest t))
-                            (when abi-requires (list :abi-requires abi-requires))
-                            (when git (list :git git))))
+           (payload (%herbarium-publish-payload
+                     :channel channel :slot slot :arch arch :id gen-id
+                     :sha256 sha256 :description description
+                     :set-latest set-latest :abi-requires abi-requires
+                     :git git :lease-id lease-id))
            (payload-text (with-standard-io-syntax
                            (let ((*print-case* :downcase)
                                  (*print-pretty* nil)
@@ -1931,14 +1945,15 @@ and return (values entries signature-result index)."
 
 (defgeneric publish-package-to-registry
     (provider &key bundle-path channel arch entry-id description abi-requires git signing-key
-                   set-latest created-at on-progress)
+                   lease-id set-latest created-at on-progress)
   (:documentation "Hash, index, sign, and atomically publish a Tier 2 package bundle to PROVIDER."))
 
 (defmethod publish-package-to-registry ((provider generation-registry-provider)
                                         &key bundle-path channel (arch :any) entry-id
-                                             (description "") abi-requires git signing-key
+                                             (description "") abi-requires git signing-key lease-id
                                              (set-latest t) (created-at (get-universal-time))
                                              on-progress)
+  (declare (ignore lease-id))
   (unless (%build-file-p bundle-path)
     (%reg-error :publish "Package bundle archive not found: ~A" bundle-path))
   (unless (%reg-pkg-channel-p channel)
@@ -2006,7 +2021,7 @@ and return (values entries signature-result index)."
 
 (defmethod publish-package-to-registry ((provider herbarium-registry-provider)
                                         &key bundle-path channel (arch :any) entry-id
-                                             (description "") abi-requires git signing-key
+                                             (description "") abi-requires git signing-key lease-id
                                              (set-latest t) created-at on-progress)
   (declare (ignore signing-key created-at))
   (unless (%build-file-p bundle-path)
@@ -2023,15 +2038,11 @@ and return (values entries signature-result index)."
          (base (registry-base-url provider))
          (put-url (format nil "~A/v1/blobs/~A.tar.zst" base sha256))
          (pub-url (format nil "~A/v1/packages/publish" base))
-         (payload (append (list :channel channel
-                                :slot :pkg
-                                :arch arch
-                                :id entry-id
-                                :sha256 sha256
-                                :description (or description "")
-                                :set-latest (and set-latest t))
-                          (when abi-requires (list :abi-requires abi-requires))
-                          (when git (list :git git))))
+         (payload (%herbarium-publish-payload
+                   :channel channel :slot :pkg :arch arch :id entry-id
+                   :sha256 sha256 :description description
+                   :set-latest set-latest :abi-requires abi-requires
+                   :git git :lease-id lease-id))
          (payload-text (with-standard-io-syntax
                          (let ((*print-case* :downcase)
                                (*print-pretty* nil)

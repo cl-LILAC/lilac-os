@@ -445,7 +445,7 @@ and pack a deterministic `.tar.zst` Tier 2 package bundle. Returns a pure-data p
                                     (description "") (generix-api 1) (reload-mode :hot)
                                     check-fn shims tag allow-untagged allow-dirty
                                     repo-name output-path push-target channel
-                                    signing-key registries-config abi-requires
+                                    signing-key registries-config abi-requires lease-id
                                     (set-latest t) on-progress)
   "Build a Tier 2 package bundle and optionally publish it to Herbarium or a local-dir registry."
   (let* ((temp-dir (when (and push-target (null output-path))
@@ -469,6 +469,9 @@ and pack a deterministic `.tar.zst` Tier 2 package bundle. Returns a pure-data p
                     (eff-key (or signing-key
                                  (let ((env (sb-ext:posix-getenv "LILAC_REGISTRY_SIGNING_KEY")))
                                    (when (and env (plusp (length env))) env))))
+                    (eff-lease (or lease-id
+                                   (let ((env (sb-ext:posix-getenv "LILAC_REGISTRY_LEASE_ID")))
+                                     (when (and env (plusp (length env))) env))))
                     (git-info (getf build-res :git)))
                (setf push-res
                      (publish-package-to-registry
@@ -481,6 +484,7 @@ and pack a deterministic `.tar.zst` Tier 2 package bundle. Returns a pure-data p
                       :abi-requires abi-requires
                       :git (when git-info (list git-info))
                       :signing-key eff-key
+                      :lease-id eff-lease
                       :set-latest set-latest
                       :on-progress on-progress))))
            (let ((res (copy-list build-res)))
