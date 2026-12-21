@@ -119,6 +119,7 @@ build-hostd:
 		--eval '(sb-ext:save-lisp-and-die "$(HOSTD_BIN).tmp" :toplevel (function cl-lblm:lilac-hostd-cli-main) :executable t :save-runtime-options t :compression (if (member :sb-core-compression *features*) t nil))'
 	mv -f "$(HOSTD_BIN).tmp" "$(HOSTD_BIN)"
 
+# Avoid decompressing a whole Lisp core on every short-lived client invocation.
 build-ctl:
 	mkdir -p build
 	$(SBCL) --dynamic-space-size $(SBCL_HEAP_MB) --noinform --no-sysinit --no-userinit --non-interactive \
@@ -127,7 +128,7 @@ build-ctl:
 		--eval '(require :sb-bsd-sockets)' \
 		--eval '(asdf:load-asd (merge-pathnames "cl-lblm.asd" (truename ".")))' \
 		--eval '(asdf:load-system "cl-lblm")' \
-		--eval '(sb-ext:save-lisp-and-die "$(CTL_BIN).tmp" :toplevel (function cl-lblm:lilac-ctl-cli-main) :executable t :save-runtime-options t :compression (if (member :sb-core-compression *features*) t nil))'
+		--eval '(sb-ext:save-lisp-and-die "$(CTL_BIN).tmp" :toplevel (function cl-lblm:lilac-ctl-cli-main) :executable t :save-runtime-options t :compression nil)'
 	mv -f "$(CTL_BIN).tmp" "$(CTL_BIN)"
 
 build-install:
