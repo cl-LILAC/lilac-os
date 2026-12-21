@@ -423,6 +423,15 @@ system or mount the filesystems of a hibernated session.
    saved image offline before a clean boot. Never retry a stale image
    after mounting its filesystems.
 
+To exercise early boot offline, run `make smoke-qemu-resume` with
+`LILAC_INIT` pointing at the matching checkout. Set `RESUME_MODULES`
+to an x86-64 kernel directory containing vmlinuz, modules.dep and the
+matching virtio and Btrfs modules. The test requires QEMU, a static C
+toolchain, util-linux and btrfs-progs with `mkfs.btrfs --subvol`.
+It creates a disposable GPT disk, verifies the cold handoff after
+switch-root, and checks that conflicting options and a damaged swap
+header enter recovery. It never requests sleep or restores a real image.
+
 For future swap-file support, a Btrfs swap file must be preallocated,
 uncompressed, NOCOW, on one device with a single data profile and outside
 snapshotted subvolumes. Its physical **page** offset must be revalidated
