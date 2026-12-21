@@ -355,8 +355,11 @@
          (bpp (or (and bpp-str (ignore-errors (parse-integer bpp-str))) 32))
          (stride (or (and stride-str (ignore-errors (parse-integer stride-str)))
                      (and pw (* pw (floor bpp 8)))))
-         (rot (or (and rot-str (ignore-errors (parse-integer rot-str)))
-                  (if (and pw ph (< pw ph)) 1 0))))
+         (fbcon-rot (and rot-str (ignore-errors (parse-integer rot-str))))
+         (rot (cond
+                ((and fbcon-rot (plusp (mod fbcon-rot 4))) (mod fbcon-rot 4))
+                ((and pw ph (< pw ph)) 1)
+                (t 0))))
     (when (and pw ph (plusp pw) (plusp ph) (= bpp 32) stride)
       (list :phys-width pw :phys-height ph :bpp bpp :stride stride :rotate (mod rot 4)))))
 
@@ -668,27 +671,38 @@
                         :pct (* 100.0 (/ used (float total))))))))))
     (error () nil)))
 
+(defun %sd-run-bounded (prog args &key (timeout-secs 3))
+  "Run PROG with ARGS under coreutils `timeout` (when available) so a stalled daemon can never freeze the display or HTTP loop."
+  (if (%build-find-program "timeout")
+      (%reg-run "timeout"
+                (append (list "-k" "1" (format nil "~D" timeout-secs) prog) args)
+                :check nil)
+      (%reg-run prog args :check nil)))
+
 (defun %sd-run-slow-probes (st)
   (let ((now (monotonic-seconds)))
     (when (>= (- now (sd-collector-state-last-slow-ts st)) 8.0d0)
       (setf (sd-collector-state-last-slow-ts st) now)
-      ;; 1. Wi-Fi SSID via iwctl (best-effort)
+      ;; 1. Wi-Fi SSID via iwctl (best-effort, bounded so early boot never blocks)
       (ignore-errors
-        (when (%build-find-program "iwctl")
+        (when (and (%build-find-program "iwctl")
+                   (%exists-p "/run/dbus/system_bus_socket"))
           (multiple-value-bind (rc out)
-              (%reg-run "iwctl" '("station" "wlan0" "show") :check nil)
+              (%sd-run-bounded "iwctl" '("station" "wlan0" "show") :timeout-secs 2)
             (when (zerop rc)
-              (dolist (line (%split-char out #\Newline))
-                (when (search "Connected network" line)
-                  (let* ((pos (+ (search "Connected network" line) 17))
-                         (val (string-trim '(#\Space #\Tab #\Return) (subseq line pos))))
-                    (when (plusp (length val))
-                      (setf (sd-collector-state-wifi-ssid st) val)))))))))
+              (let ((found nil))
+                (dolist (line (%split-char out #\Newline))
+                  (when (search "Connected network" line)
+                    (let* ((pos (+ (search "Connected network" line) 17))
+                           (val (string-trim '(#\Space #\Tab #\Return) (subseq line pos))))
+                      (when (plusp (length val))
+                        (setf found val)))))
+                (setf (sd-collector-state-wifi-ssid st) found))))))
       ;; 2. NTP tracking via chronyc
       (ignore-errors
         (when (%build-find-program "chronyc")
           (multiple-value-bind (rc out)
-              (%reg-run "chronyc" '("tracking") :check nil)
+              (%sd-run-bounded "chronyc" '("tracking") :timeout-secs 2)
             (when (zerop rc)
               (let ((stratum nil) (offset nil))
                 (dolist (line (%split-char out #\Newline))
@@ -708,9 +722,9 @@
       (ignore-errors
         (when (%build-find-program "podman")
           (multiple-value-bind (rc out)
-              (%reg-run "podman"
-                        '("ps" "-a" "--format" "{{.Names}}|{{.State}}|{{.Image}}|{{.Status}}")
-                        :check nil)
+              (%sd-run-bounded "podman"
+                               '("ps" "-a" "--format" "{{.Names}}|{{.State}}|{{.Image}}|{{.Status}}")
+                               :timeout-secs 3)
             (if (zerop rc)
                 (let ((rows nil))
                   (dolist (line (%split-char out #\Newline))

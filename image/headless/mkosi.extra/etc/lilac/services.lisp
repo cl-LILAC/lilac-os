@@ -119,7 +119,7 @@
 (:name :tty1-console
  :command ("/bin/sh" "-c" "if [ -c /dev/fb0 ]; then exec /usr/local/bin/lilac-ctl status-display --fb /dev/fb0 --rotate auto --interval 2.0 --http-bind 0.0.0.0 --http-port 8089; else exec /usr/bin/agetty --noclear tty1 linux; fi")
  :dependencies (:udev-trigger)
- :wants (:lilac-logd :lilac-hostd)
+ :wants (:lilac-logd :lilac-hostd :iwd)
  :setsid t
  :readiness :immediate
  :restart-policy :always
