@@ -1,0 +1,12 @@
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Target = usr/lib/modules/*/vmlinuz
+Target = boot/amd-ucode.img
+Target = boot/intel-ucode.img
+
+[Action]
+Description = Syncing LILAC kernel, microcode, and bare-metal initrd modules to /efi...
+When = PostTransaction
+Exec = /usr/local/bin/lilac-sync-kernel

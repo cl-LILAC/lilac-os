@@ -29,7 +29,7 @@ DESKTOP_GEN := image/desktop/mkosi.extra/var/lib/lilac/generations/desktop/gen-0
 HARDWARE_GEN := image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001
 INITRD_IMG   := build/lilac-initrd.cpio.zst
 
-.PHONY: test test-replica test-world-runtime build-auth build-logd build-hostd build-ctl build-install build-builder build-glish build-generix-core build-bins build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial smoke-qemu-install stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop stage-hardware image-hardware image-hardware-fresh qemu-hardware smoke-qemu-hardware image boot-qemu clean
+.PHONY: test test-replica test-world-runtime build-auth build-logd build-hostd build-ctl build-install build-builder build-glish build-generix-core build-bins build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial smoke-qemu-install stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop stage-hardware image-hardware image-hardware-fresh qemu-hardware smoke-qemu-hardware stage-headless image-headless image-headless-fresh qemu-headless smoke-qemu-headless image boot-qemu clean
 
 test: build-auth
 	@test -x "$(LILAC_INIT)/build/cl-init" || $(MAKE) -C "$(LILAC_INIT)" all
@@ -395,6 +395,41 @@ qemu-hardware:
 smoke-qemu-hardware:
 	./scripts/smoke-qemu-hardware.sh
 
+stage-headless: build-bins build-glish build-initrd
+	install -Dm755 $(LILAC_INIT)/build/cl-init image/headless/mkosi.extra/usr/local/bin/cl-init
+	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/headless/mkosi.extra/usr/local/libexec/lilac-spawn
+	install -Dm755 $(AUTH_BIN) image/headless/mkosi.extra/usr/local/libexec/lilac-auth
+	install -Dm755 $(LOGD_BIN) image/headless/mkosi.extra/usr/local/bin/lilac-logd
+	install -Dm755 $(HOSTD_BIN) image/headless/mkosi.extra/usr/local/bin/lilac-hostd
+	install -Dm755 $(CTL_BIN) image/headless/mkosi.extra/usr/local/bin/lilac-ctl
+	install -Dm755 $(INSTALL_BIN) image/headless/mkosi.extra/usr/local/bin/lilac-install
+	install -Dm755 $(BUILD_BIN) image/headless/mkosi.extra/usr/local/bin/lilac-build
+	install -Dm755 scripts/lilac-sync-kernel image/headless/mkosi.extra/usr/local/bin/lilac-sync-kernel
+	install -Dm755 scripts/lilac-pre-upgrade-snapshot image/headless/mkosi.extra/usr/local/bin/lilac-pre-upgrade-snapshot
+	if [ -f "$(HERBARIUM_CA_CERT)" ]; then \
+		install -Dm644 "$(HERBARIUM_CA_CERT)" image/headless/mkosi.extra/etc/lilac/watson-lan-caddy-ca.crt; \
+	fi
+	if [ -x "$(GLISH_DIR)/build/glish" ]; then \
+		install -Dm755 "$(GLISH_DIR)/build/glish" image/headless/mkosi.extra/usr/local/bin/glish; \
+		install -Dm755 "$(GLISH_DIR)/build/libglish_spawn.so" image/headless/mkosi.extra/usr/local/lib/libglish_spawn.so; \
+	fi
+	ln -sf lilac-ctl image/headless/mkosi.extra/usr/local/bin/poweroff
+	ln -sf lilac-ctl image/headless/mkosi.extra/usr/local/bin/reboot
+	ln -sf lilac-ctl image/headless/mkosi.extra/usr/local/bin/halt
+	ln -sf lilac-ctl image/headless/mkosi.extra/usr/local/bin/shutdown
+
+image-headless: check-image-tools stage-headless
+	cd image/headless && mkosi -f build
+
+image-headless-fresh: check-image-tools stage-headless
+	cd image/headless && mkosi -ff build
+
+qemu-headless:
+	./scripts/run-qemu-serial.sh image/headless/mkosi.output/lilac-headless.raw
+
+smoke-qemu-headless:
+	./scripts/smoke-qemu-headless.sh
+
 image: check-image-tools
 	cd image && mkosi build
 
@@ -472,4 +507,22 @@ clean:
 		image/hardware/mkosi.extra/usr/local/share/fonts/generix-font \
 		image/hardware/mkosi.extra/opt/nyxt \
 		image/hardware/mkosi.extra/usr/local/bin/nyxt \
-		image/hardware/mkosi.extra/opt/generix
+		image/hardware/mkosi.extra/opt/generix \
+		image/headless/mkosi.output image/headless/mkosi.cache image/headless/mkosi.builddir \
+		image/headless/mkosi.extra/usr/local/bin/cl-init \
+		image/headless/mkosi.extra/usr/local/bin/lilac-logd \
+		image/headless/mkosi.extra/usr/local/bin/lilac-hostd \
+		image/headless/mkosi.extra/usr/local/bin/lilac-ctl \
+		image/headless/mkosi.extra/usr/local/bin/lilac-install \
+		image/headless/mkosi.extra/usr/local/bin/lilac-build \
+		image/headless/mkosi.extra/usr/local/bin/lilac-sync-kernel \
+		image/headless/mkosi.extra/usr/local/bin/lilac-pre-upgrade-snapshot \
+		image/headless/mkosi.extra/etc/lilac/watson-lan-caddy-ca.crt \
+		image/headless/mkosi.extra/usr/local/bin/glish \
+		image/headless/mkosi.extra/usr/local/lib/libglish_spawn.so \
+		image/headless/mkosi.extra/usr/local/bin/poweroff \
+		image/headless/mkosi.extra/usr/local/bin/reboot \
+		image/headless/mkosi.extra/usr/local/bin/halt \
+		image/headless/mkosi.extra/usr/local/bin/shutdown \
+		image/headless/mkosi.extra/usr/local/libexec/lilac-spawn \
+		image/headless/mkosi.extra/usr/local/libexec/lilac-auth

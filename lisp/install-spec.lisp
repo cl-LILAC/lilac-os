@@ -35,6 +35,8 @@
 (defun default-install-spec (&key (disk "/dev/vdb") (hostname "lilac-box") (profile :minimal))
   "Return a fresh v1 pure-data install-spec plist matching ADR-009."
   (let* ((hw-p (eq profile :hardware))
+         (headless-p (eq profile :headless))
+         (baremetal-p (or hw-p headless-p))
          (desktop-like-p (or hw-p (eq profile :desktop))))
     (list :version 1
           :target (list :disk disk
@@ -44,40 +46,55 @@
                         :encryption nil)
           :storage (list :filesystem :btrfs
                          :mount-options "compress=zstd:1,noatime"
-                         :subvolumes (list (list :name "@root"
-                                                 :mount "/"
-                                                 :snapshot-with :os)
-                                           (list :name "@home"
-                                                 :mount "/home"
-                                                 :snapshot-with :home)
-                                           (list :name "@var-log"
-                                                 :mount "/var/log"
-                                                 :snapshot-with :never)
-                                           (list :name "@lilac-generations"
-                                                 :mount "/var/lib/lilac"
-                                                 :snapshot-with :never))
+                         :subvolumes (append
+                                      (list (list :name "@root"
+                                                  :mount "/"
+                                                  :snapshot-with :os)
+                                            (list :name "@home"
+                                                  :mount "/home"
+                                                  :snapshot-with :home)
+                                            (list :name "@var-log"
+                                                  :mount "/var/log"
+                                                  :snapshot-with :never)
+                                            (list :name "@lilac-generations"
+                                                  :mount "/var/lib/lilac"
+                                                  :snapshot-with :never))
+                                      (when headless-p
+                                        (list (list :name "@containers"
+                                                    :mount "/var/lib/containers"
+                                                    :snapshot-with :never)
+                                              (list :name "@srv"
+                                                    :mount "/srv"
+                                                    :snapshot-with :never))))
                          :generations (list :keep-os 5
                                             :keep-desktop 5
                                             :grace-seconds 15.0))
           :boot (list :firmware :uefi
                       :initrd :lilac-initrd
-                      :kernel-cmdline-extra (if hw-p
+                      :kernel-cmdline-extra (if baremetal-p
                                                 (list "console=tty0" "loglevel=3" "lilac.log_dev=/dev/tty3")
                                                 (list "console=ttyS0,115200n8")))
           :source (list :kind :live-rootfs)
           :system (list :hostname hostname
                         :timezone "UTC"
-                        :locale (if hw-p "en_US.UTF-8" "C.UTF-8")
+                        :locale (if baremetal-p "en_US.UTF-8" "C.UTF-8")
                         :keymap "us"
                         :profile profile)
           :users (list (list :name "lilac"
                              :uid 1000
-                             :groups (if desktop-like-p
-                                         (list "wheel" "seat" "video" "input" "audio" "render")
-                                         (list "wheel" "seat" "video" "input" "audio"))
-                             :shell (if desktop-like-p "/usr/local/bin/glish" "/bin/sh")
+                             :groups (cond
+                                       (desktop-like-p
+                                        (list "wheel" "seat" "video" "input" "audio" "render"))
+                                       (headless-p
+                                        (list "wheel"))
+                                       (t
+                                        (list "wheel" "seat" "video" "input" "audio")))
+                             :shell (cond
+                                      (desktop-like-p "/usr/local/bin/glish")
+                                      (headless-p "/bin/bash")
+                                      (t "/bin/sh"))
                              :auth (list :method :dev-autologin)
-                             :autologin-seat (not hw-p)))
+                             :autologin-seat (not baremetal-p)))
           :network (list :mode :dhcp))))
 
 ;;; ---------------------------------------------------------------------------
@@ -470,8 +487,8 @@ symbols outside strings and ; comments before READ touches any package."
       (%ispec-error "Invalid :system :locale ~S" locale))
     (unless (%ispec-no-whitespace-or-ctrl-p keymap)
       (%ispec-error "Invalid :system :keymap ~S" keymap))
-    (unless (member profile '(:minimal :desktop :hardware) :test #'eq)
-      (%ispec-error "Invalid :system :profile ~S (expected :minimal, :desktop, or :hardware)" profile))
+    (unless (member profile '(:minimal :desktop :hardware :headless) :test #'eq)
+      (%ispec-error "Invalid :system :profile ~S (expected :minimal, :desktop, :hardware, or :headless)" profile))
     (list :hostname hostname
           :timezone timezone
           :locale locale
@@ -726,7 +743,7 @@ Disks ending in a digit (nvme0n1, mmcblk0, loop0) get p<N>; others get <N>."
                          "rw"
                          (unless (member "init=" extra-keys :test #'string=)
                            "init=/usr/local/bin/cl-init")
-                         (unless (or (eq profile :hardware)
+                         (unless (or (member profile '(:hardware :headless) :test #'eq)
                                      (member "lilac.control_dev=" extra-keys :test #'string=))
                            "lilac.control_dev=/dev/ttyS1")
                          (unless (member "lilac.hostname=" extra-keys :test #'string=)

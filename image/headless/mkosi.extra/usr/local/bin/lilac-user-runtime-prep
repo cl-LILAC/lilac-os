@@ -1,0 +1,74 @@
+#!/bin/sh
+# Boot-time preparation for non-systemd rootless Podman and user runtime dirs.
+# Creates /run/user/<uid> (0700) and a user-owned delegated cgroup2 subtree under
+# /sys/fs/cgroup/cl-init/user-<uid> for every regular human account (uid 1000..65533).
+set -eu
+
+PASSWD_FILE="${LILAC_PASSWD_FILE:-/etc/passwd}"
+RUN_USER_BASE="${LILAC_RUN_USER_BASE:-/run/user}"
+CGROUP_BASE="${LILAC_CGROUP_BASE:-/sys/fs/cgroup/cl-init}"
+ONCE=0
+
+for arg in "$@"; do
+    case "$arg" in
+        --once) ONCE=1 ;;
+    esac
+done
+
+mkdir -p "$RUN_USER_BASE"
+chmod 0755 "$RUN_USER_BASE"
+
+delegate_user_cgroup() {
+    uid="$1"
+    gid="$2"
+    [ -d "$CGROUP_BASE" ] || return 0
+    [ -f "$CGROUP_BASE/cgroup.controllers" ] || return 0
+
+    udir="$CGROUP_BASE/user-$uid"
+    mkdir -p "$udir"
+
+    if [ -r "$udir/cgroup.controllers" ] && [ -w "$udir/cgroup.subtree_control" ]; then
+        for ctrl in $(cat "$udir/cgroup.controllers"); do
+            printf '+%s' "$ctrl" > "$udir/cgroup.subtree_control" 2>/dev/null || true
+        done
+    fi
+
+    chown "$uid:$gid" "$udir" 2>/dev/null || true
+    for f in cgroup.procs cgroup.threads cgroup.subtree_control; do
+        [ -e "$udir/$f" ] && chown "$uid:$gid" "$udir/$f" 2>/dev/null || true
+    done
+
+    mkdir -p "$udir/containers"
+    chown "$uid:$gid" "$udir/containers" 2>/dev/null || true
+    for f in cgroup.procs cgroup.threads; do
+        [ -e "$udir/containers/$f" ] && chown "$uid:$gid" "$udir/containers/$f" 2>/dev/null || true
+    done
+}
+
+if [ -r "$PASSWD_FILE" ]; then
+    IS_ROOT=0
+    [ "$(id -u)" -eq 0 ] && IS_ROOT=1
+    while IFS=: read -r uname _p uid gid _gecos _home _shell; do
+        case "$uid" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        case "$gid" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        if [ "$uid" -ge 1000 ] && [ "$uid" -lt 65534 ]; then
+            rdir="$RUN_USER_BASE/$uid"
+            mkdir -p "$rdir"
+            [ "$IS_ROOT" -eq 1 ] && chown "$uid:$gid" "$rdir"
+            chmod 0700 "$rdir"
+            delegate_user_cgroup "$uid" "$gid"
+        fi
+    done < "$PASSWD_FILE"
+fi
+
+if [ -n "${LILAC_NOTIFY_FD:-}" ]; then
+    printf 'ready\n' >&"$LILAC_NOTIFY_FD" 2>/dev/null || true
+fi
+
+if [ "$ONCE" -eq 0 ] && [ -n "${LILAC_NOTIFY_FD:-}" ]; then
+    exec sleep 86400
+fi
