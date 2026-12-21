@@ -347,7 +347,88 @@
                (and (equal m-v2-core (%host-check-stock root))
                     (not (%exists-p glish-dst))
                     (not (%exists-p shim-dst))
-                    (equal "v2-core-only" (uiop:read-file-string (format nil "~A/usr/local/bin/lilac-ctl" root))))))))
+                    (equal "v2-core-only" (uiop:read-file-string (format nil "~A/usr/local/bin/lilac-ctl" root)))))
+
+             ;; Format 2 :init group (cl-init + lilac-spawn) + :adopt trusted-previous + PID-1 no-retire guard
+             (let* ((init-cli (parse-build-cli-args
+                               (list "host" "host-019" "/tmp/h3.tar.zst" "--format" "2"
+                                     "--cl-init-bin" "/a/cl-init" "--lilac-spawn-bin" "/a/lilac-spawn"
+                                     "--adopt" (format nil "usr/local/bin/cl-init=~A" (make-string 64 :initial-element #\a)))))
+                    (init-table (append core-table *host-v2-init-files*))
+                    (v2-payload-init (format nil "~A/payload-v2-init" tmp))
+                    (init-dst (format nil "~A/usr/local/bin/cl-init" root))
+                    (spawn-dst (format nil "~A/usr/local/libexec/lilac-spawn" root)))
+               (check-host "CLI parses --cl-init-bin, --lilac-spawn-bin and --adopt, rejects partial/format-1"
+                 (and (eq :host (getf init-cli :mode))
+                      (equal "/a/cl-init" (getf init-cli :cl-init-bin))
+                      (equal "/a/lilac-spawn" (getf init-cli :lilac-spawn-bin))
+                      (equal (list (list "usr/local/bin/cl-init" (list (make-string 64 :initial-element #\a))))
+                             (getf init-cli :adopt))
+                      (eq :error (getf (parse-build-cli-args '("host" "host-019" "/tmp/h3.tar.zst" "--format" "2" "--cl-init-bin" "/a/cl-init")) :mode))
+                      (eq :error (getf (parse-build-cli-args '("host" "host-019" "/tmp/h3.tar.zst" "--cl-init-bin" "/a/cl-init" "--lilac-spawn-bin" "/a/lilac-spawn")) :mode))
+                      (eq :error (getf (parse-build-cli-args '("host" "host-019" "/tmp/h3.tar.zst" "--format" "2" "--adopt" "bad")) :mode))))
+               (loop for (file kind) in init-table
+                     for p = (%host-payload-path v2-payload-init file 2)
+                     do (ensure-directories-exist p)
+                        (%reg-write-file-atomic p "v2-with-init" :mode (%host-mode kind)))
+               ;; Simulate existing stock PID 1 binaries already on live root
+               (ensure-directories-exist init-dst)
+               (ensure-directories-exist spawn-dst)
+               (%reg-write-file-atomic init-dst "stock-cl-init-old" :mode #o755)
+               (%reg-write-file-atomic spawn-dst "stock-lilac-spawn-old" :mode #o755)
+               (let* ((old-init-sha (compute-file-sha256 init-dst))
+                      (old-spawn-sha (compute-file-sha256 spawn-dst))
+                      (init-digests (%host-file-digests (format nil "~A/files" v2-payload-init)
+                                                        :arch arch :table init-table))
+                      (m-no-adopt (%host-manifest "host-v2init1" init-digests arch 2))
+                      (m-bad-adopt (%host-manifest "host-v2init2" init-digests arch 2
+                                                   (list (list "usr/local/bin/cl-init"
+                                                               (list (make-string 64 :initial-element #\f)))
+                                                         (list "usr/local/libexec/lilac-spawn"
+                                                               (list old-spawn-sha)))))
+                      (m-good-adopt (%host-manifest "host-v2init3" init-digests arch 2
+                                                    (list (list "usr/local/bin/cl-init" (list old-init-sha))
+                                                          (list "usr/local/libexec/lilac-spawn" (list old-spawn-sha)))))
+                      (m-stock-expected (%host-manifest "host-v2init3" init-digests arch 2)))
+                 (check-host "Existing PID 1 without :adopt stops migration for review"
+                   (let ((err (host-rejected (%host-populate root v2-payload-init m-no-adopt m-v2-core))))
+                     (and (search "/usr/local/bin/cl-init" err)
+                          (search "/usr/local/libexec/lilac-spawn" err)
+                          (equal "stock-cl-init-old" (uiop:read-file-string init-dst)))))
+                 (check-host "Mismatched :adopt digest stops PID 1 migration for review"
+                   (let ((err (host-rejected (%host-populate root v2-payload-init m-bad-adopt m-v2-core))))
+                     (and (search "/usr/local/bin/cl-init" err)
+                          (equal "stock-cl-init-old" (uiop:read-file-string init-dst)))))
+                 (check-host "Invalid :adopt path not in :files is rejected by manifest validator"
+                   (host-rejected (%host-validate-manifest
+                                   (%host-manifest "host-v2bad" init-digests arch 2
+                                                   (list (list "usr/local/bin/glish" (list old-init-sha))))
+                                   :arch arch)))
+                 ;; Pack & unpack v2 archive with :init + :adopt round trip
+                 (let* ((istage (format nil "~A/stage-init-pack" tmp))
+                        (itree (format nil "~A/host-v2init3" istage))
+                        (itar (format nil "~A/host-v2init3.tar.zst" tmp)))
+                   (loop for (file kind) in init-table
+                         for p = (%host-payload-path itree file 2)
+                         do (ensure-directories-exist p)
+                            (%reg-write-file-atomic p "v2-with-init" :mode (%host-mode kind)))
+                   (%btrfs-write-sexp-atomic (format nil "~A/bundle-manifest.sexp" itree) m-good-adopt)
+                   (%build-pack-tar-zst istage "host-v2init3" itar)
+                   (check-host "v2 archive with :init + :adopt unpacks and validates cleanly"
+                     (equal m-good-adopt (%unpack-host itar (format nil "~A/unpacked-init" tmp) "host-v2init3" arch))))
+                 ;; Matching :adopt digests adopt existing PID 1 binaries cleanly and strip :adopt from stock baseline
+                 (%host-populate root v2-payload-init m-good-adopt m-v2-core)
+                 (check-host "Verified :adopt migrates PID 1 cleanly and records clean v2 stock baseline"
+                   (and (equal m-stock-expected (%host-check-stock root))
+                        (null (getf (%host-read-manifest (%host-stock root)) :adopt))
+                        (equal "v2-with-init" (uiop:read-file-string init-dst))
+                        (equal "v2-with-init" (uiop:read-file-string spawn-dst))))
+                 ;; Hard safety guard: never retire PID 1 binaries once managed!
+                 (check-host "Refuses to retire cl-init/lilac-spawn from a managed root"
+                   (and (search "Refusing to retire PID 1"
+                                (host-rejected (%host-populate root v2-payload-core m-v2-core m-stock-expected)))
+                        (%exists-p init-dst)
+                        (%exists-p spawn-dst))))))))
     (%reg-remove-tree tmp)))
 
 (format t "~D host release checks passed~%" *host-test-count*)

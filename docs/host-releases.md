@@ -117,9 +117,17 @@ components are grouped as all-or-nothing pairs:
   must either both be present or both be absent in a v2 payload and baseline.
   `lilac-build host-baseline ROOT --format 2` records both if present on a
   fresh image and rejects a partial pair.
-- **Future PID 1 group:** `/usr/local/bin/cl-init` and
-  `/usr/local/libexec/lilac-spawn` can join `*host-v2-optional-groups*` once
-  their compatibility, PID 1 handoff and fallback have been rehearsed together.
+- **PID 1 (`:init`):** `/usr/local/bin/cl-init` and
+  `/usr/local/libexec/lilac-spawn` are an all-or-nothing optional group
+  (`--cl-init-bin` + `--lilac-spawn-bin`, `--format 2` only). Because PID 1
+  already exists on every bootable root, the first `:init`-enabled release
+  passes trusted previous stock digests via `--adopt RELPATH=SHA256`; the
+  receiver verifies each existing binary's owner, mode and SHA-256 against
+  the signed `:adopt` list before replacing it in the new Btrfs snapshot
+  (leaving the previous snapshot's PID 1, early initramfs and shared ESP
+  untouched). Once adopted, `lilac-hostd` refuses to retire PID 1 binaries
+  from a managed root. Rehearse PID 1 handoff and fallback in QEMU before
+  enabling `:init` on a production release.
 
 An unmanaged local file at a newly managed destination (for example a local
 `/usr/local/bin/glish` installed before v2 migration) stops installation for

@@ -80,9 +80,10 @@
                                    (progn (write-string section out :end (- limit 4))
                                           (write-line "..." out))))))))
 
-(defun %host-new-destination-conflict (root file)
-  "Verify a newly managed destination is cleanly absent on ROOT (no local file,
-symlink, or unsafe parent directory). Return NIL if absent, or a review message."
+(defun %host-new-destination-conflict (root file kind &optional adopt-digests)
+  "Verify a newly managed destination is cleanly absent on ROOT, or matches a
+trusted previous release digest in ADOPT-DIGESTS with exact owner/mode/type.
+Return NIL if safe, or a review message."
   (let ((path root)
         (parts (%split-char file #\/)))
     (loop for (part . more) on parts
@@ -97,12 +98,22 @@ symlink, or unsafe parent directory). Return NIL if absent, or a review message.
                          (return-from %host-new-destination-conflict
                            (format nil "Unsafe parent directory for new destination /~A. Review before updating."
                                    file)))
-                       (return-from %host-new-destination-conflict
-                         (if (and (sb-posix:s-isreg mode) (= 1 (sb-posix:stat-nlink st)))
-                             (format nil "Unmanaged local file at new destination /~A (sha256 ~A). Remove or move it aside before updating."
-                                     file (compute-file-sha256 path))
-                             (format nil "Unexpected file type at new destination /~A. Review before updating."
-                                     file)))))
+                       (if (and (sb-posix:s-isreg mode)
+                                (= 1 (sb-posix:stat-nlink st))
+                                (= (sb-posix:geteuid) (sb-posix:stat-uid st))
+                                (= (logand mode #o7777) (%host-mode kind)))
+                           (let ((sha (compute-file-sha256 path)))
+                             (if (member sha adopt-digests :test #'equal)
+                                 (return-from %host-new-destination-conflict nil)
+                                 (return-from %host-new-destination-conflict
+                                   (format nil "Unmanaged local file at new destination /~A (sha256 ~A). Remove or move it aside before updating."
+                                           file sha))))
+                           (return-from %host-new-destination-conflict
+                             (if (and (sb-posix:s-isreg mode) (= 1 (sb-posix:stat-nlink st)))
+                                 (format nil "Changed owner or mode at new destination /~A (sha256 ~A). Review before updating."
+                                         file (compute-file-sha256 path))
+                                 (format nil "Unexpected file type at new destination /~A. Review before updating."
+                                         file))))))
                (sb-posix:syscall-error (c)
                  (if (= (sb-posix:syscall-errno c) sb-posix:enoent)
                      (return-from %host-new-destination-conflict nil)
@@ -110,11 +121,16 @@ symlink, or unsafe parent directory). Return NIL if absent, or a review message.
     nil))
 
 (defun %host-check-new-destinations (root manifest baseline)
-  (let* ((old-paths (mapcar #'first (getf baseline :files)))
+  (let* ((arch (or (getf manifest :arch) (detect-host-arch)))
+         (allowed (%host-v2-allowed-files arch))
+         (adopt (getf manifest :adopt))
+         (old-paths (mapcar #'first (getf baseline :files)))
          (new-paths (remove-if (lambda (p) (member p old-paths :test #'equal))
                                (mapcar #'first (getf manifest :files))))
          (conflicts (loop for file in new-paths
-                          for msg = (%host-new-destination-conflict root file)
+                          for kind = (second (assoc file allowed :test #'equal))
+                          for digests = (second (assoc file adopt :test #'equal))
+                          for msg = (%host-new-destination-conflict root file kind digests)
                           when msg collect (cons file msg))))
     (when conflicts (%host-report-conflicts conflicts))))
 
@@ -154,19 +170,24 @@ symlink, or unsafe parent directory). Return NIL if absent, or a review message.
       (%host-check-new-destinations root valid verified-baseline)
       (let* ((old-paths (mapcar #'first (getf verified-baseline :files)))
              (new-paths (mapcar #'first (getf valid :files)))
-             (retired (set-difference old-paths new-paths :test #'equal)))
+             (retired (set-difference old-paths new-paths :test #'equal))
+             (stock-manifest (%host-manifest (getf valid :id) (getf valid :files)
+                                             (getf valid :arch) target-fmt)))
+        ;; Never retire PID 1 binaries from a managed root.
+        (when (some (lambda (f) (assoc f *host-v2-init-files* :test #'equal)) retired)
+          (%generation-error "Refusing to retire PID 1 binaries (cl-init / lilac-spawn) from a managed root"))
         ;; Every retired path was verified unmodified against recorded stock above.
         (dolist (file retired)
           (sb-posix:unlink (format nil "~A/~A" root file)))
         (loop for (file kind) in target-table
               for path = (format nil "~A/~A" root file)
               do (%host-ensure-parent-dirs root file)
-                 (when (member file old-paths :test #'equal)
+                 (when (or (member file old-paths :test #'equal) (%exists-p path))
                    (sb-posix:unlink path))
-                 (%build-copy-file (%host-payload-path payload file target-fmt) path (%host-mode kind))))
-      (%host-write-stock root valid)
-      (unless (equal valid (%host-check-stock root))
-        (%generation-error "Staged host did not verify")))))
+                 (%build-copy-file (%host-payload-path payload file target-fmt) path (%host-mode kind)))
+        (%host-write-stock root stock-manifest)
+        (unless (equal stock-manifest (%host-check-stock root))
+          (%generation-error "Staged host did not verify"))))))
 
 (defun %host-receipt (path proof)
   (unless (and (%reg-unique-plist-p proof) (eq :registry (getf proof :type))
@@ -226,17 +247,20 @@ symlink, or unsafe parent directory). Return NIL if absent, or a review message.
           (let* ((manifest (%unpack-host path tree (getf receipt :id)))
                  (baseline (%host-check-stock ""))
                  (has-glish (not (null (assoc "usr/local/bin/glish" (getf manifest :files)
-                                              :test #'equal)))))
+                                              :test #'equal))))
+                 (has-init (not (null (assoc "usr/local/bin/cl-init" (getf manifest :files)
+                                             :test #'equal)))))
             (%host-check-new-destinations "" manifest baseline)
             (list :id id :source source :previous running :baseline baseline
                   :manifest manifest :receipt receipt :login login :desktop pin
                   :lines (append
                           (list (format nil "Install ~A from ~A for all users" id registry)
                                 (format nil "SHA256 ~A" sha)
-                                (if has-glish
-                                    "Replace LILAC tools, splash, glish, stock services, policy and hooks."
-                                    "Replace LILAC tools, splash, stock services, policy and hooks.")
-                                (format nil "One boot. Fall back to ~A if health checks fail." running)
+                                (format nil "Replace LILAC tools, splash~:[~;, glish~]~:[~;, PID 1 (cl-init/lilac-spawn)~], stock services, policy and hooks."
+                                        has-glish has-init))
+                          (when has-init
+                            (list "Early initramfs and shared ESP remain untouched."))
+                          (list (format nil "One boot. Fall back to ~A if health checks fail." running)
                                 (format nil "Auto-confirm after core services and stable login on ~A." login))
                           (if pin
                               (list (format nil "Then try ~A for ~A on next login." (getf pin :id) (getf peer :user))

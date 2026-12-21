@@ -37,8 +37,13 @@
   '(("usr/local/bin/glish" :binary)
     ("usr/local/lib/libglish_spawn.so" :binary)))
 
+(defparameter *host-v2-init-files*
+  '(("usr/local/bin/cl-init" :binary)
+    ("usr/local/libexec/lilac-spawn" :binary)))
+
 (defparameter *host-v2-optional-groups*
-  (list (cons :glish *host-v2-glish-files*)))
+  (list (cons :glish *host-v2-glish-files*)
+        (cons :init *host-v2-init-files*)))
 
 (defun %host-files-for-arch (&optional (arch (detect-host-arch)))
   (if (eq arch :aarch64) *host-files-aarch64* *host-files-x86-64*))
@@ -104,11 +109,32 @@
     (1 (format nil "usr/local/share/lilac/stock/~A" (%host-leaf file)))
     (2 (format nil "usr/local/share/lilac/stock/files/~A" file))))
 
-(defun %host-manifest (id files &optional (arch (detect-host-arch)) (format 1))
+(defun %host-manifest (id files &optional (arch (detect-host-arch)) (format 1) adopt)
   (unless (member format '(1 2))
     (%generation-error "Unsupported host manifest format ~S (expected 1 or 2)" format))
-  (list :format format :profile :hardware :slot :host :arch arch
-        :id (%host-id id) :files files))
+  (when (and adopt (= format 1))
+    (%generation-error "Format 1 host manifests cannot carry :adopt entries"))
+  (append (list :format format :profile :hardware :slot :host :arch arch
+                :id (%host-id id) :files files)
+          (when adopt (list :adopt adopt))))
+
+(defun %host-validate-adopt (adopt files)
+  (unless (listp adopt)
+    (%generation-error "Host v2 :adopt must be a list of (relpath (sha256 ...)) entries"))
+  (let ((file-paths (mapcar #'first files))
+        (seen (make-hash-table :test #'equal)))
+    (dolist (entry adopt adopt)
+      (unless (and (listp entry) (= 2 (length entry))
+                   (stringp (first entry))
+                   (member (first entry) file-paths :test #'equal)
+                   (not (gethash (first entry) seen))
+                   (listp (second entry))
+                   (<= 1 (length (second entry)) 32)
+                   (every #'%reg-hex64-p (second entry))
+                   (= (length (second entry))
+                      (length (remove-duplicates (second entry) :test #'equal))))
+        (%generation-error "Invalid host v2 :adopt entry ~S" entry))
+      (setf (gethash (first entry) seen) t))))
 
 (defun %host-validate-v2-files (files &optional (arch (detect-host-arch)))
   (unless (and (listp files) (plusp (length files)))
@@ -151,13 +177,16 @@
   (let* ((fmt (getf manifest :format))
          (id (getf manifest :id))
          (m-arch (getf manifest :arch))
-         (files (getf manifest :files)))
+         (files (getf manifest :files))
+         (adopt (getf manifest :adopt)))
     (unless (and (member fmt '(1 2))
                  (eq m-arch arch)
                  (stringp id)
                  (ignore-errors (%host-id id))
                  (or (null expected-id) (equal id expected-id)))
       (%generation-error "Wrong host profile, architecture, format or release ID"))
+    (when (and adopt (= fmt 1))
+      (%generation-error "Format 1 host manifests cannot include :adopt"))
     (let ((table (ecase fmt
                    (1 (let ((core (%host-files-for-arch arch)))
                         (unless (and (listp files)
@@ -168,8 +197,9 @@
                                             files))
                           (%generation-error "Invalid v1 host manifest file table"))
                         core))
-                   (2 (%host-validate-v2-files files arch)))))
-      (unless (equal manifest (%host-manifest id files arch fmt))
+                   (2 (prog1 (%host-validate-v2-files files arch)
+                        (when adopt (%host-validate-adopt adopt files)))))))
+      (unless (equal manifest (%host-manifest id files arch fmt adopt))
         (%generation-error "Wrong host profile, architecture, format or file digest"))
       (values manifest table fmt))))
 
@@ -212,19 +242,26 @@
                              (slash (position #\/ to :from-end t)))
                         (when slash (%world-safe-directory (subseq to 0 slash)))
                         (%build-copy-file (format nil "~A/~A" root file) to #o644))))))
-        (%btrfs-write-sexp-atomic (format nil "~A/bundle-manifest.sexp" stock) valid)))))
+        (%btrfs-write-sexp-atomic
+         (format nil "~A/bundle-manifest.sexp" stock)
+         (%host-manifest (getf valid :id) (getf valid :files) arch fmt))))))
 
 (defun %host-file-digests (base &key flat (arch (detect-host-arch)) table)
   (loop for (file) in (or table (%host-files-for-arch arch))
         for path = (format nil "~A/~A" base (if flat (%host-leaf file) file))
         collect (list file (compute-file-sha256 path))))
 
-(defun %host-source-path (file kind &optional (arch (detect-host-arch)) glish-bin glish-shim)
+(defun %host-source-path (file kind &optional (arch (detect-host-arch))
+                               glish-bin glish-shim cl-init-bin lilac-spawn-bin)
   (cond
     ((string= file "usr/local/bin/glish")
      (or glish-bin (%generation-error "Missing --glish-bin for ~A" file)))
     ((string= file "usr/local/lib/libglish_spawn.so")
      (or glish-shim (%generation-error "Missing --glish-shim for ~A" file)))
+    ((string= file "usr/local/bin/cl-init")
+     (or cl-init-bin (%generation-error "Missing --cl-init-bin for ~A" file)))
+    ((string= file "usr/local/libexec/lilac-spawn")
+     (or lilac-spawn-bin (%generation-error "Missing --lilac-spawn-bin for ~A" file)))
     (t
      (let ((leaf (%host-leaf file)))
        (ecase kind
@@ -250,30 +287,36 @@
                    when (= present (length entries))
                      append entries)))))
 
-(defun %build-host (id output &key (format 1) glish-bin glish-shim (arch (detect-host-arch)))
+(defun %build-host (id output &key (format 1) glish-bin glish-shim cl-init-bin lilac-spawn-bin
+                                   adopt (arch (detect-host-arch)))
   (%host-id id)
   (unless (member format '(1 2))
     (%generation-error "Unsupported host bundle format ~S (expected 1 or 2)" format))
-  (when (and (= format 1) (or glish-bin glish-shim))
-    (%generation-error "Format 1 host bundles cannot include glish; pass --format 2"))
+  (when (and (= format 1) (or glish-bin glish-shim cl-init-bin lilac-spawn-bin adopt))
+    (%generation-error "Format 1 host bundles cannot include optional v2 groups or :adopt; pass --format 2"))
   (when (or glish-bin glish-shim)
     (unless (and glish-bin glish-shim (%build-file-p glish-bin) (%build-file-p glish-shim))
       (%generation-error "glish requires both --glish-bin and --glish-shim as existing regular files")))
+  (when (or cl-init-bin lilac-spawn-bin)
+    (unless (and cl-init-bin lilac-spawn-bin (%build-file-p cl-init-bin) (%build-file-p lilac-spawn-bin))
+      (%generation-error "init requires both --cl-init-bin and --lilac-spawn-bin as existing regular files")))
   (let* ((table (append (%host-files-for-arch arch)
-                        (when glish-bin *host-v2-glish-files*)))
+                        (when glish-bin *host-v2-glish-files*)
+                        (when cl-init-bin *host-v2-init-files*)))
          (dir (%reg-make-temp-dir "lilac-host"))
          (tree (format nil "~A/~A" dir id)))
     (unwind-protect
          (progn
            (loop for (file kind) in table
-                 for source = (%host-source-path file kind arch glish-bin glish-shim)
+                 for source = (%host-source-path file kind arch glish-bin glish-shim cl-init-bin lilac-spawn-bin)
                  for dest = (%host-payload-path tree file format)
                  do (%build-copy-file source dest (%host-mode kind)))
-           (let ((digests (ecase format
-                            (1 (%host-file-digests tree :flat t :arch arch :table table))
-                            (2 (%host-file-digests (format nil "~A/files" tree) :arch arch :table table)))))
-             (%btrfs-write-sexp-atomic (format nil "~A/bundle-manifest.sexp" tree)
-                                       (%host-manifest id digests arch format)))
+           (let* ((digests (ecase format
+                             (1 (%host-file-digests tree :flat t :arch arch :table table))
+                             (2 (%host-file-digests (format nil "~A/files" tree) :arch arch :table table))))
+                  (manifest (%host-manifest id digests arch format adopt)))
+             (%host-validate-manifest manifest :expected-id id :arch arch)
+             (%btrfs-write-sexp-atomic (format nil "~A/bundle-manifest.sexp" tree) manifest))
            (%build-pack-tar-zst dir id output))
       (%reg-remove-tree dir))))
 
@@ -350,7 +393,8 @@
              (unless (and (null (set-exclusive-or want-files got-files :test #'equal))
                           (null (set-exclusive-or (%host-v2-tree-dirs want-files) got-dirs :test #'equal)))
                (%generation-error "Unexpected host v2 payload layout")))
-           (unless (equal manifest (%host-manifest id (%host-file-digests files-root :arch arch :table table) arch 2))
+           (unless (equal manifest (%host-manifest id (%host-file-digests files-root :arch arch :table table)
+                                                   arch 2 (getf manifest :adopt)))
              (%generation-error "Wrong host profile, architecture, format or file digest")))))
       manifest)))
 

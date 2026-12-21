@@ -119,6 +119,7 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
   (format stream "Subcommands:~%")
   (format stream "  desktop [options]              Build, install, or push a :desktop generation bundle~%")
   (format stream "  host host-ID OUTPUT.tar.zst [--format 1|2] [--glish-bin P --glish-shim P]~%")
+  (format stream "                              [--cl-init-bin P --lilac-spawn-bin P] [--adopt REL=SHA ...]~%")
   (format stream "                                 Pack hardware userspace from a built checkout~%")
   (format stream "  host-baseline ROOT [--format 1|2]~%")
   (format stream "                                 Record stock files in a staged hardware image~%")
@@ -390,8 +391,19 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
           :set-latest set-latest
           :sexp sexp)))
 
+(defun %build-parse-adopt-spec (spec)
+  (let ((eq-pos (position #\= spec)))
+    (unless (and eq-pos (plusp eq-pos) (< (1+ eq-pos) (length spec)))
+      (return-from %build-parse-adopt-spec (values nil nil)))
+    (let ((rel (subseq spec 0 eq-pos))
+          (sha (string-downcase (subseq spec (1+ eq-pos)))))
+      (if (and (%host-valid-relpath-p rel) (%reg-hex64-p sha))
+          (values rel sha)
+          (values nil nil)))))
+
 (defun %build-parse-host-args (tail)
-  (let ((id nil) (output nil) (fmt 1) (glish-bin nil) (glish-shim nil))
+  (let ((id nil) (output nil) (fmt 1) (glish-bin nil) (glish-shim nil)
+        (cl-init-bin nil) (lilac-spawn-bin nil) (adopt-raw nil))
     (flet ((need-val (flag)
              (unless tail
                (return-from %build-parse-host-args
@@ -410,6 +422,14 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
                (setf fmt n)))
             ((string= tok "--glish-bin") (setf glish-bin (need-val tok)))
             ((string= tok "--glish-shim") (setf glish-shim (need-val tok)))
+            ((string= tok "--cl-init-bin") (setf cl-init-bin (need-val tok)))
+            ((string= tok "--lilac-spawn-bin") (setf lilac-spawn-bin (need-val tok)))
+            ((string= tok "--adopt")
+             (multiple-value-bind (rel sha) (%build-parse-adopt-spec (need-val tok))
+               (unless rel
+                 (return-from %build-parse-host-args
+                   (list :mode :error :error "--adopt expects RELPATH=SHA256 (64 lowercase hex)")))
+               (push (cons rel sha) adopt-raw)))
             ((and (plusp (length tok)) (char= (char tok 0) #\-))
              (return-from %build-parse-host-args
                (list :mode :error :error (format nil "Unknown host option ~S" tok))))
@@ -421,14 +441,26 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
     (unless (and id output)
       (return-from %build-parse-host-args
         (list :mode :error :error "host requires <host-ID> <OUTPUT.tar.zst>")))
-    (when (and (= fmt 1) (or glish-bin glish-shim))
+    (when (and (= fmt 1) (or glish-bin glish-shim cl-init-bin lilac-spawn-bin adopt-raw))
       (return-from %build-parse-host-args
-        (list :mode :error :error "--glish-bin/--glish-shim require --format 2")))
+        (list :mode :error :error "--glish-*/--cl-init-*/--adopt require --format 2")))
     (when (and (or glish-bin glish-shim) (not (and glish-bin glish-shim)))
       (return-from %build-parse-host-args
         (list :mode :error :error "Pass both --glish-bin and --glish-shim as a matched pair")))
-    (list :mode :host :id id :output output :format fmt
-          :glish-bin glish-bin :glish-shim glish-shim)))
+    (when (and (or cl-init-bin lilac-spawn-bin) (not (and cl-init-bin lilac-spawn-bin)))
+      (return-from %build-parse-host-args
+        (list :mode :error :error "Pass both --cl-init-bin and --lilac-spawn-bin as a matched pair")))
+    (let ((adopt nil))
+      (dolist (pair (nreverse adopt-raw))
+        (let ((cell (assoc (car pair) adopt :test #'equal)))
+          (if cell
+              (unless (member (cdr pair) (second cell) :test #'equal)
+                (setf (second cell) (append (second cell) (list (cdr pair)))))
+              (push (list (car pair) (list (cdr pair))) adopt))))
+      (list :mode :host :id id :output output :format fmt
+            :glish-bin glish-bin :glish-shim glish-shim
+            :cl-init-bin cl-init-bin :lilac-spawn-bin lilac-spawn-bin
+            :adopt (nreverse adopt)))))
 
 (defun %build-parse-host-baseline-args (tail)
   (let ((root nil) (fmt 1))
@@ -612,7 +644,10 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
                  (format t "~A~%" (%build-host (getf opts :id) (getf opts :output)
                                                :format fmt
                                                :glish-bin (getf opts :glish-bin)
-                                               :glish-shim (getf opts :glish-shim)))
+                                               :glish-shim (getf opts :glish-shim)
+                                               :cl-init-bin (getf opts :cl-init-bin)
+                                               :lilac-spawn-bin (getf opts :lilac-spawn-bin)
+                                               :adopt (getf opts :adopt)))
                  (let* ((root (namestring (truename (getf opts :root))))
                         (arch (detect-host-arch)))
                    (when (equal root "/") (error "Refusing to baseline the live root"))
