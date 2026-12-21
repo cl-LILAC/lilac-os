@@ -32,6 +32,9 @@ if [[ ${vermagic%% *} != "$release" ]]; then
     echo "Wrong reform2_lpc vermagic for $release" >&2
     exit 1
 fi
-# Check the actual OF coldplug alias on the i.MX8MQ board. Do not load it.
+# Check the captured SPI modalias as well as the device-tree coldplug
+# alias used by udev. Resolve only, without inserting a module.
+chroot "$root" /usr/sbin/modprobe -S "$release" --resolve-alias \
+    'spi:lpc11u24' | grep -Fx reform2_lpc
 chroot "$root" /usr/sbin/modprobe -S "$release" --resolve-alias \
     'of:NspidevT(null)Cmntre,lpc11u24' | grep -Fx reform2_lpc

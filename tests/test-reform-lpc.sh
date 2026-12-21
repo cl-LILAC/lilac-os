@@ -21,7 +21,12 @@ case "$2" in
  /usr/sbin/dkms) echo example > "$ko" ;;
  /usr/sbin/depmod) test -s "$ko" ;;
  /usr/sbin/modinfo) echo "${MAGIC:-$KVER} SMP" ;;
- /usr/sbin/modprobe) [[ $* == *mntre,lpc11u24* ]] && echo "${ALIAS:-reform2_lpc}" ;;
+ /usr/sbin/modprobe)
+    case "${!#}" in
+      spi:lpc11u24) echo "${SPI_ALIAS:-reform2_lpc}" ;;
+      of:*Cmntre,lpc11u24) echo "${OF_ALIAS:-reform2_lpc}" ;;
+      *) exit 1 ;;
+    esac ;;
  *) exit 1 ;;
 esac
 FAKE
@@ -31,5 +36,6 @@ stage
 export REFORM_LPC_MODULE="$temp/lpc-builder/usr/lib/modules/$KVER/updates/dkms/reform2_lpc.ko.xz"
 stage
 if MAGIC=wrong stage; then exit 1; fi
-if ALIAS=unrelated stage; then exit 1; fi
+if SPI_ALIAS=unrelated stage; then exit 1; fi
+if OF_ALIAS=unrelated stage; then exit 1; fi
 echo 'Reform module staging, vermagic and alias checks passed'
