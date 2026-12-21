@@ -7,6 +7,7 @@ CL_SIDE2_DIR ?= $(GENERIX_DIR)/../cl-side2
 REBUILD_SHIMS ?= 1
 GENERIX_FONT_DIR ?= ../generix-font
 GLISH_DIR    ?= ../glish
+CADRLET_DIR  ?= ../cadrlet
 SIDE2_BIN    ?= $(GENERIX_DIR)/../side2d/dist/side2d
 SAMEBOY_LIB  ?= $(HOME)/Repos/SameBoy/build/lib/libsameboy.so
 PERSONAL_GENERIX_DIR    ?= $(HOME)/Repos/personal-generix-config
@@ -29,7 +30,7 @@ DESKTOP_GEN := image/desktop/mkosi.extra/var/lib/lilac/generations/desktop/gen-0
 HARDWARE_GEN := image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001
 INITRD_IMG   := build/lilac-initrd.cpio.zst
 
-.PHONY: test test-replica test-world-runtime build-auth build-logd build-hostd build-ctl build-install build-builder build-glish build-generix-core build-bins build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial smoke-qemu-install stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop stage-hardware image-hardware image-hardware-fresh qemu-hardware smoke-qemu-hardware stage-headless image-headless image-headless-fresh qemu-headless smoke-qemu-headless smoke-qemu-headless-update image boot-qemu clean
+.PHONY: test test-replica test-world-runtime build-auth build-logd build-hostd build-ctl build-install build-builder build-glish build-cadrlet build-generix-core build-bins build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial smoke-qemu-install stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop stage-hardware image-hardware image-hardware-fresh qemu-hardware smoke-qemu-hardware stage-headless image-headless image-headless-fresh qemu-headless smoke-qemu-headless smoke-qemu-headless-update image boot-qemu clean
 
 test: build-auth
 	@test -x "$(LILAC_INIT)/build/cl-init" || $(MAKE) -C "$(LILAC_INIT)" all
@@ -161,6 +162,13 @@ build-glish:
 		fi; \
 	fi
 
+build-cadrlet: build-glish
+	@if [ -d "$(CADRLET_DIR)" ]; then \
+		if [ ! -x "$(CADRLET_DIR)/build/cadrlet" ] || [ ! -f "$(CADRLET_DIR)/build/libcadrlet_tty.so" ]; then \
+			$(MAKE) -C "$(CADRLET_DIR)" CL_SIDE2_DIR="$(abspath $(CL_SIDE2_DIR))" GLISH_DIR="$(abspath $(GLISH_DIR))" SBCL_HEAP_MB=256 all; \
+		fi; \
+	fi
+
 # Build the same source-complete generation for mkosi and registry distribution.
 # Keep the old executable path usable through the link into its complete tree.
 build-generix-core: build-builder
@@ -271,7 +279,7 @@ smoke-qemu-epoch: build-bins build-generix-core
 	python3 scripts/smoke-qemu-world.py "$(WORLD_LIVE_IMAGE)" --lilac-init "$(LILAC_INIT)" \
 		--epoch --herbarium "$(HERBARIUM_BIN)" --timeout 620 $(if $(AGE_DIR),--age-dir "$(AGE_DIR)")
 
-stage-desktop: build-bins build-splash build-glish build-initrd build-generix-core
+stage-desktop: build-bins build-splash build-glish build-cadrlet build-initrd build-generix-core
 	install -Dm755 $(LILAC_INIT)/build/cl-init image/desktop/mkosi.extra/usr/local/bin/cl-init
 	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/desktop/mkosi.extra/usr/local/libexec/lilac-spawn
 	install -Dm755 $(AUTH_BIN) image/desktop/mkosi.extra/usr/local/libexec/lilac-auth
@@ -284,6 +292,10 @@ stage-desktop: build-bins build-splash build-glish build-initrd build-generix-co
 	if [ -x "$(GLISH_DIR)/build/glish" ]; then \
 		install -Dm755 "$(GLISH_DIR)/build/glish" image/desktop/mkosi.extra/usr/local/bin/glish; \
 		install -Dm755 "$(GLISH_DIR)/build/libglish_spawn.so" image/desktop/mkosi.extra/usr/local/lib/libglish_spawn.so; \
+	fi
+	if [ -x "$(CADRLET_DIR)/build/cadrlet" ] && [ -f "$(CADRLET_DIR)/build/libcadrlet_tty.so" ]; then \
+		install -Dm755 "$(CADRLET_DIR)/build/cadrlet" image/desktop/mkosi.extra/usr/local/bin/cadrlet; \
+		install -Dm755 "$(CADRLET_DIR)/build/libcadrlet_tty.so" image/desktop/mkosi.extra/usr/local/lib/cadrlet/libcadrlet_tty.so; \
 	fi
 	ln -sf lilac-ctl image/desktop/mkosi.extra/usr/local/bin/poweroff
 	ln -sf lilac-ctl image/desktop/mkosi.extra/usr/local/bin/reboot
@@ -310,7 +322,7 @@ HOST_ID ?= host-local
 host-generation: build-bins build-splash
 	$(BUILD_BIN) host "$(HOST_ID)" "build/$(HOST_ID).tar.zst"
 
-stage-hardware: build-bins build-splash build-glish build-initrd build-generix-core
+stage-hardware: build-bins build-splash build-glish build-cadrlet build-initrd build-generix-core
 	install -Dm755 $(LILAC_INIT)/build/cl-init image/hardware/mkosi.extra/usr/local/bin/cl-init
 	install -Dm755 $(LILAC_INIT)/build/lilac-spawn image/hardware/mkosi.extra/usr/local/libexec/lilac-spawn
 	install -Dm755 $(AUTH_BIN) image/hardware/mkosi.extra/usr/local/libexec/lilac-auth
@@ -330,6 +342,10 @@ stage-hardware: build-bins build-splash build-glish build-initrd build-generix-c
 	if [ -x "$(GLISH_DIR)/build/glish" ]; then \
 		install -Dm755 "$(GLISH_DIR)/build/glish" image/hardware/mkosi.extra/usr/local/bin/glish; \
 		install -Dm755 "$(GLISH_DIR)/build/libglish_spawn.so" image/hardware/mkosi.extra/usr/local/lib/libglish_spawn.so; \
+	fi
+	if [ -x "$(CADRLET_DIR)/build/cadrlet" ] && [ -f "$(CADRLET_DIR)/build/libcadrlet_tty.so" ]; then \
+		install -Dm755 "$(CADRLET_DIR)/build/cadrlet" image/hardware/mkosi.extra/usr/local/bin/cadrlet; \
+		install -Dm755 "$(CADRLET_DIR)/build/libcadrlet_tty.so" image/hardware/mkosi.extra/usr/local/lib/cadrlet/libcadrlet_tty.so; \
 	fi
 	ln -sf lilac-ctl image/hardware/mkosi.extra/usr/local/bin/poweroff
 	ln -sf lilac-ctl image/hardware/mkosi.extra/usr/local/bin/reboot
@@ -468,6 +484,8 @@ clean:
 		image/desktop/mkosi.extra/usr/local/bin/lilac-install \
 		image/desktop/mkosi.extra/usr/local/bin/glish \
 		image/desktop/mkosi.extra/usr/local/lib/libglish_spawn.so \
+		image/desktop/mkosi.extra/usr/local/bin/cadrlet \
+		image/desktop/mkosi.extra/usr/local/lib/cadrlet \
 		image/desktop/mkosi.extra/usr/local/bin/poweroff \
 		image/desktop/mkosi.extra/usr/local/bin/reboot \
 		image/desktop/mkosi.extra/usr/local/bin/halt \
@@ -493,6 +511,8 @@ clean:
 		image/hardware/mkosi.extra/etc/lilac/watson-lan-caddy-ca.crt \
 		image/hardware/mkosi.extra/usr/local/bin/glish \
 		image/hardware/mkosi.extra/usr/local/lib/libglish_spawn.so \
+		image/hardware/mkosi.extra/usr/local/bin/cadrlet \
+		image/hardware/mkosi.extra/usr/local/lib/cadrlet \
 		image/hardware/mkosi.extra/usr/local/bin/side2d \
 		image/hardware/mkosi.extra/usr/local/bin/side2 \
 		image/hardware/mkosi.extra/usr/local/bin/side2ctl \

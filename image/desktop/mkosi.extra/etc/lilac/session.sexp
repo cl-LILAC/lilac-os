@@ -24,4 +24,12 @@
                   "LIBSEAT_BACKEND=seatd"
                   "WLR_RENDERER=pixman"
                   "WLR_LIBINPUT_NO_DEVICES=1"
-                  "WLR_NO_HARDWARE_CURSORS=1"))
+                  "WLR_NO_HARDWARE_CURSORS=1")
+ :default-session :generix
+ :sessions ((:id :generix
+             :label "Generix Desktop"
+             :args ())
+            (:id :minimal
+             :label "Generix Minimal (cadrlet)"
+             :args ("--minimal")
+             :env ("LILAC_SESSION_PROFILE=minimal"))))

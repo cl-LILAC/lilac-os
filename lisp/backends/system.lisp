@@ -430,15 +430,20 @@ is supplied."
     (when host
       (list-os-sessions host))))
 
+(defmethod list-os-session-profiles ((backend lilac-system-backend))
+  (let ((host (system-host-backend backend)))
+    (when host
+      (list-os-session-profiles host))))
+
 (defmethod get-os-session ((backend lilac-system-backend) id)
   (let ((host (system-host-backend backend)))
     (when host
       (get-os-session host id))))
 
 (defmethod login-os-session ((backend lilac-system-backend) username password
-                             &key seat vt command)
+                             &key seat vt command profile)
   (login-os-session (%sys-require-host backend :session-login)
-                    username password :seat seat :vt vt :command command))
+                    username password :seat seat :vt vt :command command :profile profile))
 
 (defmethod logout-os-session ((backend lilac-system-backend) id)
   (logout-os-session (%sys-require-host backend :session-logout) id))

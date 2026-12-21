@@ -98,20 +98,43 @@ sys.exit(1)
 ;;; ---------------------------------------------------------------------------
 
 (defun test-session-config-and-passwd (tmpdir)
-  ;; Load real desktop image session.sexp
-  (let* ((dsk-cfg-path (namestring (merge-pathnames "image/desktop/mkosi.extra/etc/lilac/session.sexp"
-                                                    (truename "."))))
-         (cfg (load-session-config :path dsk-cfg-path)))
-    (check "staged desktop image session.sexp loads cleanly as :greeter with :manage-compositor t and :generation-slot :desktop"
-           (and (eql 1 (getf cfg :version))
-                (eq :greeter (getf cfg :mode))
-                (string= "lilac" (getf cfg :autologin-user))
-                (string= "seat0" (getf cfg :seat))
-                (eql 1 (getf cfg :vt))
-                (eq t (getf cfg :manage-compositor))
-                (eq :desktop (getf cfg :generation-slot))
-                (member "LIBSEAT_BACKEND=seatd" (getf cfg :compositor-env) :test #'string=)
-                (string= "/run/user" (getf cfg :runtime-dir-root)))))
+  ;; Load real desktop, hardware, and MNT Reform 2 image session.sexp templates
+  (let* ((root (truename "."))
+         (dsk-cfg (load-session-config
+                   :path (namestring (merge-pathnames "image/desktop/mkosi.extra/etc/lilac/session.sexp" root))))
+         (hw-cfg (load-session-config
+                  :path (namestring (merge-pathnames "image/hardware/mkosi.extra/etc/lilac/session.sexp" root))))
+         (ref-cfg (load-session-config
+                   :path (namestring (merge-pathnames "image/reform/etc/lilac/session.sexp" root)))))
+    (check "staged desktop image session.sexp loads cleanly as :greeter with :generix default and :minimal profile"
+           (and (eql 1 (getf dsk-cfg :version))
+                (eq :greeter (getf dsk-cfg :mode))
+                (string= "lilac" (getf dsk-cfg :autologin-user))
+                (string= "seat0" (getf dsk-cfg :seat))
+                (eql 1 (getf dsk-cfg :vt))
+                (eq t (getf dsk-cfg :manage-compositor))
+                (eq :desktop (getf dsk-cfg :generation-slot))
+                (eq :generix (getf dsk-cfg :default-session))
+                (equal '(:generix :minimal)
+                       (mapcar (lambda (p) (getf p :id)) (getf dsk-cfg :sessions)))
+                (equal '("--minimal") (getf (second (getf dsk-cfg :sessions)) :args))
+                (member "LIBSEAT_BACKEND=seatd" (getf dsk-cfg :compositor-env) :test #'string=)
+                (string= "/run/user" (getf dsk-cfg :runtime-dir-root))))
+    (check "staged hardware image session.sexp loads cleanly with :generix default and :minimal profile"
+           (and (eq :greeter (getf hw-cfg :mode))
+                (eq :generix (getf hw-cfg :default-session))
+                (equal '(:generix :minimal)
+                       (mapcar (lambda (p) (getf p :id)) (getf hw-cfg :sessions)))))
+    (check "staged MNT Reform 2 session.sexp defaults to :minimal and offers :minimal-pixman and :generix"
+           (let ((pix (find :minimal-pixman (getf ref-cfg :sessions)
+                            :key (lambda (p) (getf p :id)) :test #'eq)))
+             (and (eq :greeter (getf ref-cfg :mode))
+                  (eq :minimal (getf ref-cfg :default-session))
+                  (equal '(:minimal :minimal-pixman :generix)
+                         (mapcar (lambda (p) (getf p :id)) (getf ref-cfg :sessions)))
+                  pix
+                  (equal '("--minimal") (getf pix :args))
+                  (member "WLR_RENDERER=pixman" (getf pix :env) :test #'string=)))))
 
   ;; Missing file returns safe disabled default
   (let ((missing (load-session-config :path (format nil "~A/nonexistent-session.sexp" tmpdir))))
@@ -621,11 +644,16 @@ sys.exit(1)
 (defclass mock-wait-greeter-backend (os-backend)
   ((sessions :initform nil :accessor mock-wg-sessions)
    (polls    :initform 0   :accessor mock-wg-polls)
-   (logins   :initform 0   :accessor mock-wg-logins))
+   (logins   :initform 0   :accessor mock-wg-logins)
+   (profiles :initarg :profiles :initform nil :accessor mock-wg-profiles)
+   (last-profile :initform nil :accessor mock-wg-last-profile))
   (:default-initargs :name :mock-wait-greeter))
 
 (defmethod list-os-sessions ((b mock-wait-greeter-backend))
   (copy-list (mock-wg-sessions b)))
+
+(defmethod list-os-session-profiles ((b mock-wait-greeter-backend))
+  (mock-wg-profiles b))
 
 (defmethod get-os-session ((b mock-wait-greeter-backend) id)
   (incf (mock-wg-polls b))
@@ -637,17 +665,19 @@ sys.exit(1)
       (return-from get-os-session nil))
     s))
 
-(defmethod login-os-session ((b mock-wait-greeter-backend) username password &key seat vt command)
+(defmethod login-os-session ((b mock-wait-greeter-backend) username password &key seat vt command profile)
   (declare (ignore command))
   (unless (and (string= username "lilac") (string= password "ok"))
     (error 'os-remote-error :backend b :operation :session-login
                             :type :auth-failed :message "Invalid credentials"))
   (incf (mock-wg-logins b))
+  (setf (mock-wg-last-profile b) profile)
   (let ((s (make-instance 'os-session
                           :id (format nil "sess-~D" (mock-wg-logins b))
                           :user username :uid 1000 :gid 1000
                           :seat (or seat "seat0") :vt vt
                           :state :active :runtime-dir "/run/user/1000"
+                          :metadata (when profile (list :session-profile profile))
                           :started-at 1)))
     (push s (mock-wg-sessions b))
     s))
@@ -732,6 +762,261 @@ sys.exit(1)
                   (getf parsed :wait-p)
                   (getf parsed :loop-p))))))
 
+(defun test-multi-session-profiles (tmpdir)
+  (let* ((base (format nil "~A/multi-sess" tmpdir))
+         (cfg-path (format nil "~A/session.sexp" base))
+         (bad-dup-path (format nil "~A/bad-dup.sexp" base))
+         (bad-def-path (format nil "~A/bad-def.sexp" base))
+         (bad-nodef-path (format nil "~A/bad-nodef.sexp" base))
+         (bad-key-path (format nil "~A/bad-key.sexp" base))
+         (implicit-def-path (format nil "~A/implicit-def.sexp" base))
+         (cmdline-path (format nil "~A/cmdline" base))
+         (gen-root (format nil "~A/generations" base))
+         (passwd-path (format nil "~A/passwd" base))
+         (group-path (format nil "~A/group" base))
+         (rt-root (format nil "~A/run-user" base))
+         (home-dir (format nil "~A/home/alice" base))
+         (custom-wd (format nil "~A/custom-wd" base))
+         (auth-helper (format nil "~A/fake-auth.sh" base))
+         (sock-path (format nil "~A/hostd-multi.sock" base))
+         (spawned-calls nil))
+    (ensure-directories-exist (format nil "~A/" home-dir))
+    (ensure-directories-exist (format nil "~A/" custom-wd))
+    (write-file-text passwd-path
+                     (format nil "alice:x:~D:~D:Alice:~A:/bin/sh~%"
+                             (sb-posix:geteuid) (sb-posix:getegid) home-dir))
+    (write-file-text group-path (format nil "wheel:x:998:alice~%"))
+    (write-mock-auth-helper auth-helper)
+    (stage-os-generation :desktop "gen-010"
+                         '("/opt/generix/generix-desktop")
+                         :root gen-root
+                         :description "Test multi-session desktop generation")
+
+    ;; 1. Valid multi-session config & implicit default-session
+    (write-file-text cfg-path
+                     (format nil "(:version 1
+ :mode :greeter
+ :seat \"seat0\"
+ :vt 1
+ :autologin-user \"alice\"
+ :manage-compositor t
+ :generation-slot :desktop
+ :generations-root ~S
+ :runtime-dir-root ~S
+ :compositor (\"/usr/bin/fallback-generix\")
+ :compositor-env (\"LIBSEAT_BACKEND=seatd\" \"WLR_RENDERER=gles2\")
+ :working-dir ~S
+ :default-session :generix
+ :sessions ((:id :generix
+             :label \"Generix Desktop\"
+             :args ())
+            (:id :minimal
+             :label \"Generix Minimal (cadrlet)\"
+             :args (\"--minimal\")
+             :env (\"WLR_RENDERER=pixman\"))
+            (:id :rescue
+             :label \"Rescue Shell\"
+             :command (\"/usr/bin/foot\" \"-F\")
+             :args (\"/usr/local/bin/glish\" \"-l\")
+             :working-dir ~S
+             :env (\"RESCUE_MODE=1\"))))" gen-root rt-root base custom-wd))
+    (let ((cfg (load-session-config :path cfg-path)))
+      (check "load-session-config parses :default-session and :sessions profiles"
+             (and (eq :generix (getf cfg :default-session))
+                  (= 3 (length (getf cfg :sessions)))
+                  (equal '("--minimal") (getf (second (getf cfg :sessions)) :args))
+                  (equal '("WLR_RENDERER=pixman") (getf (second (getf cfg :sessions)) :env)))))
+
+    (write-file-text implicit-def-path
+                     "(:version 1 :mode :greeter :sessions ((:id :minimal :args (\"--minimal\"))))")
+    (let ((cfg (load-session-config :path implicit-def-path)))
+      (check "load-session-config defaults :default-session to first entry and synthesizes :label"
+             (and (eq :minimal (getf cfg :default-session))
+                  (string= "Minimal" (getf (first (getf cfg :sessions)) :label)))))
+
+    ;; 2. Validation rejections
+    (write-file-text bad-dup-path
+                     "(:version 1 :mode :greeter :sessions ((:id :a) (:id :a)))")
+    (check "load-session-config rejects duplicate session profile :id"
+           (not (null (signals error (load-session-config :path bad-dup-path)))))
+
+    (write-file-text bad-def-path
+                     "(:version 1 :mode :greeter :default-session :missing :sessions ((:id :generix)))")
+    (check "load-session-config rejects :default-session not in :sessions"
+           (not (null (signals error (load-session-config :path bad-def-path)))))
+
+    (write-file-text bad-nodef-path
+                     "(:version 1 :mode :greeter :default-session :generix)")
+    (check "load-session-config rejects :default-session without :sessions"
+           (not (null (signals error (load-session-config :path bad-nodef-path)))))
+
+    (write-file-text bad-key-path
+                     "(:version 1 :mode :greeter :sessions ((:id :a :bogus 1)))")
+    (check "load-session-config rejects unknown key inside :sessions entry"
+           (not (null (signals error (load-session-config :path bad-key-path)))))
+
+    ;; 3. Kernel cmdline lilac.session=minimal override + autologin uses generation + --minimal + pixman override
+    (write-file-text cmdline-path
+                     (format nil "quiet lilac.session_mode=autologin lilac.session=minimal~%"))
+    (let ((prov (make-linux-session-provider
+                 :config-path cfg-path
+                 :cmdline-path cmdline-path
+                 :generations-root gen-root
+                 :passwd-path passwd-path
+                 :group-path group-path
+                 :runtime-dir-root rt-root
+                 :auth-helper auth-helper
+                 :chown-p nil
+                 :spawn-fn (lambda (cmd &key user uid gid chdir env)
+                             (declare (ignore uid gid))
+                             (push (list :cmd cmd :user user :chdir chdir :env env) spawned-calls)
+                             4300))))
+      (provider-start prov)
+      (let* ((pinfo (provider-list-session-profiles prov))
+             (sessions (provider-list-sessions prov))
+             (comp-call (find "/opt/generix/generix-desktop" spawned-calls
+                              :key (lambda (c) (first (getf c :cmd))) :test #'string=)))
+        (check "cmdline lilac.session=minimal overrides default profile, appends --minimal to generation cmd, and overrides WLR_RENDERER"
+               (and (eq :minimal (getf pinfo :default))
+                    (= 1 (length sessions))
+                    (eq :minimal (getf (os-session-metadata (first sessions)) :session-profile))
+                    (equal "gen-010" (getf (os-session-metadata (first sessions)) :desktop-generation))
+                    comp-call
+                    (equal '("/opt/generix/generix-desktop" "--minimal") (getf comp-call :cmd))
+                    (member "WLR_RENDERER=pixman" (getf comp-call :env) :test #'string=)
+                    (not (member "WLR_RENDERER=gles2" (getf comp-call :env) :test #'string=))
+                    (member "LILAC_SESSION_PROFILE=minimal" (getf comp-call :env) :test #'string=)
+                    (member "LILAC_DESKTOP_GENERATION=gen-010" (getf comp-call :env) :test #'string=))))
+
+      ;; Standalone :command profile (:rescue) uses its explicit command, args, working-dir, and env
+      (setf spawned-calls nil)
+      (let* ((s-rescue (provider-login-session prov "alice" "alice-secret" :profile :rescue))
+             (rescue-call (find "/usr/bin/foot" spawned-calls
+                                :key (lambda (c) (first (getf c :cmd))) :test #'string=)))
+        (check "explicit :command session profile launches its custom command, args, working-dir, and env"
+               (and (eq :rescue (getf (os-session-metadata s-rescue) :session-profile))
+                    (null (getf (os-session-metadata s-rescue) :desktop-generation))
+                    rescue-call
+                    (equal '("/usr/bin/foot" "-F" "/usr/local/bin/glish" "-l") (getf rescue-call :cmd))
+                    (string= custom-wd (getf rescue-call :chdir))
+                    (member "RESCUE_MODE=1" (getf rescue-call :env) :test #'string=)
+                    (member "LILAC_SESSION_PROFILE=rescue" (getf rescue-call :env) :test #'string=))))
+
+      ;; Unknown profile & conflicting :command + :profile are rejected
+      (let ((e-unk (signals session-provider-error
+                     (provider-login-session prov "alice" "alice-secret" :profile :nonexistent)))
+            (e-both (signals session-provider-error
+                      (provider-login-session prov "alice" "alice-secret"
+                                              :profile :minimal
+                                              :command '("/bin/true")))))
+        (check "unknown :profile and conflicting :command + :profile are rejected with :invalid-args"
+               (and e-unk (eq :invalid-args (session-error-type e-unk))
+                    e-both (eq :invalid-args (session-error-type e-both)))))
+      (provider-stop prov))
+
+    ;; 4. End-to-end RPC + lilac-ctl session profiles / login --session over hostd socket
+    (setf spawned-calls nil)
+    (let* ((prov (make-linux-session-provider
+                  :config-path cfg-path
+                  :cmdline-path (format nil "~A/no-cmdline" base)
+                  :generations-root gen-root
+                  :passwd-path passwd-path
+                  :group-path group-path
+                  :runtime-dir-root rt-root
+                  :auth-helper auth-helper
+                  :chown-p nil
+                  :spawn-fn (lambda (cmd &key user uid gid chdir env)
+                              (declare (ignore uid gid))
+                              (push (list :cmd cmd :user user :chdir chdir :env env) spawned-calls)
+                              4400)))
+           (srv (make-hostd-server :socket-path sock-path
+                                   :providers (list prov)
+                                   :policy-path (format nil "~A/no-policy.sexp" base)
+                                   :owner-is-admin-p nil
+                                   :passwd-path passwd-path
+                                   :group-path group-path
+                                   :auth-helper auth-helper))
+           (thr nil))
+      (unwind-protect
+           (progn
+             (start-hostd-server srv)
+             (setf thr (start-daemon-thread "sess-multi-hostd"
+                                            (lambda () (run-hostd srv :tick-seconds 0.01))))
+             (wait-for-file sock-path)
+             (let* ((hb (make-hostd-backend :socket-path sock-path))
+                    (sb (make-lilac-system-backend :host-backend hb))
+                    (pinfo (list-os-session-profiles sb)))
+               (check "hostd-backend and lilac-system-backend serve :session-profiles over RPC"
+                      (and (eq :generix (getf pinfo :default))
+                           (= 3 (length (getf pinfo :profiles)))
+                           (equal '(:generix :minimal :rescue)
+                                  (mapcar (lambda (p) (getf p :id)) (getf pinfo :profiles)))))
+
+               ;; CLI parse checks
+               (let ((p-prof (parse-ctl-args '("session" "profiles" "--sexp")))
+                     (p-login (parse-ctl-args '("session" "login" "alice" "--session" "minimal" "--password-stdin")))
+                     (p-greet (parse-ctl-args '("greeter" "--session" "minimal" "--once")))
+                     (p-conflict (parse-ctl-args '("session" "login" "alice" "--session" "minimal" "--" "/bin/true"))))
+                 (check "parse-ctl-args handles session profiles, --session login/greeter, and rejects --session + -- cmd"
+                        (and (eq :session (getf p-prof :command))
+                             (eq :profiles (getf p-prof :subcommand))
+                             (getf p-prof :sexp)
+                             (eq :minimal (getf p-login :profile))
+                             (eq :minimal (getf p-greet :profile))
+                             (getf p-conflict :error))))
+
+               ;; lilac-ctl session profiles human output
+               (let ((out (make-string-output-stream)))
+                 (multiple-value-bind (res code)
+                     (execute-ctl-command sb (parse-ctl-args '("session" "profiles")) :stream out)
+                   (declare (ignore res))
+                   (let ((txt (get-output-stream-string out)))
+                     (check "lilac-ctl session profiles prints configured profile table"
+                            (and (= code 0)
+                                 (search "Generix Desktop" txt)
+                                 (search "Generix Minimal (cadrlet)" txt)
+                                 (search "--minimal" txt))))))
+
+               ;; lilac-ctl session login --session minimal
+               (let ((*standard-input* (make-string-input-stream (format nil "alice-secret~%")))
+                     (out (make-string-output-stream)))
+                 (multiple-value-bind (res code)
+                     (execute-ctl-command sb
+                                          (parse-ctl-args '("session" "login" "alice" "--session" "minimal" "--password-stdin"))
+                                          :stream out)
+                   (let ((txt (get-output-stream-string out))
+                         (comp-call (find "/opt/generix/generix-desktop" spawned-calls
+                                          :key (lambda (c) (first (getf c :cmd))) :test #'string=)))
+                     (check "lilac-ctl session login --session minimal launches minimal profile via RPC"
+                            (and (= code 0)
+                                 (eq :minimal (getf (getf res :metadata) :session-profile))
+                                 (search "Profile:         minimal" txt)
+                                 comp-call
+                                 (equal '("/opt/generix/generix-desktop" "--minimal") (getf comp-call :cmd)))))))
+
+               ;; Greeter interactive session cycling (/s) and direct selection (/session <id>)
+               (let* ((mb (make-instance 'mock-wait-greeter-backend :profiles pinfo))
+                      (in (make-string-input-stream
+                           (format nil "/s~%/session bogus~%/session rescue~%/s~%/s~%lilac~%ok~%")))
+                      (out (make-string-output-stream)))
+                 (multiple-value-bind (sess status)
+                     (run-greeter-session mb :input in :output out :seat "seat0" :vt 1 :once-p t)
+                   (let ((txt (get-output-stream-string out)))
+                     ;; Started :generix -> /s => :minimal -> /session bogus (error) -> /session rescue => :rescue
+                     ;; -> /s => :generix -> /s => :minimal -> login!
+                     (check "run-greeter-session displays active profile, cycles via /s, selects via /session <id>, and logs into chosen profile"
+                            (and sess
+                                 (eq :ok status)
+                                 (eq :minimal (mock-wg-last-profile mb))
+                                 (eq :minimal (getf (os-session-metadata sess) :session-profile))
+                                 (search "Session: Generix Desktop [generix]" txt)
+                                 (search "Unknown session \"bogus\"" txt)
+                                 (search "Session: Rescue Shell [rescue]" txt)
+                                 (search "Session: Generix Minimal (cadrlet) [minimal]" txt))))))))
+        (setf (hostd-server-running-p srv) nil)
+        (when thr (ignore-errors (sb-thread:join-thread thr)))
+        (ignore-errors (stop-hostd-server srv))))))
+
 ;;; ---------------------------------------------------------------------------
 ;;; Runner
 ;;; ---------------------------------------------------------------------------
@@ -744,7 +1029,8 @@ sys.exit(1)
            (test-session-config-and-passwd tmpdir)
            (test-provider-autologin-and-reaping tmpdir)
            (test-end-to-end-session-stack tmpdir)
-           (test-vt1-greeter-loop-and-generations tmpdir))
+           (test-vt1-greeter-loop-and-generations tmpdir)
+           (test-multi-session-profiles tmpdir))
       (rm-rf tmpdir)))
   (format t "~&Session manager results: ~D passed, ~D failed.~%" *pass* *fail*)
   (sb-ext:exit :code (if (zerop *fail*) 0 1)))

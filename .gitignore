@@ -24,6 +24,8 @@ image/desktop/mkosi.extra/usr/local/bin/lilac-splash
 image/desktop/mkosi.extra/usr/local/bin/lilac-install
 image/desktop/mkosi.extra/usr/local/bin/glish
 image/desktop/mkosi.extra/usr/local/lib/libglish_spawn.so
+image/desktop/mkosi.extra/usr/local/bin/cadrlet
+image/desktop/mkosi.extra/usr/local/lib/cadrlet/
 image/desktop/mkosi.extra/usr/local/bin/poweroff
 image/desktop/mkosi.extra/usr/local/bin/reboot
 image/desktop/mkosi.extra/usr/local/bin/halt
@@ -45,6 +47,8 @@ image/hardware/mkosi.extra/usr/local/bin/lilac-sync-kernel
 image/hardware/mkosi.extra/usr/local/bin/lilac-pre-upgrade-snapshot
 image/hardware/mkosi.extra/usr/local/bin/glish
 image/hardware/mkosi.extra/usr/local/lib/libglish_spawn.so
+image/hardware/mkosi.extra/usr/local/bin/cadrlet
+image/hardware/mkosi.extra/usr/local/lib/cadrlet/
 image/hardware/mkosi.extra/usr/local/bin/side2d
 image/hardware/mkosi.extra/usr/local/bin/side2
 image/hardware/mkosi.extra/usr/local/bin/side2ctl

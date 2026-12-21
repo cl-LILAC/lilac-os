@@ -52,6 +52,7 @@
    #:revoke-os-auth
    #:exec-os-privileged
    #:list-os-sessions
+   #:list-os-session-profiles
    #:get-os-session
    #:login-os-session
    #:logout-os-session
@@ -340,6 +341,7 @@
    #:session-error-message
    #:session-provider
    #:provider-list-sessions
+   #:provider-list-session-profiles
    #:provider-get-session
    #:provider-login-session
    #:provider-logout-session

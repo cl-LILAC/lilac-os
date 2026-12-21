@@ -177,12 +177,14 @@
   (format stream "      --version         Show version information and exit~%")
   (format stream "      --repl-port PORT  TCP port for live REPL server (default: 4005)~%")
   (format stream "      --worker          Serve framed sandbox requests on stdin/stdout~%")
-  (format stream "      --no-terminal     Do not auto-spawn an initial terminal window~%")
+  (format stream "      --minimal         Run thin Wayland WM mode with cadrlet as primary cockpit~%")
+  (format stream "      --no-terminal     Do not auto-spawn an initial terminal/cadrlet window~%")
   (finish-output stream))
 
 (defun %parse-generix-desktop-args (argv)
   (let ((repl-port 4005)
         (spawn-terminal-p t)
+        (minimal-p nil)
         (tail argv))
     (loop while tail do
       (let ((arg (pop tail)))
@@ -195,6 +197,8 @@
                    (lisp-implementation-version))
            (finish-output *standard-output*)
            (sb-ext:exit :code 0))
+          ((string= arg "--minimal")
+           (setf minimal-p t))
           ((string= arg "--no-terminal")
            (setf spawn-terminal-p nil))
           ((string= arg "--repl-port")
@@ -210,7 +214,7 @@
           (t
            (format *error-output* "generix-desktop: unknown option ~S (try --help)~%" arg)
            (sb-ext:exit :code 2)))))
-    (values repl-port spawn-terminal-p)))
+    (values repl-port spawn-terminal-p minimal-p)))
 
 (defun lilac-generix-desktop-main ()
   "Standalone toplevel entrypoint for the pre-dumped Generix + cl-lblm desktop image."
@@ -227,7 +231,7 @@
         (format *error-output* "generix-desktop --worker: ~A~%" c)
         (finish-output *error-output*)
         (sb-ext:exit :code 1))))
-  (multiple-value-bind (repl-port spawn-terminal-p)
+  (multiple-value-bind (repl-port spawn-terminal-p minimal-p)
       (%parse-generix-desktop-args (rest sb-ext:*posix-argv*))
     (handler-case
         (progn
@@ -236,7 +240,9 @@
           (let ((run-fn (find-symbol "RUN-STANDALONE-SESSION" :generix.session)))
             (unless (and run-fn (fboundp run-fn))
               (error "GENERIX.SESSION:RUN-STANDALONE-SESSION is not defined"))
-            (funcall run-fn :repl-port repl-port :spawn-terminal-p spawn-terminal-p))
+            (funcall run-fn :repl-port repl-port
+                            :spawn-terminal-p spawn-terminal-p
+                            :minimal-p minimal-p))
           (sb-ext:exit :code 0))
       (error (c)
         (format *error-output* "~%generix standalone fatal error: ~A~%" c)
