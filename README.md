@@ -50,6 +50,10 @@ Arch gives fast access to current kernels, `linux-firmware`, Mesa/Vulkan, `wlroo
 
 ## Building & Testing
 
+The integration suite launches a private supervisor. Keep a lilac-init checkout
+beside this repository or pass `LILAC_INIT=/path/to/lilac-init` to Make.
+The test target builds the helper in that checkout if it is missing.
+
 ```bash
 make test               # Run Lisp OS-protocol, live linux-host wrapper, and guest-app tests
 make check-image-tools  # Check whether mkosi, qemu-system-x86_64, and OVMF are installed

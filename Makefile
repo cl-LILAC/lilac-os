@@ -32,6 +32,7 @@ INITRD_IMG   := build/lilac-initrd.cpio.zst
 .PHONY: test test-replica test-world-runtime build-auth build-logd build-hostd build-ctl build-install build-builder build-glish build-generix-core build-bins build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial smoke-qemu-install stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop stage-hardware image-hardware image-hardware-fresh qemu-hardware smoke-qemu-hardware image boot-qemu clean
 
 test: build-auth
+	@test -x "$(LILAC_INIT)/build/cl-init" || $(MAKE) -C "$(LILAC_INIT)" all
 	$(MAKE) test-splash
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --load tests/run-tests.lisp
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-power-audio.lisp
