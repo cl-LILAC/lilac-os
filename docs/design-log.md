@@ -176,13 +176,18 @@ healthy core services promotes the host. Then hostd can schedule the approved
 personal desktop trial. The two ledgers have separate rollback boundaries.
 See [Host releases](host-releases.md) for publication, migration and recovery.
 
-On 2026-12-19 we chose a [two-boot bridge to v2](host-releases.md#future-migration-from-v1-to-v2).
+On 2026-12-19 we chose a [two-boot bridge to v2](host-releases.md#migration-from-v1-to-v2).
 Keep the 14-file v1 bootstrap and ship a dual-format receiver in a normal
 v1 release first. After it boots and confirms, a second approved release
-can expand ownership by explicit relative path. The goal is coverage of
-the whole cl-LILAC OS project, including glish with its spawn library and
-eventually cl-init with lilac-spawn. Retain a working rollback pair at
-each step and keep local overrides and registry trust machine-specific.
+can expand ownership by explicit relative path. On 2026-12-21 the bridge
+and `:format 2` payload/receiver implementation shipped and was verified
+through the full two-boot migration on both `x86_64` and `aarch64`
+hardware (`host-016` v1 bridge → `host-017` v2 with matched
+`/usr/local/bin/glish` + `/usr/local/lib/libglish_spawn.so`). The same
+allowlisted optional-group mechanism can cover `/usr/local/bin/cl-init`
+and `/usr/local/libexec/lilac-spawn` once PID 1 handoff and fallback are
+rehearsed together. Retain a working rollback pair at each step and keep
+local overrides and registry trust machine-specific.
 
 ## Active Proposals & Open Design Topics
 

@@ -57,21 +57,24 @@ ID and digest before approving.
 
 ### Stock conflicts
 
-The payload owns `lilac-hostd`, `lilac-ctl`, `lilac-build`, `lilac-install`,
+The core payload owns `lilac-hostd`, `lilac-ctl`, `lilac-build`, `lilac-install`,
 `lilac-logd`, `lilac-splash`, the two authentication helpers, the pre-upgrade
-and kernel-sync scripts and their hook definitions, `services.lisp` and
-`policy.sexp`. The receiver controls the paths and modes. No hook runs during
-staging. Package transactions, PID 1, kernel, firmware and EFI are separate.
+and kernel-sync scripts and their hook definitions (on `x86_64`), `services.lisp`
+and `policy.sexp`. Format 2 payloads can also include authorized all-or-nothing
+optional pairs such as `/usr/local/bin/glish` + `/usr/local/lib/libglish_spawn.so`.
+The receiver controls the paths and modes. No hook runs during staging. Package
+transactions, PID 1, kernel, firmware and EFI are separate.
 
 Hostd compares each owned file with the installed baseline, including before
 writing the new snapshot. An edit blocks the update. Epoch lists all
 conflicting paths first, then shares a 3,072-character preview across them.
 A minus marks stock text and a plus marks local text. Compare the full
-files with `/usr/local/share/lilac/stock/`. Binary changes show hashes.
-Preserve local changes before restoring the original. Move local services
-to `/etc/lilac/services.d/`. A custom stock policy requires explicit
-reconciliation. Registry pins, PAM configuration, local service
-definitions, home and desktop forks stay on the machine.
+files with `/usr/local/share/lilac/stock/` (flat basenames on v1 roots, or
+`/usr/local/share/lilac/stock/files/<relpath>` on v2 roots). Binary changes
+show hashes. Preserve local changes before restoring the original. Move local
+services to `/etc/lilac/services.d/`. A custom stock policy requires explicit
+reconciliation. Registry pins, PAM configuration, local service definitions,
+home and desktop forks stay on the machine.
 
 ## Migration from v1 to v2
 
