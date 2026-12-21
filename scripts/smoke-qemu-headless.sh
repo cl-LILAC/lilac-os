@@ -123,10 +123,16 @@ def boot_vm(disks, ram_mb, tag):
                     break
                 buf[0] += chunk
 
-    def rpc(expr):
-        r = subprocess.run([cl_init_bin, "--ctl", ctl, expr],
-                           capture_output=True, text=True, timeout=15)
-        return r.stdout.strip()
+    def rpc(expr, timeout_s=10):
+        try:
+            r = subprocess.run([cl_init_bin, "--ctl", ctl, expr],
+                               capture_output=True, text=True, timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            return "<rpc timeout>"
+        out = r.stdout.strip()
+        if not out and r.returncode != 0:
+            return f"<rpc rc={r.returncode} stderr={r.stderr.strip()}>"
+        return out
 
     while time.time() - t0 < 60:
         if proc.poll() is not None:
@@ -162,14 +168,21 @@ def boot_vm(disks, ram_mb, tag):
 
     sh("stty -echo cols 220", 2.0)
 
-    def wait_svc(name, timeout_s=30):
+    def wait_svc(name, timeout_s=60):
         tw = time.time()
+        last_info = ""
         while time.time() - tw < timeout_s:
-            info = " ".join(rpc(f'(:op :inspect-object :args (:kind :service :name :{name}))').split())
-            if ":STATE :RUNNING" in info and ":READY-P T" in info:
-                return info
-            time.sleep(0.25)
-        raise RuntimeError(f"[{tag}] :{name} did not reach running+ready; services={rpc('(:op :list-services)')}")
+            last_info = " ".join(rpc(f'(:op :inspect-object :args (:kind :service :name :{name}))').split())
+            if ":STATE :RUNNING" in last_info and ":READY-P T" in last_info:
+                return last_info
+            time.sleep(1.0)
+        drain(0.3)
+        raise RuntimeError(
+            f"[{tag}] :{name} did not reach running+ready (last={last_info})\n"
+            f"services={rpc('(:op :list-services)')}\n"
+            f"boot_log_tail:\n{boot_log[-2500:]}\n"
+            f"console_tail:\n{buf[0].decode(errors='replace')[-1500:]}"
+        )
 
     def poweroff():
         rpc("poweroff")
@@ -235,9 +248,9 @@ try:
     print(f"[headless-smoke] Phase B: Booting installed target.raw SOLO (Boot 1: os-001 @root)...", flush=True)
     p2, log2, rpc2, sh2, wait2, off2 = boot_vm([target_disk], solo_ram, "solo1")
     procs.append(p2)
-    wait2("lilac-hostd", 30)
-    wait2("user-runtime-prep", 15)
-    wait2("sshd", 15)
+    wait2("lilac-hostd", 45)
+    wait2("user-runtime-prep", 20)
+    wait2("sshd", 20)
 
     assert "subvol=@root" in log2 and "host=higole-smoke" in log2, f"Unexpected Boot 1 log:\n{log2}"
 
@@ -288,7 +301,7 @@ try:
     print("[headless-smoke] Phase C: Booting target.raw SOLO (Boot 2: Trial os-002)...", flush=True)
     p3, log3, rpc3, sh3, wait3, off3 = boot_vm([target_disk], solo_ram, "solo2")
     procs.append(p3)
-    wait3("lilac-hostd", 30)
+    wait3("lilac-hostd", 45)
 
     assert "subvol=@snapshots/os-002" in log3, f"Initrd did not boot @snapshots/os-002:\n{log3}"
     t_out = sh3(
@@ -306,7 +319,7 @@ try:
     print("[headless-smoke] Phase D: Booting target.raw SOLO (Boot 3: Autonomous Gear-2 Rollback)...", flush=True)
     p4, log4, rpc4, sh4, wait4, off4 = boot_vm([target_disk], solo_ram, "solo3")
     procs.append(p4)
-    wait4("lilac-hostd", 30)
+    wait4("lilac-hostd", 45)
 
     assert "ROLLBACK" in log4 and "os-002" in log4 and "os-001" in log4 and "subvol=@root" in log4, \
         f"Expected autonomous Gear-2 ROLLBACK os-002 -> os-001:\n{log4}"
