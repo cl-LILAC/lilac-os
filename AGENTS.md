@@ -19,12 +19,13 @@ Whenever you add, modify, refactor, or remove user-visible behavior, apps, comma
 
 Use `make drift-os` in `../generix-handbook` to catch affected chapters under `pages/system/`.
 
-## Post-Merge Herbarium Host / Generation Package (Required)
+## Post-Merge Herbarium Release Train (Required)
 
 Whenever you add, modify, refactor, or remove host tools or OS payload components (`lilac-hostd`, `lilac-ctl`, `lilac-build`, `lilac-install`, `lilac-logd`, `lilac-splash`, auth helpers, kernel-sync/pre-upgrade hooks, `services.lisp`, `policy.sexp`, or release/packaging runtime):
 
 1. Ensure unit tests, QEMU smoke tests (`make smoke-qemu-host` / relevant targets), and Handbook drift checks pass before merging to `main`.
-2. After merging cleanly to `main`, **automatically prepare** the next Herbarium host/generation release workspace using `scripts/lilac-release`:
+2. **Feature agents do NOT spawn competing `scripts/lilac-release` builds per PR.** After merging cleanly to `main`, stage your commit into Herbarium's open release accumulator batch via **`herbarium_train_stage`** (`slot: "host"` and/or `"desktop"`, `repo: "lilac-os"`, `commit`, `summary`, `handbook_commit`, `requires_host_p: true`).
+3. **One serialized Release Builder claims and cuts the accumulated batch** via **`herbarium_train_claim`** (which locks the slot and mints the authoritative next `host-NNN` / `gen-NNN`), then prepares the release workspace using `scripts/lilac-release`:
    - `init` (pin clean commits for `lilac-os`, `generix`, `cl-side2`, `generix-handbook`, and `side2d`)
    - `build` (`x86_64` and `aarch64`)
    - `audit` (`--arch all`)
@@ -32,4 +33,5 @@ Whenever you add, modify, refactor, or remove host tools or OS payload component
    - VM rehearsal (`make smoke-qemu-host` / `rehearse-arm64`)
    - `fixture` (offline round-trip)
    - `preflight` (read-only registry check)
-3. **Stop before publishing** and ask the operator for explicit confirmation before running `scripts/lilac-release publish ... --confirm-publish`. Always preserve existing channel defaults (`--no-latest`) and never touch physical target machines unasked.
+   - mark ready via **`herbarium_train_ready`** (protecting candidate artifacts from GC)
+4. **Stop before publishing** and ask the operator for explicit confirmation before running `scripts/lilac-release publish ... --confirm-publish` and `herbarium_train_complete`. Always preserve existing channel defaults (`--no-latest`) and never touch physical target machines unasked.
