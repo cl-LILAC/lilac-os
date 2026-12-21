@@ -65,6 +65,13 @@ user() {
         XDG_RUNTIME_DIR=/run/user/1000 TMPDIR="$home/.world-test/tmp" "$@"
 }
 world() { user lilac-ctl world "$@"; }
+world_selection_is() {
+    # Human status occupies several lines and can also list package overlays.
+    local state trial=NIL
+    if [[ -n ${4:-} ]]; then trial="\"$4\""; fi
+    state=$(world status --sexp) || return 1
+    [[ $state == *":RUNNING \"$1\" "*":SLOT :DESKTOP :ACTIVE \"$2\" :KNOWN-GOOD \"$3\" :TRIAL $trial "* ]]
+}
 hostd() {
     cat >/run/lilac/vm-session.sexp <<EOF
 (:version 1 :mode :$1 :seat "seat0" :vt 1 :autologin-user "lilac"
@@ -88,16 +95,15 @@ stop_hostd() {
     wait "$daemon"
 }
 await_known_good() {
-    local status
     for i in {1..65}; do
-        status=$(world status)
-        if [[ $status == "Running $1  Next login $1  Known good $1  Trial -"* ]]; then
-            echo "PASS stable desktop after fresh login: $status"
+        if world_selection_is "$1" "$1" "$1"; then
+            echo "PASS stable desktop after fresh login: $1"
             return 0
         fi
         sleep .5
     done
-    echo "Expected running and confirmed $1, got $status"
+    echo "Expected running and confirmed $1. Current desktop state follows."
+    world status --sexp || true
     lilac-ctl session list || true
     if [[ -d /run/user/1000 ]]; then tail -25 /run/user/1000/*.log || true; fi
     return 1

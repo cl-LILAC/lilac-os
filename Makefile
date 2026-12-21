@@ -46,6 +46,7 @@ test: build-auth
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-world-client.lisp
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-epoch.lisp
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-host-release.lisp
+	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-local-swap.lisp
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-release.lisp
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --eval '(require :asdf)' --eval '(asdf:load-asd (truename "cl-lblm.asd"))' --eval '(asdf:load-system "cl-lblm")' --load tests/test-packages.lisp
 	@if command -v age >/dev/null && command -v age-keygen >/dev/null || [ -n "$(LILAC_TEST_AGE_DIR)" ]; then \

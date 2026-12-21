@@ -2,6 +2,31 @@
 # Exercise the installed client, daemon, registry, VT12 and Btrfs boot ledger.
 grep -qw lilac.world_smoke=1 /proc/cmdline && [[ $(cat /sys/block/vdc/serial) == world-exchange ]] || exit 2
 os_state=/var/lib/lilac/os-generations/state.sexp
+swap_dir=/var/lib/lilac/local-swap
+swap_active() {
+    awk -v path="$swap_dir/swapfile" '$1 == path && $2 == "file" { found=1 } END { exit !found }' /proc/swaps
+}
+enable_after_stage() {
+    # The boot clone already exists. A drop-in added now cannot be in it.
+    [[ ! -e $swap_dir ]]
+    lilac-ctl swap activate
+    btrfs subvolume create "$swap_dir"
+    chmod 700 "$swap_dir"
+    printf 'unformatted' >"$swap_dir/swapfile"
+    chmod 600 "$swap_dir/swapfile"
+    if lilac-ctl swap enable; then exit 24; fi
+    [[ ! -e $swap_dir/boot-enabled && $(cat "$swap_dir/swapfile") == unformatted ]]
+    rm "$swap_dir/swapfile"
+    btrfs filesystem mkswapfile --size 64M "$swap_dir/swapfile"
+    lilac-ctl swap activate
+    if swap_active || user lilac-ctl swap enable; then exit 25; fi
+    lilac-ctl swap enable
+    swap_active
+    lilac-ctl swap enable
+    [[ -f $swap_dir/boot-enabled ]]
+    echo "PASS opted into existing swap only after host staging"
+}
+
 host_stage() {
     local d=/tmp/host-smoke hash
     tar --zstd -xf "$fixtures/host.tar.zst" -C /tmp
@@ -51,6 +76,7 @@ host_stage() {
     grep -q 'old stock' /usr/local/bin/lilac-pre-upgrade-snapshot
     await_known_good gen-001
     stop_hostd
+    enable_after_stage
     echo 'PASS paired release scheduled without changing running host or login'
 }
 
@@ -59,6 +85,10 @@ host_boot() {
     root=$(findmnt -no FSROOT -M /)
     if [[ $1 == host-fallback ]]; then
         [[ $root == /@snapshots/os-001 || $root == /@root ]]
+        lilac-ctl swap activate
+        [[ -f $swap_dir/swapfile && ! -e $swap_dir/boot-enabled ]]
+        if swap_active; then exit 26; fi
+        echo 'PASS disabled swap stays off on fallback, file preserved'
         grep -iq ':trial nil' "$os_state"
         grep -iq ':boot-trial-exhausted' "$os_state"
         hostd autologin
@@ -78,6 +108,10 @@ host_boot() {
     fi
     grep -iq ':trial-boot-attempts 1' "$os_state"
     if [[ $1 == host-abandon ]]; then
+        lilac-ctl swap activate
+        lilac-ctl swap disable
+        swap_active
+        echo 'PASS disabling boot activation keeps live swap online'
         hostd autologin
         await_known_good gen-001
         sleep 22
@@ -92,12 +126,15 @@ host_boot() {
         /etc/lilac/services.lisp >/run/core.lisp
     cl-init --serve --manifest /run/core.lisp --socket /run/cl-init/control.sock >/run/world-hostd.log 2>&1 &
     for i in {1..70}; do
-        if [[ -S /run/lilac/hostd.sock ]] && world status 2>/dev/null | grep -q 'Running gen-001  Next login gen-010  Known good gen-001  Trial gen-010'; then break; fi
+        if [[ -S /run/lilac/hostd.sock ]] && world_selection_is gen-001 gen-010 gen-001 gen-010; then break; fi
         sleep 1
     done
     world status
     grep -iq ':known-good "os-host-smoke"' "$os_state"
-    world status | grep 'Running gen-001  Next login gen-010  Known good gen-001  Trial gen-010'
+    world_selection_is gen-001 gen-010 gen-001 gen-010
+    swap_active
+    lilac-ctl swap status --sexp | grep -F '(:ACTIVE T :ENABLED T)'
+    echo 'PASS cl-init activated swap enabled after the boot clone was staged'
     echo 'PASS offline host auto-confirmed before scheduling the account trial'
     owner=$(world inventory --sexp)
     other=$(lilac-ctl world inventory --sexp)

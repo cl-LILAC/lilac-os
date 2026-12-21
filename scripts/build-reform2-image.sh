@@ -258,6 +258,14 @@ cat > "$ROOTFS/etc/lilac/services.lisp" << 'EOF'
  :autostart t
  :description "Mounts /etc/fstab LABEL= Btrfs subvolumes (@home, @var-log, @var-lib-lilac) and /boot via libblkid")
 
+(:name :lilac-local-swap
+ :command ("/usr/local/bin/lilac-ctl" "swap" "activate")
+ :dependencies (:mount-local)
+ :readiness :immediate
+ :restart-policy :never
+ :autostart t
+ :description "Activate explicitly enabled swap on the shared LILAC volume")
+
 (:name :lilac-logd
  :command ("/usr/local/bin/lilac-logd" "--serve" "--socket" "/run/lilac/logd.sock" "--store-dir" "/var/log/lilac")
  :dependencies (:mount-local)

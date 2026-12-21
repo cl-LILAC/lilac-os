@@ -76,6 +76,42 @@ services to `/etc/lilac/services.d/`. A custom stock policy requires explicit
 reconciliation. Registry pins, PAM configuration, local service definitions,
 home and desktop forks stay on the machine.
 
+### Swap across boot targets
+
+Epoch snapshots the running root **at staging time**. A service added to
+`/etc/lilac/services.d/` after approval lives on the outgoing root. Booting
+the pending clone or restoring an older snapshot can leave that service
+behind. Keep the decision to use an existing swap file on the shared
+volume when it should follow the machine across supported roots.
+
+On hardware hosts with the `lilac-local-swap` service, an administrator can
+opt in to one pre-provisioned Btrfs swap file. Check the mount, the local
+storage policy and the contents of `/proc/swaps` first. Paging can put
+sensitive data on disk. The tool supplies no encryption or resume setup.
+
+* Use a dedicated root-owned Btrfs subvolume
+  `/var/lib/lilac/local-swap` (0700) under the installed generation volume.
+  Its `swapfile` must be a root-owned, single-link regular file (0600)
+  already prepared for swap. There is no size or drive-type default.
+* Run `doas lilac-ctl swap status` to compare current use with the boot
+  setting. `doas lilac-ctl swap enable` asks the kernel to activate the file
+  if needed. Only then does it record `boot-enabled` alongside it. The
+  installer and the boot service never create or format a swap area.
+* If migrating an existing service, verify both fields with `status` before
+  retiring the old local drop-in on **this** root. Other snapshots retain
+  their own local definitions. Avoid two independent services for one file.
+* At boot, `lilac-ctl swap activate` honors only the shared opt-in. It
+  exits after one attempt. A stopped service can mean success. Check
+  `/proc/swaps` after reboot. Additional swap areas, zram and zswap settings
+  are independent. Hosts predating this service still need their own setup.
+* `doas lilac-ctl swap disable` removes only the opt-in. It leaves the
+  running kernel and file alone. Reboot when convenient and check for any
+  other activation mechanism before considering storage maintenance.
+
+These are local administrator operations. No service socket, alternate
+path, remote request or editable command is involved. The optional service
+has no dependents and does not participate in host trial confirmation.
+
 ## Migration from v1 to v2
 
 The original v1 hardware profile is fixed at 14 destinations on `x86_64` (10

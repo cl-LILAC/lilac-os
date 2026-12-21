@@ -43,6 +43,7 @@
      (:file "replica")
      (:file "unit-import")
      (:file "world-client")
+     (:file "local-swap")
      (:file "ctl")
      (:file "world-commands")
      (:file "pkg-commands")

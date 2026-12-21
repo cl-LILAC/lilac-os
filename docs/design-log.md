@@ -204,6 +204,17 @@ Keep Reform battery access behind Linux power_supply. The ARM64 image
 needs the LPC module, which remains board support outside the host
 bundle. See [sleep and resume](hostd-protocol.md#sleep-and-resume).
 
+### ADR-017 — Local paging across host updates
+
+On 2026-12-21 we separated the [local swap choice](host-releases.md#swap-across-boot-targets)
+from the OS clone. A host trial can already be staged when swap is enabled.
+The signed service runs once after the generation volume mounts. A root-only
+marker on the dedicated swap subvolume controls activation of one existing
+file. This keeps provisioning local, preserves snapshot isolation for other
+services and avoids loading executable drop-ins from shared storage.
+This file is for paging only. Resume still requires the dedicated partition
+described in ADR-016.
+
 ## Active Proposals & Open Design Topics
 
 - **Installation Wizard:** Disk partitioning, `btrfs` subvolume layout (`@root`, `@home`, `@var-log`, `@lilac-generations`), ESP setup, user creation, initial hardware/GPU profile, and network bootstrap. (Come back once `btrfs` image boot + `lilac-hostd` + networking are proven in QEMU.)

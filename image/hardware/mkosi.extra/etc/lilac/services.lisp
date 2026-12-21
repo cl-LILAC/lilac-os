@@ -2,6 +2,14 @@
 ;; Login requires: udevd -> udev-trigger -> (dbus -> iwd, chronyd, lilac-hostd, seatd) -> VT1 :greeter + VT2 rescue
 ;; Read by lilac-init with *read-eval* strictly NIL.
 
+(:name :lilac-local-swap
+ :command ("/usr/local/bin/lilac-ctl" "swap" "activate")
+ :dependencies ()
+ :readiness :immediate
+ :restart-policy :never
+ :autostart t
+ :description "Activate explicitly enabled swap on the shared LILAC volume")
+
 (:name :lilac-logd
  :command ("/usr/local/bin/lilac-logd" "--serve" "--socket" "/run/lilac/logd.sock" "--store-dir" "/var/log/lilac")
  :dependencies ()

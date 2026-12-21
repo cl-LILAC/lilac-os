@@ -11,6 +11,14 @@
  :autostart t
  :description "Mount and check the Reform data subvolumes")
 
+(:name :lilac-local-swap
+ :command ("/usr/local/bin/lilac-ctl" "swap" "activate")
+ :dependencies (:mount-local)
+ :readiness :immediate
+ :restart-policy :never
+ :autostart t
+ :description "Activate explicitly enabled swap on the shared LILAC volume")
+
 (:name :lilac-logd
  :command ("/usr/local/bin/lilac-logd" "--serve" "--socket" "/run/lilac/logd.sock" "--store-dir" "/var/log/lilac")
  :dependencies (:mount-local)

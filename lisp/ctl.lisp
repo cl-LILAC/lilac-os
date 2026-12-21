@@ -1339,6 +1339,15 @@
                          :dropin-dir-supplied dropin-dir-supplied
                          :reload reload)))))
 
+(defun %ctl-parse-swap (rest base argv)
+  (multiple-value-bind (args opts) (%ctl-extract-trailing-sexp rest base)
+    (let ((sub (and (= 1 (length args))
+                    (find (first args) '(:status :enable :disable :activate) :test #'string-equal))))
+      (if (and sub (not (getf opts :user-scope))
+               (not (intersection argv '("--hostd-sock" "--logd-sock" "--init-sock") :test #'equal)))
+          (append opts (list :command :swap :subcommand sub))
+          (%ctl-parse-error opts "Usage: swap status|enable|disable|activate (local administrator only)")))))
+
 (defun parse-ctl-args (argv)
   "Pure argument parser for lilac-ctl (ARGV excludes the program name).
 Returns a plist describing global socket/format options and the parsed command."
@@ -1420,6 +1429,7 @@ Returns a plist describing global socket/format options and the parsed command."
           (:pkg        (%ctl-parse-pkg tail base))
           (:gen        (%ctl-parse-gen tail base))
           (:os         (%ctl-parse-os tail base))
+          (:swap       (%ctl-parse-swap tail base argv))
           (:mounts     (%ctl-parse-no-arg-command :mounts tail base))
           (:net        (%ctl-parse-net tail base))
           (:providers  (%ctl-parse-no-arg-command :providers tail base))
@@ -1682,6 +1692,8 @@ Returns a plist describing global socket/format options and the parsed command."
   (format stream "  pkg install BUNDLE.tar.zst [--activate] | activate ID VER|base | rollback ID [VER|base]~%")
   (format stream "  pkg mark-unhealthy ID VER | remove ID VER [--force] | verify ID [VER] | fork ID [VER]~%")
   (format stream "  os list | create <id> | activate <id> | confirm | rollback [id] | delete <id> | prune [--keep N]~%")
+  (format stream "  swap status | enable | disable | activate (local administrator, existing file only)~%")
+  (format stream "    enable activates now and at boot. disable affects future boots only.~%")
   (format stream "  replica init NAME | trust CARD SHA256 | exchange UID | list (system administrator)~%")
   (format stream "  gen <list|activate|rollback|confirm|install|remote-list|pull|promote|gc> ... (deprecated: prefer 'world'; kept for system slots/admin)~%")
   (format stream "  mounts~%")
@@ -2716,6 +2728,12 @@ output to STREAM. Returns (values structured-result exit-code)."
                           (format stream "Pruned ~D OS snapshot(s): ~{~A~^, ~}~%"
                                   (length deleted) deleted)
                           (format stream "No OS snapshots pruned.~%"))))))))
+
+        (:swap
+         (let ((result (%local-swap sub)))
+           (emit result (lambda ()
+                          (format stream "Local swap is ~:[inactive~;active~] now, ~:[disabled~;enabled~] at boot.~%"
+                                  (getf result :active) (getf result :enabled))))))
 
         (:mounts
          (let ((mounts (list-os-mounts backend)))
