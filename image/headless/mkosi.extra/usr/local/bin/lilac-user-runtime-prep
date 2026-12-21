@@ -15,6 +15,14 @@ for arg in "$@"; do
     esac
 done
 
+IS_ROOT=0
+[ "$(id -u)" -eq 0 ] && IS_ROOT=1
+
+# Ensure root mount propagation is shared so rootless Podman mounts cleanly
+if [ "$IS_ROOT" -eq 1 ] && [ "$RUN_USER_BASE" = "/run/user" ]; then
+    mount --make-rshared / 2>/dev/null || true
+fi
+
 mkdir -p "$RUN_USER_BASE"
 chmod 0755 "$RUN_USER_BASE"
 
@@ -46,9 +54,7 @@ delegate_user_cgroup() {
 }
 
 if [ -r "$PASSWD_FILE" ]; then
-    IS_ROOT=0
-    [ "$(id -u)" -eq 0 ] && IS_ROOT=1
-    while IFS=: read -r uname _p uid gid _gecos _home _shell; do
+    while IFS=: read -r uname _p uid gid _gecos home _shell; do
         case "$uid" in
             ''|*[!0-9]*) continue ;;
         esac
@@ -60,6 +66,10 @@ if [ -r "$PASSWD_FILE" ]; then
             mkdir -p "$rdir"
             [ "$IS_ROOT" -eq 1 ] && chown "$uid:$gid" "$rdir"
             chmod 0700 "$rdir"
+            # Repair root-owned home directory when a live image was built rootless via mkosi
+            if [ "$IS_ROOT" -eq 1 ] && [ -d "$home" ] && [ "$home" != "/" ] && [ "$(stat -c %u "$home" 2>/dev/null || echo 0)" -eq 0 ]; then
+                chown -R "$uid:$gid" "$home" 2>/dev/null || true
+            fi
             delegate_user_cgroup "$uid" "$gid"
         fi
     done < "$PASSWD_FILE"
