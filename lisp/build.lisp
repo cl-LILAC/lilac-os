@@ -159,7 +159,8 @@ Returns (values exit-code stdout stderr)."
     "libgenerix_side2_grid.so"
     "libgenerix_gamepad.so"
     "libgenerix_gbc.so"
-    "libgenerix_microbench.so")
+    "libgenerix_microbench.so"
+    "libgenerix_relay.so")
   "Ordered list of Generix native shared libraries bundled into self-contained desktop generations.")
 
 (defun %parse-gen-number (id)
@@ -740,7 +741,7 @@ Returns a pure-data result plist suitable for CLI --sexp or Generix GUI callers.
              (%build-run "make" (list "-C" gdir "-j1"
                                       (format nil "CL_SIDE2_DIR=~A" (truename client))
                                       "SIDE2_REQUIRE_NATIVE=1" "wlroots" "shader" "font"
-                                      "pty" "term" "ts" "side2" "gamepad" "gbc" "microbench")
+                                      "pty" "term" "ts" "side2" "gamepad" "gbc" "microbench" "relay")
                          :env (sb-ext:posix-environ) :stage :compile-shims)
              (%emit-build-progress on-progress :compile-shims step total-steps :done
                                    "Compiled Generix C shims"))

@@ -44,12 +44,13 @@ REQUIRED_DESKTOP_ELFS = {
     "build/libhal_wlroots.so",
     "build/libgenerix_side2_grid.so",
     "build/libgenerix_microbench.so",
+    "build/libgenerix_relay.so",
     "lib/libsameboy.so",
 }
 ELF_MACHINES = {"x86_64": 62, "aarch64": 183}
 SHIM_TARGETS = [
     "wlroots", "shader", "font", "pty", "term",
-    "ts", "side2", "gamepad", "gbc", "microbench",
+    "ts", "side2", "gamepad", "gbc", "microbench", "relay",
 ]
 
 
@@ -434,7 +435,7 @@ def build_arm64(ws: Path, cfg: dict, args: argparse.Namespace) -> None:
         shutil.rmtree(arm_gen / "build", ignore_errors=True)
         shutil.rmtree(arm_los / "build", ignore_errors=True)
 
-    # Step 1: Cross-compile all 10 ARM64 Generix C shims under agent-heavy
+    # Step 1: Cross-compile all ARM64 Generix C shims under agent-heavy
     glisp_arm_make = f'GLISP_DIR="{arm_glisp}"' if has_glisp else ""
     shim_script = f"""
 set -euo pipefail
