@@ -2073,6 +2073,28 @@ WantedBy=multi-user.target
                          (= (getf (first r-aseq) :seq) 41)
                          (= (length r-since) 8)
                          (= (getf (first r-since) :timestamp) 1040))))
+           (let* ((visited 0)
+                  (matches (cl-lblm::%recent-matches
+                            store (lambda (entry)
+                                    (incf visited)
+                                    (eq :cl-init (getf entry :source)))
+                            2)))
+             (check "a short filtered tail stops at its second match and returns oldest first"
+                    (and (= visited 4)
+                         (equal '(45 47) (mapcar (lambda (e) (getf e :seq)) matches))
+                         (equal matches (query-log-store store :source :cl-init :limit 2)))))
+           (check "empty and zero-length tails avoid disk even when older entries exist"
+                  (and (null (query-log-store store :after-seq 48))
+                       (null (query-log-store store :limit 0))
+                       (zerop (cl-lblm::%log-store-disk-query-reads store))))
+           (check "a filtered tail crossing the ring boundary neither drops nor duplicates matches"
+                  (equal (loop for seq from 30 to 48 by 2 collect seq)
+                         (mapcar (lambda (e) (getf e :seq))
+                                 (query-log-store store :source :app :limit 10))))
+           (check "unbounded queries retain every match across disk and the wrapped ring"
+                  (equal (loop for seq from 1 to 47 by 2 collect seq)
+                         (mapcar (lambda (e) (getf e :seq))
+                                 (query-log-store store :source :cl-init :limit nil))))
            ;; Disk fallback when genuinely needed (larger than hot ring or older match on disk)
            (let ((r-wide (query-log-store store :limit 25))
                  (r-err  (query-log-store store :min-level :error :limit 5))

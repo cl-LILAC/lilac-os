@@ -314,16 +314,26 @@ Ignores blank, corrupt, or truncated lines without retaining the full file in RA
       (%map-segment-entries (cdr pair) (lambda (e) (push e acc))))
     (nreverse acc)))
 
-(defun %ring-entries (store)
+(defun %recent-matches (store pred limit)
+  "Walk backwards from the newest entry. PUSH restores chronological order."
   (let* ((buf (%log-store-recent-buffer store))
          (cap (length buf))
-         (cnt (%log-store-recent-count store))
-         (start (mod (- (%log-store-recent-head store) cnt) cap))
-         (acc '()))
-    (dotimes (i cnt)
-      (let ((e (aref buf (mod (+ start i) cap))))
-        (when e (push e acc))))
-    (nreverse acc)))
+         (head (%log-store-recent-head store))
+         (matches nil)
+         (found 0))
+    (loop for offset from 1 to (%log-store-recent-count store)
+          for entry = (aref buf (mod (- head offset) cap))
+          when (funcall pred entry)
+            do (push entry matches)
+               (incf found)
+               (when (and limit (>= found limit)) (return)))
+    matches))
+
+(defun %oldest-recent-entry (store)
+  (let ((count (%log-store-recent-count store))
+        (buf (%log-store-recent-buffer store)))
+    (when (plusp count)
+      (aref buf (mod (- (%log-store-recent-head store) count) (length buf))))))
 
 (defun query-log-store (store &key (limit 100) source min-level subsystem
                                 since until contains data-key data-value after-seq)
@@ -342,11 +352,10 @@ retains only matching entries up to LIMIT."
                                     :data-key data-key
                                     :data-value data-value
                                     :after-seq after-seq))
-         (ring (%ring-entries store))
-         (ring-matched (remove-if-not pred ring))
+         (ring-matched (%recent-matches store pred limit))
          (ring-len (length ring-matched))
          (has-older-on-disk (> (log-store-total-entries store) (%log-store-recent-count store)))
-         (oldest-ring (first ring))
+         (oldest-ring (%oldest-recent-entry store))
          (oldest-seq (and oldest-ring (getf oldest-ring :seq)))
          (oldest-ts (and oldest-ring (getf oldest-ring :timestamp))))
     ;; Fast path: hot ring is complete for this query — zero disk I/O.
@@ -354,10 +363,7 @@ retains only matching entries up to LIMIT."
               (and limit (>= ring-len limit))
               (and (integerp after-seq) (integerp oldest-seq) (>= after-seq (1- oldest-seq)))
               (and (integerp since) (integerp oldest-ts) (> since oldest-ts)))
-      (return-from query-log-store
-        (if (and limit (> ring-len limit))
-            (nthcdr (- ring-len limit) ring-matched)
-            ring-matched)))
+      (return-from query-log-store ring-matched))
     ;; Slow path: stream older disk segments newest-to-oldest, stopping once LIMIT is filled.
     (incf (%log-store-disk-query-reads store))
     (let ((remaining (when limit (- limit ring-len)))
