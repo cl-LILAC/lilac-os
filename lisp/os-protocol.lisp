@@ -238,16 +238,20 @@ Returns a plist (:EXIT-CODE int :STDOUT string :STDERR string).")
   (:documentation "Return list of active OS-SESSION objects.")
   (:method ((backend os-backend)) nil))
 
+(defgeneric list-os-session-profiles (backend)
+  (:documentation "Return plist (:DEFAULT keyword-or-nil :PROFILES list) describing configured login session profiles, or NIL.")
+  (:method ((backend os-backend)) nil))
+
 (defgeneric get-os-session (backend id)
   (:documentation "Return the OS-SESSION object for ID, or NIL if not found.")
   (:method ((backend os-backend) id)
     (declare (ignore id))
     nil))
 
-(defgeneric login-os-session (backend username password &key seat vt command)
+(defgeneric login-os-session (backend username password &key seat vt command profile)
   (:documentation "Authenticate USERNAME with PASSWORD and open a login session, returning OS-SESSION.")
-  (:method ((backend os-backend) username password &key seat vt command)
-    (declare (ignore username password seat vt command))
+  (:method ((backend os-backend) username password &key seat vt command profile)
+    (declare (ignore username password seat vt command profile))
     (%unsupported backend :session-login)))
 
 (defgeneric logout-os-session (backend id)
