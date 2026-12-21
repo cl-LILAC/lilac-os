@@ -184,6 +184,21 @@ the whole cl-LILAC OS project, including glish with its spawn library and
 eventually cl-init with lilac-spawn. Retain a working rollback pair at
 each step and keep local overrides and registry trust machine-specific.
 
+### ADR-016 — Hardware sleep requests and early restore
+
+Use one sleep authority in hostd. A separate supervised evdev process
+sends edges through the same policy and inhibitor path as other clients.
+Reusing the hostd binary preserves the fixed v1 payload. PID 1 rejects
+sleep requests because its shutdown path tears down services. Only its
+initramfs mode can restore a hibernation image safely before Btrfs mounts.
+Require a dedicated GPT swap partition, explicit opt-in, and a fresh
+boot handoff. Defer swap files until their physical mappings and
+snapshot exclusions can be verified throughout the boot lifecycle.
+
+Keep Reform battery access behind Linux power_supply. The ARM64 image
+needs the LPC module, which remains board support outside the host
+bundle. See [sleep and resume](hostd-protocol.md#sleep-and-resume).
+
 ## Active Proposals & Open Design Topics
 
 - **Installation Wizard:** Disk partitioning, `btrfs` subvolume layout (`@root`, `@home`, `@var-log`, `@lilac-generations`), ESP setup, user creation, initial hardware/GPU profile, and network bootstrap. (Come back once `btrfs` image boot + `lilac-hostd` + networking are proven in QEMU.)

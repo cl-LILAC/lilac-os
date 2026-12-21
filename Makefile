@@ -53,6 +53,7 @@ test: build-auth
 	else echo "SKIP private envelope tests (install age to run make test-replica)"; fi
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --load tests/test-generix-bridge.lisp
 	./tests/test-sync-kernel.sh
+	./tests/test-reform-lpc.sh
 	./tests/test-pre-upgrade-snapshot.sh
 	$(MAKE) test-z13-wifi
 

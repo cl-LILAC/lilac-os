@@ -909,7 +909,11 @@ Returns (values actual-peer policy-peer)."
            (let ((target (power-policy-action (%power-policy srv) event
                                               (os-power-ac-online-p (provider-power-status p))
                                               :idle-seconds seconds)))
-             (if (eq target :ignore) '(:ignored t) (%hostd-sleep srv p target nil)))))
+             (if (or (eq target :ignore)
+                     (and (eq event :lid-close) (typep p 'linux-power-provider)
+                          (%external-display-active-p p)))
+                 '(:ignored t)
+                 (%hostd-sleep srv p target nil)))))
         ((:power-suspend :power-suspend-force)
          (fields :state)
          (%hostd-sleep srv p (getf args :state :mem) (eq op :power-suspend-force)))))))
@@ -1637,6 +1641,7 @@ LILAC_NOTIFY_FD readiness."
     (loop while (< i n) do
       (let ((a (nth i argv)))
         (cond
+          ((string= a "--power-input")        (setf mode :power-input))
           ((string= a "--serve")              (setf mode :serve))
           ((string= a "--socket")             (when (< (1+ i) n) (incf i) (setf socket (nth i argv))))
           ((string= a "--sys-net-dir")        (when (< (1+ i) n) (incf i) (setf sys-net-dir (nth i argv))))
@@ -1681,10 +1686,12 @@ LILAC_NOTIFY_FD readiness."
          (mode (getf opts :mode)))
     (case mode
       (:help
-       (format t "Usage: lilac-hostd [--serve | --ctl SOCKET EXPR | --help]~%")
+       (format t "Usage: lilac-hostd [--serve | --power-input [--socket PATH] | --ctl SOCKET EXPR | --help]~%")
        (format t "  --serve [--socket PATH] [--no-auto-dhcp] [--resolv-conf PATH] [--network-config PATH] [--os-generations-dir PATH] [--sys-net-dir PATH] [--dhcp-timeout SECS]~%")
        (format t "  --ctl SOCKET (ping|providers|links|routes|dns|status|snapshots|power|audio|sessions|shutdown|'<sexp>')~%")
        (sb-ext:exit :code 0))
+      (:power-input
+       (%run-power-input (make-hostd-backend :socket-path (getf opts :socket))))
       (:ctl
        (handler-case
            (let* ((backend (make-hostd-backend :socket-path (getf opts :socket)))

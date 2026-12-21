@@ -282,6 +282,7 @@ or :sleep-failed event on return. A preparation error aborts sleep.")
                           :initform "/sys/class/backlight")
    (sys-power-dir         :initarg :sys-power-dir         :reader linux-power-sys-power-dir
                           :initform "/sys/power")
+   (system-root :initarg :system-root :reader %power-system-root :initform "")
    (sleep-sync :initarg :sleep-sync :reader %sleep-sync :initform #'sb-posix:sync)
    (sleep-writer :initarg :sleep-writer :reader %sleep-writer :initform #'%write-sleep-attribute)
    (last-wake :accessor %power-last-wake :initform nil)
@@ -304,6 +305,7 @@ or :sleep-failed event on return. A preparation error aborts sleep.")
     (&key (power-supply-dir "/sys/class/power_supply")
           (backlight-dir "/sys/class/backlight")
           (sys-power-dir "/sys/power")
+          (system-root "")
           (sleep-sync #'sb-posix:sync)
           (sleep-writer #'%write-sleep-attribute)
           (platform-profile-path "/sys/firmware/acpi/platform_profile")
@@ -314,6 +316,7 @@ or :sleep-failed event on return. A preparation error aborts sleep.")
   (check-type power-supply-dir string)
   (check-type backlight-dir string)
   (check-type sys-power-dir string)
+  (check-type system-root string)
   (check-type sleep-sync function)
   (check-type sleep-writer function)
   (check-type platform-profile-path string)
@@ -324,6 +327,7 @@ or :sleep-failed event on return. A preparation error aborts sleep.")
                  :power-supply-dir power-supply-dir
                  :backlight-dir backlight-dir
                  :sys-power-dir sys-power-dir
+                 :system-root system-root
                  :sleep-sync sleep-sync :sleep-writer sleep-writer
                  :platform-profile-path platform-profile-path
                  :cpufreq-dir cpufreq-dir
@@ -364,46 +368,54 @@ or :sleep-failed event on return. A preparation error aborts sleep.")
     ((string-equal raw "Not charging") :not-charging)
     (t :unknown)))
 
+(defun %counter-percent (now full empty)
+  ;; Keep the units paired. A zero denominator or disconnected meter is
+  ;; unknown, not a reason to estimate capacity from LiFePO4 voltage.
+  (when (and (integerp now) (integerp full) (integerp empty)
+             (<= 0 empty now full) (< empty full))
+    (round (* 100 (- now empty)) (- full empty))))
+
 (defun %read-power-supplies (power-supply-dir)
-  "Return (VALUES ac-online-p batteries) from POWER-SUPPLY-DIR."
+  "Return (VALUES ac-online-p batteries) from system supplies only."
   (let ((base (%pa-trim-dir power-supply-dir))
-        (saw-ac nil)
-        (any-ac-online nil)
-        (batteries '()))
+        (ac :unknown) (batteries nil))
     (dolist (name (%pa-list-sysfs-subdirs base))
-      (let ((ptype (%pa-read-trimmed-file (format nil "~A/~A/type" base name))))
-        (cond
-          ((member ptype '("Mains" "USB" "USB_C" "USB_PD" "USB_PD_DRP") :test #'string-equal)
-           (let ((online (%pa-read-trimmed-file (format nil "~A/~A/online" base name))))
-             (cond
-               ((and online (string= online "1"))
-                (setf saw-ac t
-                      any-ac-online t))
-               ((and online (string= online "0"))
-                (setf saw-ac t)))))
-          ((and ptype (string-equal ptype "Battery"))
-           (let ((status (%battery-status-keyword
-                          (%pa-read-trimmed-file (format nil "~A/~A/status" base name))))
-                 (capacity (%pa-parse-int-or-nil
-                            (%pa-read-trimmed-file (format nil "~A/~A/capacity" base name))))
-                 (voltage (%pa-parse-int-or-nil
-                           (%pa-read-trimmed-file (format nil "~A/~A/voltage_now" base name))))
-                 (power (%pa-parse-int-or-nil
-                         (%pa-read-trimmed-file (format nil "~A/~A/power_now" base name))))
-                 (energy-now (%pa-parse-int-or-nil
-                              (%pa-read-trimmed-file (format nil "~A/~A/energy_now" base name))))
-                 (energy-full (%pa-parse-int-or-nil
-                               (%pa-read-trimmed-file (format nil "~A/~A/energy_full" base name)))))
-             (push (list :name name
-                         :status status
-                         :capacity capacity
-                         :voltage-uv voltage
-                         :power-uw power
-                         :energy-now-uwh energy-now
-                         :energy-full-uwh energy-full)
-                   batteries))))))
-    (values (if saw-ac (and any-ac-online t) :unknown)
-            (nreverse batteries))))
+      (labels ((attr (file)
+                 (%pa-read-trimmed-file (format nil "~A/~A/~A" base name file)))
+               (number-at (file) (%pa-parse-int-or-nil (attr file)))
+               (counter (kind)
+                 (%counter-percent (number-at (concatenate 'string kind "_now"))
+                                   (number-at (concatenate 'string kind "_full"))
+                                   (or (number-at (concatenate 'string kind "_empty")) 0))))
+        (unless (or (string-equal (attr "scope") "Device") (equal "0" (attr "present")))
+          (let ((type (attr "type")))
+            (cond
+              ((member type '("Mains" "USB" "USB_C" "USB_PD" "USB_PD_DRP") :test #'string-equal)
+               (case (number-at "online")
+                 (1 (setf ac t))
+                 (0 (unless (eq ac t) (setf ac nil)))))
+              ((string-equal type "Battery")
+               (let* ((capacity (number-at "capacity"))
+                      (now (number-at "energy_now"))
+                      (full (number-at "energy_full"))
+                      (voltage (number-at "voltage_now"))
+                      (power (or (number-at "power_now")
+                                 (when (and voltage (plusp voltage))
+                                   (let ((current (number-at "current_now")))
+                                     (when current (round (* (abs current) voltage) 1000000)))))))
+                 (push (list :name name :status (%battery-status-keyword (attr "status"))
+                             :capacity (or (and (typep capacity '(integer 0 100)) capacity)
+                                           (%counter-percent now full (or (number-at "energy_empty") 0))
+                                           (counter "charge"))
+                             :voltage-uv voltage :power-uw power
+                             :energy-now-uwh now :energy-full-uwh full)
+                       batteries))))))))
+    ;; Some controllers (including reform2_lpc) expose only a battery.
+    ;; Never treat Full, Not charging or conflicting readings as a source.
+    (when (and (eq ac :unknown) batteries)
+      (cond ((every (lambda (b) (eq :discharging (getf b :status))) batteries) (setf ac nil))
+            ((every (lambda (b) (eq :charging (getf b :status))) batteries) (setf ac t))))
+    (values ac (nreverse batteries))))
 
 (defun %sleep-options (dir file allowed)
   "Read a kernel choice list, including its optional [active] choice.
@@ -431,28 +443,88 @@ Only known tokens become keywords. Never turn diagnostic modes into actions."
          (every #'%ascii-digit-p (subseq device (1+ colon)))
          (plusp (parse-integer device :end colon)))))
 
-(defun %sleep-capabilities (dir)
-  (multiple-value-bind (mem-modes mem-mode)
-      (%sleep-options dir "mem_sleep" '(:s2idle :shallow :deep))
-    (multiple-value-bind (disk-modes disk-mode)
-        (%sleep-options dir "disk" '(:platform :shutdown :suspend :reboot :test_resume))
-      (let* ((states (%sleep-options dir "state" '(:freeze :standby :mem :disk)))
-             (resume (%pa-read-trimmed-file (format nil "~A/resume" dir)))
-             (targets
-               (append (when (member :freeze states) '(:freeze))
-                       (when (member :mem states)
-                         (cons :mem (when mem-mode
-                                      (remove :shallow mem-modes))))
-                       ;; Without a configured restore device a successful
-                       ;; power-off could still lose the user's session.
-                       (when (and (member :disk states) disk-mode
-                                  (%configured-resume-device-p resume))
-                         (append (when (%hibernate-mode disk-modes disk-mode) '(:disk))
-                                 (when (and (member :mem states) (member :suspend disk-modes))
-                                   '(:hybrid-sleep)))))))
-        (list :backend :sysfs :states states :mem-modes mem-modes :mem-mode mem-mode
-              :disk-modes disk-modes :disk-mode disk-mode :resume-device resume
-              :targets targets)))))
+(defun %pa-split-whitespace (text)
+  (when (stringp text)
+    (let ((tokens '())
+          (start nil)
+          (len (length text)))
+      (dotimes (i len)
+        (let ((ws (member (char text i) '(#\Space #\Tab #\Newline #\Return))))
+          (cond
+            ((and (not ws) (null start)) (setf start i))
+            ((and ws start)
+             (push (subseq text start i) tokens)
+             (setf start nil)))))
+      (when start
+        (push (subseq text start len) tokens))
+      (nreverse tokens))))
+
+(defun %resume-storage (root device offset)
+  "Verify the initrd handoff against the currently active swap, in KiB."
+  (unless (%configured-resume-device-p device) (return-from %resume-storage :unconfigured))
+  (unless (eql 0 offset) (return-from %resume-storage :invalid-offset))
+  (flet ((path (file) (concatenate 'string root file)))
+    (let* ((record (%pa-split-whitespace (%pa-read-trimmed-file (path "/run/lilac-resume"))))
+           (partition (first record))
+           (name (and partition (uiop:string-prefix-p "/dev/" partition) (subseq partition 5))))
+      (unless (and (= 2 (length record)) (equal device (second record))
+                   (%valid-sysfs-name-p name)
+                   (not (uiop:string-prefix-p "zram" name))
+                   (equal device (%pa-read-trimmed-file (path (format nil "/sys/class/block/~A/dev" name))))
+                   (plusp (or (%pa-parse-int-or-nil
+                               (%pa-read-trimmed-file (path (format nil "/sys/class/block/~A/partition" name)))) 0)))
+        (return-from %resume-storage :unverified))
+      (let* ((mem (%pa-split-whitespace (%pa-read-trimmed-file (path "/proc/meminfo"))))
+             (total (and (equal (first mem) "MemTotal:") (equal (third mem) "kB")
+                         (%pa-parse-int-or-nil (second mem)))))
+        (with-open-file (in (path "/proc/swaps") :if-does-not-exist nil)
+          (when in
+            (loop for line = (read-line in nil) while line
+                  for fields = (%pa-split-whitespace line)
+                  when (and (equal partition (first fields)) (equal "partition" (second fields)))
+                    do (let ((size (%pa-parse-int-or-nil (third fields)))
+                             (used (%pa-parse-int-or-nil (fourth fields))))
+                         (return-from %resume-storage
+                           (if (and total (plusp total) size used (<= 0 used size)
+                                    (>= (- size used) total))
+                               :ready :insufficient-space))))))
+        :inactive))))
+
+(defun %sleep-capabilities (provider)
+  (let ((dir (%pa-trim-dir (linux-power-sys-power-dir provider))))
+    (multiple-value-bind (mem-modes mem-mode)
+        (%sleep-options dir "mem_sleep" '(:s2idle :shallow :deep))
+      (multiple-value-bind (disk-modes disk-mode)
+          (%sleep-options dir "disk" '(:platform :shutdown :suspend :reboot :test_resume))
+        (let* ((states (%sleep-options dir "state" '(:freeze :standby :mem :disk)))
+               (resume (%pa-read-trimmed-file (format nil "~A/resume" dir)))
+               (offset (%pa-parse-int-or-nil (%pa-read-trimmed-file (format nil "~A/resume_offset" dir))))
+               (storage (handler-case (%resume-storage (%power-system-root provider) resume offset)
+                          (error () :unverified)))
+               (targets
+                 (append (when (member :freeze states) '(:freeze))
+                         (when (member :mem states)
+                           (cons :mem (when mem-mode
+                                        (remove :shallow mem-modes))))
+                         ;; Without a configured restore device a successful
+                         ;; power-off could still lose the user's session.
+                         (when (and (member :disk states) disk-mode
+                                    (eq storage :ready))
+                           (append (when (%hibernate-mode disk-modes disk-mode) '(:disk))
+                                   (when (and (member :mem states) (member :suspend disk-modes))
+                                     '(:hybrid-sleep)))))))
+          (list :backend :sysfs :states states :mem-modes mem-modes :mem-mode mem-mode
+                :disk-modes disk-modes :disk-mode disk-mode :resume-device resume
+                :resume-offset offset :resume-storage storage :targets targets))))))
+
+(defun %external-display-active-p (provider)
+  (let ((base (concatenate 'string (%power-system-root provider) "/sys/class/drm")))
+    (loop for name in (%pa-list-sysfs-subdirs base)
+          for dash = (position #\- name)
+          thereis (and dash (uiop:string-prefix-p "card" name)
+                       (some (lambda (prefix) (uiop:string-prefix-p prefix (subseq name dash)))
+                             '("-DP-" "-HDMI-" "-DVI-" "-VGA-" "-USB-" "-Virtual-"))
+                       (equal "enabled" (%pa-read-trimmed-file (format nil "~A/~A/enabled" base name)))))))
 
 (defun %read-backlights (backlight-dir)
   (let ((base (%pa-trim-dir backlight-dir))
@@ -484,22 +556,6 @@ Only known tokens become keywords. Never turn diagnostic modes into actions."
      :balanced)
     ((string-equal raw "performance") :performance)
     (t nil)))
-
-(defun %pa-split-whitespace (text)
-  (when (stringp text)
-    (let ((tokens '())
-          (start nil)
-          (len (length text)))
-      (dotimes (i len)
-        (let ((ws (member (char text i) '(#\Space #\Tab #\Newline #\Return))))
-          (cond
-            ((and (not ws) (null start)) (setf start i))
-            ((and ws start)
-             (push (subseq text start i) tokens)
-             (setf start nil)))))
-      (when start
-        (push (subseq text start len) tokens))
-      (nreverse tokens))))
 
 (defun %resolve-platform-profile-value (plat-path profile)
   "Select a kernel-supported platform_profile token using sibling
@@ -544,7 +600,7 @@ platform_profile_choices when present (e.g. ASUS Z13 uses 'quiet' rather than
                 (%linux-power-status-cache provider)))))))
     (multiple-value-bind (ac-online batteries)
         (%read-power-supplies (linux-power-supply-dir provider))
-      (let* ((caps (%sleep-capabilities (%pa-trim-dir (linux-power-sys-power-dir provider))))
+      (let* ((caps (%sleep-capabilities provider))
              (backlights (%read-backlights (linux-power-backlight-dir provider)))
              (governor (%read-cpu-governor (linux-power-cpufreq-dir provider)))
              (plat-raw (%pa-read-trimmed-file (linux-power-platform-profile-path provider)))
@@ -642,7 +698,7 @@ platform_profile_choices when present (e.g. ASUS Z13 uses 'quiet' rather than
         (wake nil))
     ;; Bypass the status TTL. Check the current kernel choices before locking.
     (multiple-value-bind (kernel selector mode previous)
-        (%sleep-plan state (%sleep-capabilities dir))
+        (%sleep-plan state (%sleep-capabilities provider))
       (flet ((write-mode (file value)
                (funcall (%sleep-writer provider) (format nil "~A/~A" dir file) value))
              (announce (event)
@@ -653,6 +709,10 @@ platform_profile_choices when present (e.g. ASUS Z13 uses 'quiet' rather than
              (progn
                (announce :prepare-sleep)
                (funcall (%sleep-sync provider))
+               ;; Lock callbacks and sync can take seconds. Swap may have
+               ;; filled or been disabled since the initial capability probe.
+               (when (eq kernel :disk)
+                 (%sleep-plan state (%sleep-capabilities provider)))
                (when (and selector (not (eq mode previous))) (write-mode selector mode))
                (unwind-protect
                     (progn
