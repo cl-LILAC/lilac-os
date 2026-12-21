@@ -1402,13 +1402,18 @@
                          :dry-run dry-run)))))
 
 (defun %ctl-parse-status-display (rest base)
-  "Parse `lilac-ctl status-display [--fb PATH] [--rotate 0|1|2|3|auto] [--interval SECS] [--idle-dim SECS] [--ansi] [--once] [--dump-ppm PATH]`."
+  "Parse `lilac-ctl status-display [--fb PATH] [--rotate 0|1|2|3|auto] [--interval SECS] [--idle-dim SECS] [--page 0|1|2] [--ansi] [--json] [--http-bind ADDR] [--http-port PORT] [--http-only] [--once] [--dump-ppm PATH]`."
   (let ((tail rest)
         (fb-path "/dev/fb0")
         (rotate :auto)
         (interval 2.0)
         (idle-dim 120.0)
+        (page 0)
         (ansi nil)
+        (json nil)
+        (http-bind "127.0.0.1")
+        (http-port nil)
+        (http-only nil)
         (once nil)
         (dump-ppm nil)
         (sexp (getf base :sexp)))
@@ -1422,9 +1427,29 @@
           (cond
             ((string= tok "--sexp") (setf sexp t))
             ((string= tok "--ansi") (setf ansi t))
+            ((string= tok "--json") (setf json t))
+            ((string= tok "--http-only") (setf http-only t))
             ((string= tok "--once") (setf once t))
             ((string= tok "--fb") (setf fb-path (need-val tok)))
             ((string= tok "--dump-ppm") (setf dump-ppm (need-val tok)))
+            ((string= tok "--http-bind")
+             (let ((raw (need-val tok)))
+               (unless (sd-parse-ipv4-vector raw)
+                 (return-from %ctl-parse-status-display
+                   (%ctl-parse-error base "Invalid --http-bind IPv4 address: ~S" raw)))
+               (setf http-bind raw)))
+            ((string= tok "--http-port")
+             (let ((v (ignore-errors (parse-integer (need-val tok)))))
+               (unless (and (integerp v) (<= 1 v 65535))
+                 (return-from %ctl-parse-status-display
+                   (%ctl-parse-error base "--http-port must be an integer between 1 and 65535")))
+               (setf http-port v)))
+            ((string= tok "--page")
+             (let ((v (ignore-errors (parse-integer (need-val tok)))))
+               (unless (and (integerp v) (<= 0 v 2))
+                 (return-from %ctl-parse-status-display
+                   (%ctl-parse-error base "--page must be 0, 1, or 2")))
+               (setf page v)))
             ((string= tok "--rotate")
              (let ((raw (need-val tok)))
                (cond
@@ -1455,7 +1480,12 @@
                          :rotate rotate
                          :interval interval
                          :idle-dim idle-dim
+                         :page page
                          :ansi ansi
+                         :json json
+                         :http-bind http-bind
+                         :http-port http-port
+                         :http-only http-only
                          :once once
                          :dump-ppm dump-ppm)))))
 
@@ -3225,7 +3255,12 @@ output to STREAM. Returns (values structured-result exit-code)."
                                         :rotate (getf parsed-opts :rotate)
                                         :interval (getf parsed-opts :interval)
                                         :idle-dim-seconds (getf parsed-opts :idle-dim)
+                                        :page (getf parsed-opts :page)
                                         :ansi (getf parsed-opts :ansi)
+                                        :json (getf parsed-opts :json)
+                                        :http-bind (getf parsed-opts :http-bind)
+                                        :http-port (getf parsed-opts :http-port)
+                                        :http-only (getf parsed-opts :http-only)
                                         :once (getf parsed-opts :once)
                                         :dump-ppm (getf parsed-opts :dump-ppm)
                                         :stream stream)))

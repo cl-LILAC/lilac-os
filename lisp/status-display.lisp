@@ -758,7 +758,11 @@
             :uptime-seconds uptime
             :uptime-text (sd-format-uptime uptime)
             :running-os (or (getf host-st :running) "os-001")
+            :active-os (or (getf host-st :active) (getf host-st :running) "os-001")
             :known-good-os (getf host-st :known-good)
+            :host-profile (or (getf host-st :profile) :headless)
+            :baseline-id (getf host-st :baseline-id)
+            :baseline-format (getf host-st :baseline-format)
             :host-trial (getf host-st :host-trial)
             :host-notice (getf host-st :notice)
             :lan-ip (or lan-ip "NO IP")
@@ -1073,15 +1077,15 @@
             (or (getf snap :wifi-ssid) "-")
             (getf snap :wifi-rssi)
             (getf snap :ntp))
-    (format stream "  CPU: ~4,1F%  |  Temp: ~A  |  RAM: ~,1F/~,1F GiB (~,0F%)  |  eMMC: ~,1F/~,0F GiB (~,0F%)  |  UPS: ~A~@[ ~D%~]~%"
+    (format stream "  CPU: ~4,1F%  |  Temp: ~A  |  RAM: ~,1F/~,1F GiB (~D%)  |  eMMC: ~,1F/~D GiB (~D%)  |  UPS: ~A~@[ ~D%~]~%"
             (or (getf snap :cpu-pct) 0.0)
             (if (getf snap :temp-c) (format nil "~DC" (getf snap :temp-c)) "n/a")
             (/ (or (getf mem :used-mib) 0) 1024.0)
             (/ (or (getf mem :total-mib) 0) 1024.0)
-            (or (getf mem :pct) 0.0)
+            (round (or (getf mem :pct) 0.0))
             (or (getf disk :used-gib) 0.0)
-            (or (getf disk :total-gib) 0.0)
-            (or (getf disk :pct) 0.0)
+            (round (or (getf disk :total-gib) 0.0))
+            (round (or (getf disk :pct) 0.0))
             (if (getf ups :ac-online) "AC" "BAT")
             (getf ups :battery-pct))
     (format stream "  Services: ~D/~D running  |  Podman: ~D containers~%"
@@ -1096,6 +1100,439 @@
     (finish-output stream)))
 
 ;;; ---------------------------------------------------------------------------
+;;; Read-Only JSON & HTML Status Renderers (Zero External Dependencies)
+;;; ---------------------------------------------------------------------------
+
+(defun %sd-json-escape (str stream)
+  (write-char #\" stream)
+  (when str
+    (loop for ch across (if (stringp str) str (format nil "~A" str))
+          for code = (char-code ch) do
+            (cond
+              ((char= ch #\") (write-string "\\\"" stream))
+              ((char= ch #\\) (write-string "\\\\" stream))
+              ((char= ch #\Newline) (write-string "\\n" stream))
+              ((char= ch #\Return) (write-string "\\r" stream))
+              ((char= ch #\Tab) (write-string "\\t" stream))
+              ((< code 32) (format stream "\\u~4,'0X" code))
+              (t (write-char ch stream)))))
+  (write-char #\" stream))
+
+(defun %sd-json-val (val stream)
+  (cond
+    ((null val) (write-string "null" stream))
+    ((eq val t) (write-string "true" stream))
+    ((eq val :false) (write-string "false" stream))
+    ((integerp val) (format stream "~D" val))
+    ((realp val)
+     (if (and (floatp val)
+              (or (sb-ext:float-nan-p val) (sb-ext:float-infinity-p val)))
+         (write-string "null" stream)
+         (format stream "~,2F" (float val 0.0d0))))
+    ((stringp val) (%sd-json-escape val stream))
+    ((symbolp val) (%sd-json-escape (string-downcase (symbol-name val)) stream))
+    (t (%sd-json-escape (format nil "~A" val) stream))))
+
+(defun %sd-json-bool (val)
+  (if val t :false))
+
+(defun %sd-json-fields (pairs stream)
+  (write-char #\{ stream)
+  (loop for (k v) on pairs by #'cddr
+        for first = t then nil do
+          (unless first (write-char #\, stream))
+          (%sd-json-escape k stream)
+          (write-char #\: stream)
+          (if (functionp v)
+              (funcall v stream)
+              (%sd-json-val v stream)))
+  (write-char #\} stream))
+
+(defun sd-snapshot-to-json (snap)
+  "Serialize live telemetry SNAP into strict RFC 8259 JSON (schema_version 1)."
+  (let* ((mem (getf snap :mem))
+         (disk (getf snap :disk))
+         (ups (getf snap :ups))
+         (trial (getf snap :host-trial))
+         (svcs (remove "console-shell" (getf snap :services)
+                       :key (lambda (s) (getf s :name)) :test #'string=))
+         (conts (getf snap :containers))
+         (logs (last (getf snap :logs) 20)))
+    (with-output-to-string (out)
+      (%sd-json-fields
+       (list
+        "schema_version" 1
+        "hostname" (getf snap :hostname)
+        "date" (getf snap :date)
+        "clock" (getf snap :clock)
+        "uptime_seconds" (or (getf snap :uptime-seconds) 0)
+        "uptime" (getf snap :uptime-text)
+        "os" (lambda (s)
+               (%sd-json-fields
+                (list
+                 "profile" (or (getf snap :host-profile) :headless)
+                 "running" (getf snap :running-os)
+                 "active" (or (getf snap :active-os) (getf snap :running-os))
+                 "known_good" (getf snap :known-good-os)
+                 "baseline_id" (getf snap :baseline-id)
+                 "baseline_format" (getf snap :baseline-format)
+                 "notice" (getf snap :host-notice)
+                 "trial" (if trial
+                             (lambda (ts)
+                               (%sd-json-fields
+                                (list "id" (getf trial :id)
+                                      "release_id" (getf trial :release-id)
+                                      "previous" (getf trial :previous)
+                                      "healthy" (%sd-json-bool (getf trial :healthy-p))
+                                      "elapsed_seconds" (or (getf trial :elapsed-seconds) 0)
+                                      "required_seconds" (or (getf trial :required-seconds) 30))
+                                ts))
+                             nil))
+                s))
+        "network" (lambda (s)
+                    (%sd-json-fields
+                     (list "lan_ip" (getf snap :lan-ip)
+                           "lan_if" (getf snap :lan-if)
+                           "tailscale_ip" (getf snap :tailscale-ip)
+                           "wifi_ssid" (getf snap :wifi-ssid)
+                           "wifi_rssi_dbm" (getf snap :wifi-rssi)
+                           "ntp" (getf snap :ntp))
+                     s))
+        "system" (lambda (s)
+                   (%sd-json-fields
+                    (list "cpu_percent" (or (getf snap :cpu-pct) 0.0)
+                          "temp_c" (getf snap :temp-c)
+                          "memory" (lambda (ms)
+                                     (%sd-json-fields
+                                      (list "used_mib" (or (getf mem :used-mib) 0)
+                                            "total_mib" (or (getf mem :total-mib) 0)
+                                            "percent" (or (getf mem :pct) 0.0))
+                                      ms))
+                          "disk" (lambda (ds)
+                                   (%sd-json-fields
+                                    (list "used_gib" (or (getf disk :used-gib) 0.0)
+                                          "total_gib" (or (getf disk :total-gib) 0.0)
+                                          "percent" (or (getf disk :pct) 0.0))
+                                    ds))
+                          "ups" (lambda (us)
+                                  (%sd-json-fields
+                                   (list "ac_online" (%sd-json-bool (getf ups :ac-online))
+                                         "battery_percent" (getf ups :battery-pct)
+                                         "status" (getf ups :battery-status))
+                                   us)))
+                    s))
+        "services" (lambda (s)
+                     (write-char #\[ s)
+                     (loop for svc in svcs
+                           for first = t then nil do
+                             (unless first (write-char #\, s))
+                             (%sd-json-fields
+                              (list "name" (getf svc :name)
+                                    "state" (getf svc :state)
+                                    "pid" (getf svc :pid)
+                                    "restarts" (or (getf svc :restarts) 0))
+                              s))
+                     (write-char #\] s))
+        "containers" (lambda (s)
+                       (write-char #\[ s)
+                       (loop for c in conts
+                             for first = t then nil do
+                               (unless first (write-char #\, s))
+                               (%sd-json-fields
+                                (list "name" (getf c :name)
+                                      "state" (getf c :state)
+                                      "image" (getf c :image)
+                                      "status" (getf c :status))
+                                s))
+                       (write-char #\] s))
+        "logs" (lambda (s)
+                 (write-char #\[ s)
+                 (loop for entry in logs
+                       for first = t then nil do
+                         (unless first (write-char #\, s))
+                         (%sd-json-fields
+                          (list "time" (%sd-format-log-time (getf entry :timestamp))
+                                "level" (or (getf entry :level) :info)
+                                "source" (format nil "~A" (or (getf entry :source) "sys"))
+                                "message" (or (getf entry :message) ""))
+                          s))
+                 (write-char #\] s)))
+       out))))
+
+(defun sd-snapshot-to-health-json (snap)
+  "Compact JSON health summary for /healthz probes."
+  (let* ((svcs (remove "console-shell" (getf snap :services)
+                       :key (lambda (s) (getf s :name)) :test #'string=))
+         (total (length svcs))
+         (up (count :running svcs :key (lambda (s) (getf s :state)))))
+    (with-output-to-string (out)
+      (%sd-json-fields
+       (list "ok" (%sd-json-bool (and (plusp total) (= up total)))
+             "hostname" (getf snap :hostname)
+             "running_os" (getf snap :running-os)
+             "trial" (if (getf snap :host-trial) t :false)
+             "services_running" up
+             "services_total" total
+             "containers_total" (length (getf snap :containers)))
+       out))))
+
+(defun %sd-html-escape (str)
+  (if (null str)
+      ""
+      (with-output-to-string (out)
+        (loop for ch across (if (stringp str) str (format nil "~A" str)) do
+          (case ch
+            (#\& (write-string "&amp;" out))
+            (#\< (write-string "&lt;" out))
+            (#\> (write-string "&gt;" out))
+            (#\" (write-string "&quot;" out))
+            (#\' (write-string "&#39;" out))
+            (otherwise (write-char ch out)))))))
+
+(defun sd-snapshot-to-html (snap)
+  "Render a zero-JS, read-only LILAC Chroma Lithograph status HTML page."
+  (let* ((mem (getf snap :mem))
+         (disk (getf snap :disk))
+         (ups (getf snap :ups))
+         (trial (getf snap :host-trial))
+         (svcs (remove "console-shell" (getf snap :services)
+                       :key (lambda (s) (getf s :name)) :test #'string=))
+         (svc-total (length svcs))
+         (svc-up (count :running svcs :key (lambda (s) (getf s :state))))
+         (conts (getf snap :containers))
+         (cont-up (count-if (lambda (c) (string-equal (or (getf c :state) "") "running")) conts))
+         (logs (last (getf snap :logs) 12))
+         (ac (getf ups :ac-online))
+         (bat (getf ups :battery-pct))
+         (ram-pct (min 100 (max 0 (round (or (getf mem :pct) 0.0)))))
+         (disk-pct (min 100 (max 0 (round (or (getf disk :pct) 0.0)))))
+         (cpu-pct (min 100 (max 0 (round (or (getf snap :cpu-pct) 0.0)))))
+         (bat-pct (min 100 (max 0 (or bat (if ac 100 0))))))
+    (with-output-to-string (out)
+      (format out "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">")
+      (format out "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+      (format out "<meta http-equiv=\"refresh\" content=\"5\">")
+      (format out "<title>LILAC :: ~A</title>" (%sd-html-escape (getf snap :hostname)))
+      (format out "<style>
+:root{color-scheme:dark;--bg:#121118;--hdr:#191724;--card:#1C1A26;--head:#232031;--bdr:#332E47;--trk:#282438;--lilac:#A78BFA;--soft:#C4B5FD;--ink:#F5F3FA;--mut:#9B94B2;--dim:#6E6785;--ok:#34D399;--okbg:#113328;--sky:#38BDF8;--skybg:#0F2B3B;--warn:#FBBF24;--warnbg:#3B2B0E;--err:#FB7185;--errbg:#3C1420}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.bar{height:4px;background:var(--lilac)}
+header{background:var(--hdr);border-bottom:1px solid var(--bdr);padding:12px 18px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:18px;letter-spacing:.03em}
+.mark{width:14px;height:14px;border-radius:3px;background:var(--lilac);display:inline-block}
+.meta{display:flex;flex-wrap:wrap;gap:8px;align-items:center;color:var(--mut);font-size:12px}
+.pill{padding:3px 9px;border-radius:4px;font-weight:700;font-size:12px}
+.ok{color:var(--ok);background:var(--okbg)}.warn{color:var(--warn);background:var(--warnbg)}.sky{color:var(--sky);background:var(--skybg)}.lilac{color:var(--soft);background:#2D234A}
+main{max-width:1180px;margin:0 auto;padding:16px;display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(320px,1fr))}
+.card{background:var(--card);border:1px solid var(--bdr);border-radius:8px;overflow:hidden}
+.card.wide{grid-column:1/-1}
+.ch{background:var(--head);border-bottom:1px solid var(--bdr);padding:8px 12px;display:flex;align-items:center;justify-content:space-between;font-weight:700;font-size:12px;letter-spacing:.06em;color:var(--soft)}
+.cb{padding:12px}
+dl{margin:0;display:grid;grid-template-columns:auto 1fr;gap:6px 12px}
+dt{color:var(--mut)}dd{margin:0;text-align:right;word-break:break-all}
+.meter{margin:8px 0}.ml{display:flex;justify-content:space-between;font-size:13px;margin-bottom:4px}
+.trk{height:9px;background:var(--trk);border-radius:4px;overflow:hidden}.fill{height:100%;background:var(--lilac)}.fill.sky{background:var(--sky)}.fill.ok{background:var(--ok)}.fill.warn{background:var(--warn)}
+.svcs{display:grid;grid-template-columns:repeat(auto-fill,minmax(165px,1fr));gap:6px 10px}
+.svc{display:flex;align-items:center;gap:7px;font-size:13px}.dot{width:8px;height:8px;border-radius:50%;flex:none}.dot.ok{background:var(--ok)}.dot.warn{background:var(--warn)}.dot.err{background:var(--err)}
+table{width:100%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:5px 6px;border-bottom:1px solid var(--trk)}th{color:var(--mut);font-weight:600}
+.logs{font-size:12px;display:flex;flex-direction:column;gap:4px}.log{display:flex;gap:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.lt{color:var(--dim)}.ls{color:var(--soft);min-width:74px}
+footer{max-width:1180px;margin:0 auto 18px;padding:0 16px;color:var(--dim);font-size:12px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+a{color:var(--soft);text-decoration:none}a:hover{text-decoration:underline}
+</style></head><body><div class=\"bar\"></div>")
+      (format out "<header><div class=\"brand\"><span class=\"mark\"></span>~A <span class=\"pill ~A\">~A</span></div>"
+              (%sd-html-escape (getf snap :hostname))
+              (if trial "warn" "ok")
+              (%sd-html-escape (getf snap :running-os)))
+      (format out "<div class=\"meta\"><span>UP ~A</span><span>~A ~A</span><span class=\"pill lilac\">READ-ONLY</span></div></header><main>"
+              (%sd-html-escape (getf snap :uptime-text))
+              (%sd-html-escape (getf snap :date))
+              (%sd-html-escape (getf snap :clock)))
+      ;; Network card
+      (format out "<section class=\"card\"><div class=\"ch\"><span>NETWORK &amp; MESH</span><span class=\"pill ~A\">~A</span></div><div class=\"cb\"><dl>"
+              (if (getf snap :tailscale-ip) "ok" "warn")
+              (if (getf snap :tailscale-ip) "TAILSCALE UP" "LAN ONLY"))
+      (format out "<dt>LAN (~A)</dt><dd>~A</dd>" (%sd-html-escape (getf snap :lan-if)) (%sd-html-escape (getf snap :lan-ip)))
+      (format out "<dt>Tailscale</dt><dd>~A</dd>" (%sd-html-escape (or (getf snap :tailscale-ip) "-")))
+      (format out "<dt>Wi-Fi</dt><dd>~A~@[ (~D dBm)~]</dd>" (%sd-html-escape (or (getf snap :wifi-ssid) "-")) (getf snap :wifi-rssi))
+      (format out "<dt>NTP</dt><dd>~A</dd>" (%sd-html-escape (getf snap :ntp)))
+      (format out "</dl></div></section>")
+      ;; System & UPS card
+      (format out "<section class=\"card\"><div class=\"ch\"><span>SYSTEM &amp; UPS</span><span class=\"pill ~A\">~A</span></div><div class=\"cb\">"
+              (if (and (getf snap :temp-c) (>= (getf snap :temp-c) 75)) "warn" "ok")
+              (if (getf snap :temp-c) (format nil "~D &deg;C" (getf snap :temp-c)) "TEMP N/A"))
+      (format out "<div class=\"meter\"><div class=\"ml\"><span>CPU</span><span>~,1F%</span></div><div class=\"trk\"><div class=\"fill\" style=\"width:~D%\"></div></div></div>"
+              (or (getf snap :cpu-pct) 0.0) cpu-pct)
+      (format out "<div class=\"meter\"><div class=\"ml\"><span>RAM</span><span>~,1F / ~,1F GiB (~D%)</span></div><div class=\"trk\"><div class=\"fill\" style=\"width:~D%\"></div></div></div>"
+              (/ (or (getf mem :used-mib) 0) 1024.0) (/ (or (getf mem :total-mib) 0) 1024.0) ram-pct ram-pct)
+      (format out "<div class=\"meter\"><div class=\"ml\"><span>Storage (/)</span><span>~,1F / ~D GiB (~D%)</span></div><div class=\"trk\"><div class=\"fill sky\" style=\"width:~D%\"></div></div></div>"
+              (or (getf disk :used-gib) 0.0) (round (or (getf disk :total-gib) 0.0)) disk-pct disk-pct)
+      (format out "<div class=\"meter\"><div class=\"ml\"><span>Mini-UPS</span><span>~A~@[ ~D%~]</span></div><div class=\"trk\"><div class=\"fill ~A\" style=\"width:~D%\"></div></div></div>"
+              (if ac "AC" "BAT") bat (if ac "ok" "warn") bat-pct)
+      (format out "</div></section>")
+      ;; Services card
+      (format out "<section class=\"card\"><div class=\"ch\"><span>LILAC SERVICES</span><span class=\"pill ~A\">~D/~D UP</span></div><div class=\"cb\"><div class=\"svcs\">"
+              (if (and (plusp svc-total) (= svc-up svc-total)) "ok" "warn") svc-up svc-total)
+      (dolist (s svcs)
+        (let ((st (getf s :state)))
+          (format out "<div class=\"svc\"><span class=\"dot ~A\"></span><span>~A</span></div>"
+                  (cond ((eq st :running) "ok")
+                        ((member st '(:failed :crashed)) "err")
+                        (t "warn"))
+                  (%sd-html-escape (getf s :name)))))
+      (format out "</div></div></section>")
+      ;; Containers card
+      (format out "<section class=\"card\"><div class=\"ch\"><span>PODMAN CONTAINERS</span><span class=\"pill ~A\">~A</span></div><div class=\"cb\">"
+              (if (plusp cont-up) "ok" "sky")
+              (if (plusp (length conts)) (format nil "~D/~D RUN" cont-up (length conts)) "READY"))
+      (if (null conts)
+          (format out "<div style=\"color:var(--mut)\">0 active containers &mdash; Hybrid Podman ready (cgroupfs v2, @containers)</div>")
+          (progn
+            (format out "<table><thead><tr><th>Name</th><th>State</th><th>Status</th></tr></thead><tbody>")
+            (dolist (c conts)
+              (format out "<tr><td>~A</td><td>~A</td><td>~A</td></tr>"
+                      (%sd-html-escape (getf c :name))
+                      (%sd-html-escape (getf c :state))
+                      (%sd-html-escape (getf c :status))))
+            (format out "</tbody></table>")))
+      (format out "</div></section>")
+      ;; Logs card
+      (format out "<section class=\"card wide\"><div class=\"ch\"><span>LIVE LOGS (LILAC-LOGD)</span><span class=\"pill lilac\">~D RECENT</span></div><div class=\"cb\"><div class=\"logs\">"
+              (length logs))
+      (dolist (entry logs)
+        (format out "<div class=\"log\"><span class=\"lt\">~A</span><span class=\"ls\">~A</span><span>~A</span></div>"
+                (%sd-html-escape (%sd-format-log-time (getf entry :timestamp)))
+                (%sd-html-escape (string-upcase (format nil "~A" (or (getf entry :source) "sys"))))
+                (%sd-html-escape (getf entry :message))))
+      (format out "</div></div></section></main><footer><span>LILAC Headless Status (auto-refresh 5s)</span><span>Endpoints: <a href=\"/status.json\">/status.json</a> &middot; <a href=\"/healthz\">/healthz</a></span></footer></body></html>"))))
+
+;;; ---------------------------------------------------------------------------
+;;; Non-Blocking Read-Only HTTP/1.1 Server (sb-bsd-sockets)
+;;; ---------------------------------------------------------------------------
+
+(defun sd-parse-ipv4-vector (addr)
+  "Parse dotted-quad IPv4 string ADDR into a 4-element vector, or NIL if invalid."
+  (when (stringp addr)
+    (let ((parts (%split-char addr #\.)))
+      (when (= (length parts) 4)
+        (let ((octs (loop for p in parts
+                          for v = (and (plusp (length p))
+                                       (every #'digit-char-p p)
+                                       (ignore-errors (parse-integer p)))
+                          collect v)))
+          (when (every (lambda (n) (and (integerp n) (<= 0 n 255))) octs)
+            (coerce octs 'vector)))))))
+
+(defun sd-http-open-listener (bind-addr port)
+  "Open a non-blocking TCP listening socket on BIND-ADDR:PORT. Returns (VALUES sock actual-port)."
+  (let ((vec (sd-parse-ipv4-vector bind-addr)))
+    (unless vec
+      (%generation-error "Invalid --http-bind IPv4 address: ~S" bind-addr))
+    (let ((sock (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+      (handler-case
+          (progn
+            (setf (sb-bsd-sockets:sockopt-reuse-address sock) t)
+            (sb-bsd-sockets:socket-bind sock vec port)
+            (sb-bsd-sockets:socket-listen sock 16)
+            (setf (sb-bsd-sockets:non-blocking-mode sock) t)
+            (multiple-value-bind (_addr actual-port) (sb-bsd-sockets:socket-name sock)
+              (declare (ignore _addr))
+              (values sock actual-port)))
+        (error (e)
+          (ignore-errors (sb-bsd-sockets:socket-close sock))
+          (error e))))))
+
+(defun sd-http-parse-request (raw)
+  "Parse first HTTP request line from RAW string. Returns (VALUES method path) or (VALUES nil nil)."
+  (when (and (stringp raw) (plusp (length raw)))
+    (let* ((nl (or (position #\Newline raw) (length raw)))
+           (line (string-trim '(#\Return #\Space #\Tab) (subseq raw 0 nl)))
+           (parts (%split-whitespace line)))
+      (when (>= (length parts) 2)
+        (let* ((method (string-upcase (first parts)))
+               (target (second parts))
+               (qpos (position #\? target))
+               (path (if qpos (subseq target 0 qpos) target)))
+          (values method path))))))
+
+(defun sd-http-route-response (method path json-body html-body health-body)
+  "Pure read-only HTTP router. Returns complete HTTP/1.1 response string."
+  (let ((crlf (format nil "~C~C" #\Return #\Newline)))
+    (flet ((resp (status content-type body &key extra-headers (head-only nil))
+             (let* ((bytes (sb-ext:string-to-octets (or body "") :external-format :utf-8))
+                    (hdr (with-output-to-string (s)
+                           (format s "HTTP/1.1 ~A~A" status crlf)
+                           (format s "Content-Type: ~A~A" content-type crlf)
+                           (format s "Content-Length: ~D~A" (length bytes) crlf)
+                           (format s "Cache-Control: no-store~A" crlf)
+                           (format s "X-Content-Type-Options: nosniff~A" crlf)
+                           (dolist (eh extra-headers)
+                             (format s "~A~A" eh crlf))
+                           (format s "Connection: close~A~A" crlf crlf))))
+               (if head-only hdr (concatenate 'string hdr (or body ""))))))
+      (cond
+        ((null method)
+         (resp "400 Bad Request" "text/plain; charset=utf-8" "Bad Request"))
+        ((not (member method '("GET" "HEAD") :test #'string=))
+         (resp "405 Method Not Allowed" "text/plain; charset=utf-8" "Method Not Allowed (read-only)"
+               :extra-headers '("Allow: GET, HEAD")))
+        ((or (string= path "/") (string= path "/index.html"))
+         (resp "200 OK" "text/html; charset=utf-8" html-body
+               :extra-headers '("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'")
+               :head-only (string= method "HEAD")))
+        ((or (string= path "/status.json") (string= path "/api/status"))
+         (resp "200 OK" "application/json; charset=utf-8" json-body
+               :head-only (string= method "HEAD")))
+        ((string= path "/healthz")
+         (resp "200 OK" "application/json; charset=utf-8" health-body
+               :head-only (string= method "HEAD")))
+        (t
+         (resp "404 Not Found" "text/plain; charset=utf-8" "Not Found"
+               :head-only (string= method "HEAD")))))))
+
+(defun sd-http-poll-accept (listener json-body html-body health-body &key (max-per-tick 8))
+  "Accept and serve up to MAX-PER-TICK pending non-blocking read-only HTTP connections."
+  (when listener
+    (loop repeat max-per-tick do
+      (let ((client (handler-case
+                        (sb-bsd-sockets:socket-accept listener)
+                      (sb-bsd-sockets:interrupted-error () nil)
+                      (error () nil))))
+        (unless client (return))
+        (unwind-protect
+             (ignore-errors
+               (setf (sb-bsd-sockets:non-blocking-mode client) nil)
+               (let ((stream (sb-bsd-sockets:socket-make-stream
+                              client :input t :output t
+                                     :element-type '(unsigned-byte 8)
+                                     :timeout 0.5
+                                     :buffering :full)))
+                 (let* ((buf (make-array 4096 :element-type '(unsigned-byte 8)))
+                        (n (handler-case
+                               (let ((count 0))
+                                 (loop while (< count 4096) do
+                                   (let ((b (read-byte stream nil nil)))
+                                     (unless b (return))
+                                     (setf (aref buf count) b)
+                                     (incf count)
+                                     (when (and (>= count 4)
+                                                (= (aref buf (- count 4)) 13)
+                                                (= (aref buf (- count 3)) 10)
+                                                (= (aref buf (- count 2)) 13)
+                                                (= (aref buf (- count 1)) 10))
+                                       (return))))
+                                 count)
+                             (error () 0)))
+                        (raw (if (plusp n)
+                                 (sb-ext:octets-to-string buf :end n :external-format :latin-1)
+                                 "")))
+                   (multiple-value-bind (method path) (sd-http-parse-request raw)
+                     (let* ((resp (sd-http-route-response method path json-body html-body health-body))
+                            (out-bytes (sb-ext:string-to-octets resp :external-format :utf-8)))
+                       (write-sequence out-bytes stream)
+                       (finish-output stream))))))
+          (ignore-errors (sb-bsd-sockets:socket-close client)))))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Main Event Loop (`lilac-ctl status-display`)
 ;;; ---------------------------------------------------------------------------
 
@@ -1105,15 +1542,21 @@
                                         (idle-dim-seconds 120.0)
                                         (active-brightness 75)
                                         (dim-brightness 15)
+                                        (page 0)
                                         (ansi nil)
+                                        (json nil)
+                                        (http-bind "127.0.0.1")
+                                        (http-port nil)
+                                        (http-only nil)
                                         (once nil)
                                         (dump-ppm nil)
                                         (stream *standard-output*))
-  "Run the headless LILAC Chroma Lithograph status display on /dev/fb0, ANSI stdout, or PPM export."
+  "Run the headless LILAC Chroma Lithograph status display on /dev/fb0, ANSI/JSON stdout, PPM export, and/or read-only HTTP."
   (let* ((st (make-sd-collector-state))
-         (page 0)
+         (cur-page (mod (or page 0) 3))
          (fb-name (subseq fb-path (1+ (or (position #\/ fb-path :from-end t) -1))))
-         (fb-info (unless (or ansi dump-ppm) (sd-detect-fb-info fb-name)))
+         (use-fb (not (or ansi json dump-ppm http-only)))
+         (fb-info (when use-fb (sd-detect-fb-info fb-name)))
          (eff-rot (cond
                     ((integerp rotate) (mod rotate 4))
                     (fb-info (getf fb-info :rotate))
@@ -1125,19 +1568,31 @@
         (if dump-ppm
             (values 1280 720)
             (sd-logical-dimensions phys-w phys-h eff-rot))
-      (let* ((canvas (unless ansi (make-sd-canvas lw lh)))
+      (let* ((canvas (when (or use-fb dump-ppm) (make-sd-canvas lw lh)))
              (fb-buf nil)
              (bl-dir nil) (bl-max nil)
              (touch-fd nil)
+             (listener nil)
              (dimmed nil)
              (last-touch (monotonic-seconds))
-             (last-tap-ts -10.0d0))
+             (last-tap-ts -10.0d0)
+             (cached-json "{}")
+             (cached-html "<html><body>Starting...</body></html>")
+             (cached-health "{\"ok\":false}"))
         ;; Single-shot PPM export
         (when dump-ppm
           (let ((snap (sd-collect-snapshot backend st)))
-            (sd-render-frame canvas snap page)
+            (sd-render-frame canvas snap cur-page)
             (sd-write-ppm canvas dump-ppm)
-            (return-from run-status-display (list :ok t :ppm dump-ppm :width lw :height lh))))
+            (return-from run-status-display (list :ok t :ppm dump-ppm :width lw :height lh :page cur-page))))
+        ;; JSON stdout mode
+        (when json
+          (loop
+            (let ((snap (sd-collect-snapshot backend st)))
+              (write-line (sd-snapshot-to-json snap) stream)
+              (finish-output stream))
+            (when once (return-from run-status-display (list :ok t :mode :json)))
+            (sleep interval)))
         ;; ANSI mode
         (when ansi
           (loop
@@ -1145,20 +1600,25 @@
               (sd-render-ansi snap :stream stream :clear (not once)))
             (when once (return-from run-status-display (list :ok t :mode :ansi)))
             (sleep interval)))
-        ;; Framebuffer mode
-        (unless fb-info
+        ;; Framebuffer or HTTP-only daemon mode
+        (when (and use-fb (not fb-info))
           (%generation-error "Unable to detect 32bpp framebuffer at ~A" fb-path))
-        ;; Hide cursor on tty1 when running directly as VT1 service
-        (ignore-errors
-          (with-open-file (tty "/dev/tty1" :direction :output :if-exists :overwrite)
-            (format tty "~C[?25l~C[2J" (code-char 27) (code-char 27))))
-        (multiple-value-setq (bl-dir bl-max) (sd-find-backlight-dir))
-        (when bl-dir (sd-set-backlight-pct bl-dir bl-max active-brightness))
-        (multiple-value-bind (tdev _tname) (sd-find-touch-device)
-          (declare (ignore _tname))
-          (when tdev
-            (setf touch-fd (ignore-errors
-                             (sb-posix:open tdev (logior sb-posix:o-rdonly sb-posix:o-nonblock))))))
+        (when (and http-only (null http-port))
+          (setf http-port 8089))
+        (when http-port
+          (setf listener (nth-value 0 (ignore-errors (sd-http-open-listener (or http-bind "127.0.0.1") http-port)))))
+        (when use-fb
+          ;; Hide cursor on tty1 when running directly as VT1 service
+          (ignore-errors
+            (with-open-file (tty "/dev/tty1" :direction :output :if-exists :overwrite)
+              (format tty "~C[?25l~C[2J" (code-char 27) (code-char 27))))
+          (multiple-value-setq (bl-dir bl-max) (sd-find-backlight-dir))
+          (when bl-dir (sd-set-backlight-pct bl-dir bl-max active-brightness))
+          (multiple-value-bind (tdev _tname) (sd-find-touch-device)
+            (declare (ignore _tname))
+            (when tdev
+              (setf touch-fd (ignore-errors
+                               (sb-posix:open tdev (logior sb-posix:o-rdonly sb-posix:o-nonblock)))))))
         ;; Notify cl-init readiness if supervised
         (let ((nfd-str (sb-ext:posix-getenv "LILAC_NOTIFY_FD")))
           (when (and nfd-str (plusp (length nfd-str)))
@@ -1182,21 +1642,29 @@
                              (setf dimmed nil)
                              (when bl-dir (sd-set-backlight-pct bl-dir bl-max active-brightness)))
                            (progn
-                             (setf page (mod (1+ page) 3)
+                             (setf cur-page (mod (1+ cur-page) 3)
                                    next-draw 0.0d0)))))
                    ;; Idle backlight dim
                    (when (and bl-dir (not dimmed) (>= (- now last-touch) idle-dim-seconds))
                      (setf dimmed t)
                      (sd-set-backlight-pct bl-dir bl-max dim-brightness))
-                   ;; Render frame when due and VT1 is active
+                   ;; Collect snapshot & update caches (+ blit to /dev/fb0 when VT1 active)
                    (when (>= now next-draw)
                      (setf next-draw (+ now interval))
-                     (when (sd-vt-active-p "tty1")
-                       (let ((snap (sd-collect-snapshot backend st)))
-                         (sd-render-frame canvas snap page)
+                     (let ((snap (sd-collect-snapshot backend st)))
+                       (when listener
+                         (setf cached-json (sd-snapshot-to-json snap)
+                               cached-html (sd-snapshot-to-html snap)
+                               cached-health (sd-snapshot-to-health-json snap)))
+                       (when (and use-fb (sd-vt-active-p "tty1"))
+                         (sd-render-frame canvas snap cur-page)
                          (setf fb-buf (sd-pack-fb-bytes canvas phys-w phys-h stride eff-rot fb-buf))
                          (ignore-errors (sd-blit-to-fb fb-path fb-buf)))))
+                   ;; Serve any pending read-only HTTP requests from cached snapshot
+                   (when listener
+                     (sd-http-poll-accept listener cached-json cached-html cached-health))
                    (when once
-                     (return-from run-status-display (list :ok t :mode :fb :width lw :height lh)))
+                     (return-from run-status-display (list :ok t :mode (if use-fb :fb :http) :width lw :height lh)))
                    (sleep 0.1))))
-          (when touch-fd (ignore-errors (sb-posix:close touch-fd))))))))
+          (when touch-fd (ignore-errors (sb-posix:close touch-fd)))
+          (when listener (ignore-errors (sb-bsd-sockets:socket-close listener))))))))

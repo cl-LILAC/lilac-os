@@ -100,7 +100,68 @@
                   (search "192.168.1.242" ansi-out)
                   (search "100.105.248.48" ansi-out)
                   (search "AC 97%" ansi-out)
-                  (search "11/11 running" ansi-out)))))
+                  (search "11/11 running" ansi-out)
+                  (not (search "116." ansi-out)))))
+         ;; 4. JSON, HTML, and read-only HTTP router + live loopback TCP test
+         (let* ((snap2 (append (list :active-os "os-headless-host-002"
+                                     :host-profile :headless
+                                     :baseline-id "headless-host-002"
+                                     :baseline-format 2)
+                               snap))
+                (json-str (sd-snapshot-to-json snap2))
+                (health-str (sd-snapshot-to-health-json snap2))
+                (html-str (sd-snapshot-to-html snap2)))
+           (check-sd "JSON serializer outputs valid structured schema_version 1 JSON"
+             (and (search "\"schema_version\":1" json-str)
+                  (search "\"hostname\":\"higole-01\"" json-str)
+                  (search "\"running\":\"os-headless-host-002\"" json-str)
+                  (search "\"tailscale_ip\":\"100.105.248.48/32\"" json-str)
+                  (search "\"ac_online\":true" json-str)
+                  (search "\"caddy-edge\"" json-str)))
+           (check-sd "Health JSON summarizes service and container counts"
+             (and (search "\"ok\":true" health-str)
+                  (search "\"services_running\":11" health-str)
+                  (search "\"containers_total\":2" health-str)))
+           (check-sd "HTML renderer emits read-only Chroma Lithograph page and escapes XSS"
+             (let ((evil-html (sd-snapshot-to-html (append (list :hostname "<script>alert(1)</script>") snap2))))
+               (and (search "READ-ONLY" html-str)
+                    (search "/status.json" html-str)
+                    (search "&lt;script&gt;alert(1)&lt;/script&gt;" evil-html)
+                    (not (search "<script>alert(1)</script>" evil-html)))))
+           (check-sd "HTTP router serves /, /status.json, /healthz and rejects POST with 405"
+             (and (search "200 OK" (sd-http-route-response "GET" "/" json-str html-str health-str))
+                  (search "application/json" (sd-http-route-response "GET" "/status.json" json-str html-str health-str))
+                  (search "200 OK" (sd-http-route-response "GET" "/healthz" json-str html-str health-str))
+                  (search "405 Method Not Allowed" (sd-http-route-response "POST" "/status.json" json-str html-str health-str))
+                  (search "404 Not Found" (sd-http-route-response "GET" "/nope" json-str html-str health-str))))
+           (check-sd "CLI parser accepts --json, --http-bind, --http-port, --http-only, --page"
+             (let ((opts (parse-ctl-args '("status-display" "--http-bind" "0.0.0.0" "--http-port" "8089" "--http-only" "--page" "2" "--json" "--once"))))
+               (and (eq :status-display (getf opts :command))
+                    (equal "0.0.0.0" (getf opts :http-bind))
+                    (eql 8089 (getf opts :http-port))
+                    (eq t (getf opts :http-only))
+                    (eql 2 (getf opts :page))
+                    (eq t (getf opts :json)))))
+           (multiple-value-bind (listener port) (sd-http-open-listener "127.0.0.1" 0)
+             (unwind-protect
+                  (let ((client (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+                    (unwind-protect
+                         (progn
+                           (sb-bsd-sockets:socket-connect client #(127 0 0 1) port)
+                           (let ((s (sb-bsd-sockets:socket-make-stream client :input t :output t :element-type 'character :buffering :full)))
+                             (format s "GET /status.json HTTP/1.1~C~CHost: localhost~C~C~C~C"
+                                     #\Return #\Newline #\Return #\Newline #\Return #\Newline)
+                             (finish-output s)
+                             (sd-http-poll-accept listener json-str html-str health-str)
+                             (let ((reply (with-output-to-string (out)
+                                            (loop for line = (read-line s nil nil)
+                                                  while line do (write-line line out)))))
+                               (check-sd "Live loopback TCP server serves /status.json over HTTP/1.1"
+                                 (and (search "HTTP/1.1 200 OK" reply)
+                                      (search "application/json" reply)
+                                      (search "\"hostname\":\"higole-01\"" reply))))))
+                      (ignore-errors (sb-bsd-sockets:socket-close client))))
+               (ignore-errors (sb-bsd-sockets:socket-close listener))))))
     (%reg-remove-tree tmp)))
 
 (format t "~D status display checks passed~%" *sd-test-count*)

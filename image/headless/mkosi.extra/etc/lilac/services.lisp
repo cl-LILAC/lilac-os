@@ -117,7 +117,7 @@
  :description "OpenSSH server (autostart enabled for headless administration)")
 
 (:name :tty1-console
- :command ("/bin/sh" "-c" "if [ -c /dev/fb0 ]; then exec /usr/local/bin/lilac-ctl status-display --fb /dev/fb0 --rotate auto --interval 2.0; else exec /usr/bin/agetty --noclear tty1 linux; fi")
+ :command ("/bin/sh" "-c" "if [ -c /dev/fb0 ]; then exec /usr/local/bin/lilac-ctl status-display --fb /dev/fb0 --rotate auto --interval 2.0 --http-bind 0.0.0.0 --http-port 8089; else exec /usr/bin/agetty --noclear tty1 linux; fi")
  :dependencies (:udev-trigger)
  :wants (:lilac-logd :lilac-hostd)
  :setsid t
@@ -126,7 +126,7 @@
  :max-restarts 10
  :backoff-seconds 1.0
  :autostart t
- :description "VT1 LILAC Chroma Lithograph /dev/fb0 status display (falls back to agetty without fb0)")
+ :description "VT1 LILAC Chroma Lithograph /dev/fb0 status display + read-only HTTP/JSON on :8089")
 
 (:name :tty2-rescue
  :command ("/usr/bin/agetty" "--noclear" "tty2" "linux")
