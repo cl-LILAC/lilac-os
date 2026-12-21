@@ -668,6 +668,7 @@
 ;;; ---------------------------------------------------------------------------
 
 (load (merge-pathnames "test-suspend.lisp" *load-truename*))
+(load (merge-pathnames "test-power-hardware.lisp" *load-truename*))
 
 (format t "~&Running power & audio provider test suite...~%")
 (handler-case
@@ -676,6 +677,8 @@
            (progn
              (test-pure-audio-parsers)
              (test-linux-power-provider root)
+             (test-power-hardware root)
+             (test-evdev root)
              (test-sleep-transitions (format nil "~A/transitions" root))
              (test-sleep-policy (format nil "~A/policy" root))
              (test-sleep-roundtrip (format nil "~A/sleep" root))

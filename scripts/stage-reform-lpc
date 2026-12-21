@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Run in the ARM64 image builder, never on a running target. Keep DKMS,
+# headers, toolchain and any signing keys out of the final filesystem.
+set -euo pipefail
+root=${1:?staging root}
+work=${2:?image work directory}
+release=${3:?target kernel release}
+[[ $root == /* && $root != / && $release =~ ^[0-9a-zA-Z.+_-]+-mnt-reform-arm64$ ]]
+modules="$root/usr/lib/modules/$release"
+test -d "$modules"
+source_ko=${REFORM_LPC_MODULE:-}
+if [[ -z $source_ko ]]; then
+    builder="$work/lpc-builder"
+    mmdebstrap --arch=arm64 --variant=minbase --mode=root \
+        --aptopt='Acquire::Languages "none"' --aptopt='Apt::Install-Recommends "false"' \
+        --include="linux-headers-$release,linux-modules-$release,reform2-lpc-dkms,ca-certificates" \
+        unstable "$builder" "$work/sources.list"
+    chroot "$builder" /usr/sbin/dkms autoinstall -k "$release"
+    mapfile -t candidates < <(find "$builder/usr/lib/modules/$release" -type f -name 'reform2_lpc.ko*')
+    if (( ${#candidates[@]} != 1 )); then
+        echo "Expected exactly one reform2_lpc module for $release" >&2
+        exit 1
+    fi
+    source_ko=${candidates[0]}
+fi
+[[ $(basename "$source_ko") =~ ^reform2_lpc\.ko(\.(xz|zst|gz))?$ ]]
+install -Dm644 "$source_ko" "$modules/updates/dkms/$(basename "$source_ko")"
+# Use the target's kmod so compressed modules and the alias index agree.
+chroot "$root" /usr/sbin/depmod -a "$release"
+vermagic=$(chroot "$root" /usr/sbin/modinfo -k "$release" -F vermagic reform2_lpc)
+if [[ ${vermagic%% *} != "$release" ]]; then
+    echo "Wrong reform2_lpc vermagic for $release" >&2
+    exit 1
+fi
+# Check the captured SPI modalias as well as the device-tree coldplug
+# alias used by udev. Resolve only, without inserting a module.
+chroot "$root" /usr/sbin/modprobe -S "$release" --resolve-alias \
+    'spi:lpc11u24' | grep -Fx reform2_lpc
+chroot "$root" /usr/sbin/modprobe -S "$release" --resolve-alias \
+    'of:NspidevT(null)Cmntre,lpc11u24' | grep -Fx reform2_lpc

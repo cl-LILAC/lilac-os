@@ -53,6 +53,7 @@ test: build-auth
 	else echo "SKIP private envelope tests (install age to run make test-replica)"; fi
 	$(SBCL) --noinform --no-sysinit --no-userinit --non-interactive --load tests/test-generix-bridge.lisp
 	./tests/test-sync-kernel.sh
+	./tests/test-reform-lpc.sh
 	./tests/test-pre-upgrade-snapshot.sh
 	$(MAKE) test-z13-wifi
 
@@ -248,6 +249,12 @@ smoke-qemu-serial:
 
 smoke-qemu-install:
 	./scripts/smoke-qemu-install.sh
+
+.PHONY: smoke-qemu-resume
+RESUME_MODULES ?= /usr/lib/modules/$(shell uname -r)
+smoke-qemu-resume:
+	$(MAKE) -C "$(LILAC_INIT)" all
+	CL_INIT_DIR="$(abspath $(LILAC_INIT))" ./scripts/smoke-qemu-resume.sh "$(RESUME_MODULES)"
 
 .PHONY: smoke-qemu-world smoke-qemu-epoch smoke-qemu-host
 WORLD_LIVE_IMAGE ?= image/hardware/mkosi.output/lilac-hardware.raw

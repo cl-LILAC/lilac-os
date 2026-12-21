@@ -134,6 +134,16 @@
  :autostart t
  :description "Consolidated host daemon (networking, snapshots, power, audio, auth/policy, session manager)")
 
+(:name :lilac-power-input
+ :command ("/usr/local/bin/lilac-hostd" "--power-input" "--socket" "/run/lilac/hostd.sock")
+ :dependencies (:lilac-hostd :udev-trigger)
+ :readiness :immediate
+ :restart-policy :always
+ :max-restarts 5
+ :backoff-seconds 2.0
+ :autostart t
+ :description "Forward lid and sleep button edges to hostd policy")
+
 (:name :seatd
  :command ("/usr/sbin/seatd" "-g" "seat")
  :dependencies (:udev-trigger)

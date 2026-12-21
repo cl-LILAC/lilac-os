@@ -5,13 +5,20 @@
 (defun sleep-fixture (dir &key (states "freeze mem disk") (mem "[s2idle] deep")
                                (disk "[platform] shutdown suspend reboot test_resume")
                                (resume "8:2"))
+  (loop for (file text) in '(("run/lilac-resume" "/dev/sda2 8:2")
+                             ("sys/class/block/sda2/dev" "8:2")
+                             ("sys/class/block/sda2/partition" "2")
+                             ("resume_offset" "0")
+                             ("proc/swaps" "/dev/sda2 partition 8000000 300 -1")
+                             ("proc/meminfo" "MemTotal: 4096000 kB"))
+        do (write-fixture (format nil "~A/~A" dir file) text))
   (loop for file in '("state" "mem_sleep" "disk" "resume" "AC/type" "AC/online")
         for text in (list states mem disk resume "Mains" "1")
         do (write-fixture (format nil "~A/~A" dir file) text)))
 
 (defun sleep-provider (dir &rest options)
   (apply #'make-linux-power-provider
-         :sys-power-dir dir :power-supply-dir dir :backlight-dir dir
+         :system-root dir :sys-power-dir dir :power-supply-dir dir :backlight-dir dir
          :cpufreq-dir dir :platform-profile-path (format nil "~A/profile" dir)
          :cache-ttl-seconds 60 options))
 
@@ -96,6 +103,26 @@
       (sleep-fixture dir :resume "invalid")
       (check "malformed restore device cannot enable disk"
              (and (signals error (run :disk)) (null history)))
+      (dolist (bad '(("run/lilac-resume" "" :unverified)
+                     ("sys/class/block/sda2/dev" "8:3" :unverified)
+                     ("resume_offset" "22" :invalid-offset)
+                     ("resume_offset" "invalid" :invalid-offset)
+                     ("proc/swaps" "/dev/zram0 partition 8000000 0 100" :inactive)
+                     ("proc/swaps" "/dev/sda2 file 8000000 0 1" :inactive)
+                     ("proc/swaps" "/dev/sda2 partition 5000000 1000000 1" :insufficient-space)))
+        (sleep-fixture dir)
+        (write-fixture (format nil "~A/~A" dir (first bad)) (second bad))
+        (check (format nil "~A blocks disk and hybrid before sync" bad)
+               (and (eq (third bad) (getf (cl-lblm::%sleep-capabilities provider) :resume-storage))
+                    (signals error (run :disk)) (signals error (run :hybrid-sleep)) (null history))))
+      (sleep-fixture dir)
+      (check "swap lost during preparation prevents the state write"
+             (signals error
+               (provider-suspend provider :state :disk
+                 :notify (lambda (event)
+                           (when (eq :prepare-sleep (getf event :event))
+                             (write-fixture (format nil "~A/proc/swaps" dir) ""))))))
+      (check "failed second probe wrote no selectors" (equal '(:sync) history))
       (sleep-fixture dir :disk "[test_resume] reboot")
       (check "diagnostic-only disk is not usable for hibernation"
              (and (signals error (run :disk)) (null history)))
@@ -300,6 +327,18 @@
                            (null (cli "inhibitors")))))
              (sleep-fixture dir)
              (write-fixture (format nil "~A/AC/online" dir) "0")
+             (let ((display (format nil "~A/sys/class/drm/card1-DP-2/enabled" dir)))
+               (write-fixture display "enabled")
+               (check "external display vetoes lid sleep"
+                      (getf (handle-os-power-event client :lid-close) :ignored))
+               (write-fixture display "disabled")
+               (write-fixture (format nil "~A/sys/class/drm/card1-eDP-1/enabled" dir) "enabled"))
+             (let ((id (getf (cli "inhibit" "lid test") :id)))
+               (cli "policy" "set" "button-battery" "mem")
+               (check "lid and button edges respect the same inhibitor"
+                      (and (remote-error :power-event '(:event :lid-close) :inhibited)
+                           (remote-error :power-event '(:event :power-button) :inhibited)))
+               (cli "release" id))
              (check "lid-close re-probes AC and sleeps through the common path"
                     (and (eq :freeze (getf (cli "event" "lid-close") :state))
                          (equal "freeze" (attribute "state"))))

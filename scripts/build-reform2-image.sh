@@ -30,7 +30,7 @@ BOOTFS="$WORK/bootfs"
 BTRFS_STAGE="$WORK/btrfs-stage"
 IMG_OUT="$OUT_DIR/lilac-reform2-imx8mq-arm64.img"
 
-KVER="7.3.8-mnt-reform-arm64"
+KVER="${KVER:-7.3.8-mnt-reform-arm64}"
 BOOT_MB=512
 ROOT_MB=3584
 # Layout (1 MiB = 2048 sectors of 512 bytes):
@@ -44,13 +44,16 @@ TOTAL_MB=$((ROOT_START_MB + ROOT_MB))
 rm -rf "$WORK"
 mkdir -p "$ROOTFS" "$BOOTFS" "$BTRFS_STAGE"
 
-echo "=== [1/7] Bootstrapping clean zero-systemd Debian arm64 + MNT Reform 7.3.8 kernel ==="
+echo "=== [1/7] Bootstrapping clean zero-systemd Debian arm64 + MNT Reform $KVER kernel ==="
 cat > "$WORK/sources.list" << 'EOF'
 deb http://deb.debian.org/debian unstable main non-free-firmware
 deb [arch=arm64 trusted=yes] https://mntre.com/reform-debian-repo reform main
 EOF
 
 BASE_CACHE="$OUT_DIR/reform-boot/debian-arm64-base-world-v1.tar"
+if [[ $KVER != 7.3.8-mnt-reform-arm64 ]]; then
+  BASE_CACHE="$OUT_DIR/reform-boot/debian-arm64-base-world-v1-$KVER.tar"
+fi
 if [ -f "$BASE_CACHE" ] && [ "${REBUILD_BASE:-0}" != "1" ]; then
   echo "Reusing cached Debian arm64 base rootfs ($BASE_CACHE)..."
   tar -xf "$BASE_CACHE" -C "$ROOTFS"
@@ -90,6 +93,10 @@ else
   tar -cf "${BASE_CACHE}.tmp" -C "$ROOTFS" .
   mv -f "${BASE_CACHE}.tmp" "$BASE_CACHE"
 fi
+
+# The split kernel packages omit the LPC battery driver. Always check
+# the exact target kernel, even when reusing a previously cached base.
+/src-lilac-os/scripts/stage-reform-lpc "$ROOTFS" "$WORK" "$KVER"
 
 # Keep MNT repo configured for apt inside the booted system
 cp "$WORK/sources.list" "$ROOTFS/etc/apt/sources.list"
@@ -350,6 +357,16 @@ cat > "$ROOTFS/etc/lilac/services.lisp" << 'EOF'
  :backoff-seconds 0.5
  :autostart t
  :description "Consolidated host daemon (networking, snapshots, power, audio, auth/policy, session manager)")
+
+(:name :lilac-power-input
+ :command ("/usr/local/bin/lilac-hostd" "--power-input" "--socket" "/run/lilac/hostd.sock")
+ :dependencies (:lilac-hostd :udev-trigger)
+ :readiness :immediate
+ :restart-policy :always
+ :max-restarts 5
+ :backoff-seconds 2.0
+ :autostart t
+ :description "Forward lid and sleep button edges to hostd policy")
 
 (:name :seatd
  :command ("/usr/sbin/seatd" "-g" "seat")

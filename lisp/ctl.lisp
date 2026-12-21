@@ -1959,7 +1959,9 @@ Returns a plist describing global socket/format options and the parsed command."
         (format stream "  Memory modes  ~A~%" (choices :mem-modes))
         (format stream "  Disk modes    ~A~@[ (active ~(~A~))~]~%" (choices :disk-modes)
                 (getf caps :disk-mode)))
-      (format stream "  Resume device ~A~%" (or (getf caps :resume-device) "unavailable"))))
+      (format stream "  Resume device ~A~@[ (offset ~D pages)~]~@[  ~(~A~)~]~%"
+              (or (getf caps :resume-device) "unavailable")
+              (getf caps :resume-offset) (getf caps :resume-storage))))
   (format stream "  Last wake (UTC)  ~A~%" (%ctl-format-timestamp (os-power-last-wake ps)))
   (if (os-power-batteries ps)
       (dolist (b (os-power-batteries ps))

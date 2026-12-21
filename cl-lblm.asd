@@ -33,6 +33,7 @@
      (:file "host-bundle")
      (:file "release")
      (:file "build-cli")
+     (:file "power-input")
      (:file "hostd")
      (:file "epoch-inventory")
      (:file "epoch-approval")

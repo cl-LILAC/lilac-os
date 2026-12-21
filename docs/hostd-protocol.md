@@ -142,6 +142,7 @@ Standard error `:type` keywords: `:invalid-args`, `:provider-not-found`, `:unkno
 
 ```sh
 lilac-hostd --serve [--socket /run/lilac/hostd.sock] [--no-auto-dhcp] [--resolv-conf /etc/resolv.conf] [--network-config /etc/lilac/network.sexp] [--os-generations-dir /var/lib/lilac/os-generations]
+lilac-hostd --power-input [--socket /run/lilac/hostd.sock]
 lilac-hostd --ctl /run/lilac/hostd.sock ping
 lilac-hostd --ctl /run/lilac/hostd.sock links
 lilac-hostd --ctl /run/lilac/hostd.sock snapshots
@@ -253,9 +254,8 @@ bridge as well as the skeleton.
 choices, current selections, resume device and usable `:targets`. See
 [Linux system sleep states](https://docs.kernel.org/admin-guide/pm/sleep-states.html)
 for the selector semantics. Disk operations require a configured resume
-device in `/sys/power/resume`. Verify persistent swap, capacity, any swap
-file offset and early boot image restoration separately before enabling
-hibernation. The stock installer does not provision that setup.
+device and [verified persistent swap](#persistent-resume-storage).
+The stock installer leaves this disabled.
 
 Send `:power-suspend` with `(:state :mem)` or another advertised target.
 The Linux provider uses sysfs directly under lilac-init. It never calls
@@ -304,7 +304,14 @@ Each of `lid`, `button` and `idle-action` takes a suffix of `-ac` or
 permissions as sleep. Hostd samples AC itself, ignores unknown power
 sources and applies the normal inhibitor and lock checks. The event source
 owns input monitoring, debouncing and resetting idle time on resume.
-Hostd does not open input devices.
+The hostd server does not open input devices. See the
+[lid and button service](#lid-and-button-service).
+
+PID 1 rejects suspend and hibernate with `:invalid-power-action`.
+Both Settings and Service Manager on LILAC need the session bridge.
+Older supervisors could power off when sent a suspend request.
+Upgrade the supervisor separately and keep direct sleep controls
+disabled until the corrected clients and bridge are installed.
 
 ### Session and service notifications
 
@@ -330,30 +337,104 @@ lock passphrase** if authentication is required. The stock empty passphrase
 allows Return to unlock. The compositor lock is independent of hostd's PAM
 session state.
 
-### Companion changes for existing checkouts
+### Lid and button service
 
-The current lilac-init `:system-power :suspend` path latches a shutdown
-action and falls through to power-off in `lisp/linux.lisp`. The LILAC
-composite backend routes sleep to hostd and the direct init client
-rejects it. Avoid Service Manager's direct sleep button until its separate
-backend is updated.
+Graphical manifests run `:lilac-power-input` as a separate supervised
+process using `lilac-hostd --power-input [--socket PATH]`. It rescans
+evdev capabilities every five seconds on x86-64 and ARM64. It applies
+per-descriptor filters without grabbing keyboards. A new SW_LID closure
+reports `:lid-close`. Both KEY_POWER and KEY_SLEEP presses report
+`:power-button`. Releases, repeats, opens and incomplete event batches
+cannot request sleep. It drops old descriptors and suppresses edges for
+two seconds after a request or detected wake. A rejected or timed-out
+request is never replayed. This service does not track user inactivity.
 
-* In lilac-init `lisp/protocol.lisp`, change the `:system-power` allowlist
-  to `(:stop :reboot :poweroff :halt)`. Remove `:suspend` from the table in
-  `docs/control-protocol.md`. Test that suspend returns
-  `:invalid-power-action` and leaves `supervisor-shutdown-action` unchanged.
-* In Generix `lisp/session.lisp`, make `%lilac-init-system-power` immediately
-  return `(values nil "Sleep requires a sleep backend")` for suspend and
-  hibernate, before opening the init socket. The installed bridge already
-  intercepts these actions in `trigger-session-power`.
-* In Generix `apps/service-manager/backends.lisp`, insert this guard after
-  `validate-power-action` in the `lilac-init-backend` method of
-  `svc-system-power`. It uses the same asynchronous hook as Settings.
+The hostd server alone chooses the target. It skips lid sleep with an
+enabled external DRM connector, even on battery. The button policy still
+applies. Stock lid and button actions are `ignore`. To opt in on battery,
+first check `power status`, `power policy` and `power inhibitors`. Record
+the current values, then set `lid-battery mem` or `button-battery mem`
+using `lilac-ctl power policy set`. Set the same keys back to `ignore`
+to disable them. Save work before testing and check the wake method.
+The Z13 ACPI lid reports SW_LID and its kernel offers s2idle. On a
+Classic Reform 2 with only keyboard and trackball inputs there is no
+lid edge. An input device or firmware exposing SW_LID is required.
+A declared key capability does not prove that a physical key emits it.
 
-```lisp
-(when (member action '(:suspend :hibernate))
-  (return-from svc-system-power
-    (if session:*session-power-backend-fn*
-        (session:trigger-session-power action)
-        (values nil "LILAC sleep bridge unavailable"))))
-```
+### Battery telemetry and the Reform image
+
+Hostd ignores absent and device-scoped supplies. It accepts a reported
+percentage in 0–100, including zero. Otherwise it tries matching energy,
+then charge counters, subtracting the advertised empty point. Pack voltage
+alone cannot establish charge. Explicit online readings win. Without one,
+unanimous Charging or Discharging identifies the source. Full and Not
+charging alone leave the source unknown, disabling automatic actions.
+
+On the Classic Reform 2, inspect the SPI modalias `spi:lpc11u24` and
+its driver symlink. An empty power-supply class with no bound driver
+cannot yield a battery reading. The
+[Debian Reform driver](https://packages.debian.org/sid/reform2-lpc-dkms)
+provides BAT0. Its gauge can have a low-end floor. Do not use the
+displayed percentage to calibrate a critical cut-off. The captured fixture
+contains no battery attributes. Tests of bound-driver readings use models.
+
+`scripts/build-reform2-image.sh` stages `reform2_lpc` after restoring the
+base cache, using `scripts/stage-reform-lpc`. The compiler and DKMS stay
+in a temporary ARM64 build root. If the configured archive has rolled
+past the pinned headers, supply a trusted matching module through
+`REFORM_LPC_MODULE` inside the builder or explicitly pin `KVER` to an
+available kernel with matching headers and rebuild the image. Verify
+the kernel release and SPI alias before coldplug. The helper checks
+both without inserting a module. Existing installations require a
+separate board-support update with the same checks. A v1 host bundle
+cannot add kernel modules.
+
+### Persistent resume storage
+
+This implementation supports a dedicated Linux swap partition on the
+same fixed GPT disk as the root partition. It never partitions, formats
+or resizes a disk. Keep a trusted boot chain and physical storage. Swap
+can expose the entire running session. Anyone able to replace a resume
+image could compromise the restored kernel. Do not start a different
+system or mount the filesystems of a hibernated session.
+
+1. Use an existing, trusted partition initialized as Linux swap with a
+   unique GPT partition GUID and enough space for RAM plus swap in use.
+   Check the **PARTUUID**, partition type and root disk with `lsblk`.
+   Keep a recovery boot entry. Update cl-init and rebuild its initrd
+   separately from the v1 host release.
+2. Add only `lilac.resume=PARTUUID=<GUID>` to the intended boot entry.
+   Do not combine with `resume`, `resume_offset`, `noresume`,
+   `nohibernate` or `hibernate` options. Boot that entry normally.
+   Before the first filesystem mount the initrd checks for a zero
+   page offset and a swap or hibernation signature. A returning image
+   restore or an ambiguous device enters recovery. Only clean swap is
+   activated. The initrd records its path and device number in
+   `/run/lilac-resume`.
+3. Read `lilac-ctl power status --sexp`. Check `:resume-offset 0`,
+   `:resume-storage :ready` and the actual `:targets`. Hostd verifies
+   the handoff against the kernel, block device, active partition in
+   `/proc/swaps` and at least MemTotal KiB of free space in that partition.
+   It checks again after lock and sync. Zram and swap files cannot
+   qualify. Unconfigured, unverified, inactive, insufficient-space or
+   invalid-offset states disable disk and hybrid sleep.
+4. To disable the feature after a successful resume, remove the argument
+   and reboot normally. If abandoning a failed restore, invalidate the
+   saved image offline before a clean boot. Never retry a stale image
+   after mounting its filesystems.
+
+To exercise early boot offline, run `make smoke-qemu-resume` with
+`LILAC_INIT` pointing at the matching checkout. Set `RESUME_MODULES`
+to an x86-64 kernel directory containing vmlinuz, modules.dep and the
+matching virtio and Btrfs modules. The test requires QEMU, a static C
+toolchain, util-linux and btrfs-progs with `mkfs.btrfs --subvol`.
+It creates a disposable GPT disk, verifies the cold handoff after
+switch-root, and checks that conflicting options and a damaged swap
+header enter recovery. It never requests sleep or restores a real image.
+
+For future swap-file support, a Btrfs swap file must be preallocated,
+uncompressed, NOCOW, on one device with a single data profile and outside
+snapshotted subvolumes. Its physical **page** offset must be revalidated
+with `btrfs inspect-internal map-swapfile -r` after changes. A logical
+`filefrag` offset is unsafe. See [Btrfs swap files](https://btrfs.readthedocs.io/en/latest/Swapfile.html)
+and [Linux software suspend](https://docs.kernel.org/power/swsusp.html).
