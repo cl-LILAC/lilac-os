@@ -81,6 +81,7 @@ image/headless/mkosi.extra/usr/local/bin/shutdown
 image/headless/mkosi.extra/usr/local/libexec/lilac-spawn
 image/headless/mkosi.extra/usr/local/libexec/lilac-auth
 image/headless/mkosi.extra/etc/lilac/watson-lan-caddy-ca.crt
+image/headless/mkosi.extra/usr/local/share/lilac/stock/
 *.fasl
 *.core
 *.raw

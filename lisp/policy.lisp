@@ -15,7 +15,7 @@
   '((:match (:uid 0) :ops :all :action :allow)
     (:match :any
      :ops (:ping :list-providers :net-links :net-routes :net-dns :net-status
-           :os-list :power-status :power-policy :power-inhibitors :power-watch :audio-status
+           :os-list :host-status :power-status :power-policy :power-inhibitors :power-watch :audio-status
            :auth-status :auth-verify :auth-revoke
            :session-list :session-get :session-login :session-unlock
            :session-lock :session-logout)

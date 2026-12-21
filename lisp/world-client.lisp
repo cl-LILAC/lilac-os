@@ -384,3 +384,54 @@ Reporting a match never selects another root or changes the user's home."
            (dolist (suffix '(".index.sexp" ".index.sexp.sig" ""))
              (sb-posix:rename (concatenate 'string dest suffix) (concatenate 'string cache suffix)))
            (list :id id :bundle-path cache :proof proof)))))))
+
+(defun %headless-host-cache-path (sha)
+  (if (zerop (sb-posix:geteuid))
+      (let ((dir "/var/lib/lilac/host-cache"))
+        (ensure-directories-exist (format nil "~A/" dir))
+        (format nil "~A/headless-host-~A.tar.zst" dir sha))
+      (%world-data-path (format nil "bundles/headless-host-~A.tar.zst" sha))))
+
+(defun %fetch-headless-host (registry &key id sha256 channel)
+  "Pull and verify a signed standalone headless-host v2 archive from a system-trusted registry."
+  (let* ((reg-name (or registry
+                       (let ((providers (ignore-errors
+                                          (load-registry-providers :path *default-registries-config-path*))))
+                         (when providers (registry-name (first providers))))))
+         (effective-channel (or channel (default-registry-channel :headless-host))))
+    (unless (and reg-name (%world-system-keys reg-name))
+      (%reg-error :verify "Headless host updates require a system-trusted registry in /etc/lilac/registries.sexp"))
+    (when sha256
+      (unless (%reg-hex64-p sha256)
+        (%reg-error :verify "Invalid --sha256 digest ~S" sha256)))
+    (let* ((provider (resolve-registry-provider reg-name :config-path *default-registries-config-path*))
+           (plan (plan-generation-pull provider :channel effective-channel
+                                       :gen-id (when id (%headless-host-id id))
+                                       :require-signature t
+                                       :include-receipt t))
+           (resolved-id (%headless-host-id (getf plan :id)))
+           (resolved-sha (getf plan :sha256)))
+      (unless (and (eq (getf plan :slot) :headless-host)
+                   (or (null sha256) (equal sha256 resolved-sha))
+                   (<= 1 (getf plan :size-bytes) (* 256 1024 1024)))
+        (%reg-error :verify "Invalid or mismatched headless-host release on ~A" effective-channel))
+      (let* ((cache (%headless-host-cache-path resolved-sha))
+             (staging-parent (subseq cache 0 (position #\/ cache :from-end t)))
+             (dir (format nil "~A/.stage-~A" staging-parent (%reg-next-nonce))))
+        (ensure-directories-exist (format nil "~A/" staging-parent))
+        (sb-posix:mkdir dir #o700)
+        (unwind-protect
+             (let ((dest (format nil "~A/headless-host.tar.zst" dir)))
+               (fetch-verified-generation-bundle provider plan dest)
+               (let ((proof (%write-world-receipt dest plan)))
+                 (dolist (suffix '(".index.sexp" ".index.sexp.sig" ""))
+                   (sb-posix:rename (concatenate 'string dest suffix)
+                                    (concatenate 'string cache suffix)))
+                 (list :id resolved-id
+                       :registry reg-name
+                       :channel effective-channel
+                       :sha256 resolved-sha
+                       :size-bytes (getf plan :size-bytes)
+                       :bundle-path cache
+                       :proof proof)))
+          (%reg-remove-tree dir))))))

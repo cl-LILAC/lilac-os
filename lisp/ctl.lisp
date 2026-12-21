@@ -1339,6 +1339,68 @@
                          :dropin-dir-supplied dropin-dir-supplied
                          :reload reload)))))
 
+(defun %ctl-parse-host (rest base)
+  "Parse `lilac-ctl host <status|list|pull|stage> [options]`."
+  (let* ((sub-str (or (first rest) "status"))
+         (sub (%ctl-to-keyword sub-str))
+         (tail (if rest (rest rest) nil))
+         (registry nil) (id nil) (sha256 nil) (channel nil)
+         (dry-run nil) (sexp (getf base :sexp)))
+    (unless (member sub '(:status :list :pull :stage) :test #'eq)
+      (return-from %ctl-parse-host
+        (%ctl-parse-error base "Unknown host subcommand ~S (expected status, list, pull, or stage)" sub-str)))
+    (flet ((need-val (flag)
+             (unless tail
+               (return-from %ctl-parse-host
+                 (%ctl-parse-error base "Missing argument after ~A" flag)))
+             (pop tail)))
+      (loop while tail do
+        (let ((tok (pop tail)))
+          (cond
+            ((string= tok "--sexp") (setf sexp t))
+            ((string= tok "--dry-run")
+             (unless (eq sub :stage)
+               (return-from %ctl-parse-host
+                 (%ctl-parse-error base "--dry-run is only valid for host stage")))
+             (setf dry-run t))
+            ((string= tok "--registry")
+             (unless (member sub '(:list :pull :stage) :test #'eq)
+               (return-from %ctl-parse-host
+                 (%ctl-parse-error base "--registry is not valid for host status")))
+             (setf registry (need-val tok)))
+            ((string= tok "--channel")
+             (unless (member sub '(:list :pull :stage) :test #'eq)
+               (return-from %ctl-parse-host
+                 (%ctl-parse-error base "--channel is not valid for host status")))
+             (setf channel (need-val tok)))
+            ((string= tok "--id")
+             (unless (member sub '(:pull :stage) :test #'eq)
+               (return-from %ctl-parse-host
+                 (%ctl-parse-error base "--id is only valid for host pull or host stage")))
+             (setf id (need-val tok)))
+            ((string= tok "--sha256")
+             (unless (member sub '(:pull :stage) :test #'eq)
+               (return-from %ctl-parse-host
+                 (%ctl-parse-error base "--sha256 is only valid for host pull or host stage")))
+             (setf sha256 (need-val tok)))
+            ((and (plusp (length tok)) (char= (char tok 0) #\-))
+             (return-from %ctl-parse-host
+               (%ctl-parse-error base "Unknown host option: ~A" tok)))
+            ((and (member sub '(:pull :stage) :test #'eq) (null id))
+             (setf id tok))
+            (t
+             (return-from %ctl-parse-host
+               (%ctl-parse-error base "Unexpected host argument: ~A" tok)))))))
+    (let ((opts (copy-list base)))
+      (setf (getf opts :sexp) sexp)
+      (append opts (list :command :host
+                         :subcommand sub
+                         :registry registry
+                         :id id
+                         :sha256 sha256
+                         :channel channel
+                         :dry-run dry-run)))))
+
 (defun parse-ctl-args (argv)
   "Pure argument parser for lilac-ctl (ARGV excludes the program name).
 Returns a plist describing global socket/format options and the parsed command."
@@ -1419,6 +1481,7 @@ Returns a plist describing global socket/format options and the parsed command."
           (:world      (%ctl-parse-world tail base))
           (:pkg        (%ctl-parse-pkg tail base))
           (:gen        (%ctl-parse-gen tail base))
+          (:host       (%ctl-parse-host tail base))
           (:os         (%ctl-parse-os tail base))
           (:mounts     (%ctl-parse-no-arg-command :mounts tail base))
           (:net        (%ctl-parse-net tail base))
@@ -1697,7 +1760,8 @@ Returns a plist describing global socket/format options and the parsed command."
   (format stream "  auth [status|login [--password-stdin] [--ttl SECS]|revoke]~%")
   (format stream "  do [--working-dir DIR] [--env KEY=VALUE] [--] <cmd> [args...]~%")
   (format stream "  session [list|status <id>|login <user> [--password-stdin] [--seat S] [--vt N] [-- cmd...]|logout <id>|lock <id>|unlock <id> [--password-stdin]]~%")
-  (format stream "  greeter [--seat S] [--vt N] [--once] [-- cmd...]~%"))
+  (format stream "  greeter [--seat S] [--vt N] [--once] [-- cmd...]~%")
+  (format stream "  host [status|list [--registry R]|pull [--registry R] [--id ID] [--sha256 SHA]|stage [--registry R] [--id ID] [--sha256 SHA] [--dry-run]]~%"))
 
 (defun %ctl-print-services-table (services stream)
   (if (null services)
@@ -3026,6 +3090,74 @@ output to STREAM. Returns (values structured-result exit-code)."
                       (format stream "Unlocked session ~A (state: ~A).~%"
                               (os-session-id sess)
                               (%ctl-str (os-session-state sess)))))))))
+
+        (:host
+         (ecase (getf parsed-opts :subcommand)
+           (:status
+            (let ((st (%world-rpc backend :host-status nil)))
+              (emit st
+                    (lambda ()
+                      (format stream "Host profile:  ~A~%" (%ctl-str (getf st :profile)))
+                      (format stream "Running OS:    ~A (active: ~A, known-good: ~A~@[, trial: ~A~])~%"
+                              (%ctl-str (getf st :running))
+                              (%ctl-str (getf st :active))
+                              (%ctl-str (getf st :known-good))
+                              (getf st :trial))
+                      (format stream "Stock base:    ~A~@[ (format ~D)~]~%"
+                              (%ctl-str (getf st :baseline-id))
+                              (getf st :baseline-format))
+                      (let ((tr (getf st :host-trial)))
+                        (when tr
+                          (format stream "Host trial:    ~A (~A, ~:[unhealthy~;healthy~], ~D/~Ds)~%"
+                                  (%ctl-str (getf tr :id))
+                                  (%ctl-str (getf tr :mode))
+                                  (getf tr :healthy-p)
+                                  (or (getf tr :elapsed-seconds) 0)
+                                  (or (getf tr :required-seconds) 30))))
+                      (when (getf st :notice)
+                        (format stream "Notice:        ~A~%" (getf st :notice)))))))
+           (:list
+            (let* ((reg (or (getf parsed-opts :registry)
+                            (let ((providers (ignore-errors
+                                               (load-registry-providers :path *default-registries-config-path*))))
+                              (when providers (registry-name (first providers))))))
+                   (provider (resolve-registry-provider reg :config-path *default-registries-config-path*))
+                   (ch (or (getf parsed-opts :channel) (default-registry-channel :headless-host))))
+              (multiple-value-bind (entries _sig _idx)
+                  (list-remote-generations provider :channel ch :require-signature t)
+                (declare (ignore _sig _idx))
+                (emit entries (lambda () (%ctl-print-remote-generations-table entries stream))))))
+           (:pull
+            (let ((pulled (%fetch-headless-host (getf parsed-opts :registry)
+                                                :id (getf parsed-opts :id)
+                                                :sha256 (getf parsed-opts :sha256)
+                                                :channel (getf parsed-opts :channel))))
+              (emit pulled
+                    (lambda ()
+                      (format stream "Pulled & verified ~A from ~A/~A~%"
+                              (getf pulled :id) (getf pulled :registry) (getf pulled :channel))
+                      (format stream "  SHA256: ~A~%  Cached: ~A~%"
+                              (getf pulled :sha256) (getf pulled :bundle-path))))))
+           (:stage
+            (let* ((pulled (%fetch-headless-host (getf parsed-opts :registry)
+                                                 :id (getf parsed-opts :id)
+                                                 :sha256 (getf parsed-opts :sha256)
+                                                 :channel (getf parsed-opts :channel)))
+                   (res (%world-rpc backend :host-stage
+                                    (list :bundle-path (getf pulled :bundle-path)
+                                          :proof (getf pulled :proof)
+                                          :dry-run (getf parsed-opts :dry-run)))))
+              (emit res
+                    (lambda ()
+                      (if (getf res :dry-run)
+                          (format stream "Dry-run OK: would stage ~A (~A, ~D files, sha256 ~A) replacing ~A for a 1-boot ~Ds auto-confirm trial.~%"
+                                  (getf res :id) (getf res :registry)
+                                  (or (getf res :file-count) 0)
+                                  (subseq (or (getf res :sha256) "") 0 (min 12 (length (or (getf res :sha256) ""))))
+                                  (getf res :previous) (or (getf res :confirm-seconds) 30))
+                          (format stream "Staged ~A (previous: ~A, 1-boot trial).~%Reboot to boot into the trial; auto-confirms after ~Ds with 6 core services + non-loopback IP.~%"
+                                  (getf res :id) (getf res :previous)
+                                  (or (getf res :confirm-seconds) 30)))))))))
 
         (:greeter
          (multiple-value-bind (sess status)

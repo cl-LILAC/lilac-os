@@ -31,11 +31,11 @@
                      rows))
     (nreverse rows)))
 
-(defun %build-compute-abi-requires (&key no-abi-requires abi-glibc abi-wlroots)
+(defun %build-compute-abi-requires (&key no-abi-requires abi-glibc abi-wlroots (include-wlroots t))
   (unless no-abi-requires
     (let* ((detected (host-abi-requires))
            (glibc (or abi-glibc (getf detected :glibc-min)))
-           (wlr (or abi-wlroots (getf detected :wlroots))))
+           (wlr (or abi-wlroots (when include-wlroots (getf detected :wlroots)))))
       (append (when glibc (list :glibc-min glibc))
               (when wlr (list :wlroots wlr))))))
 
@@ -115,6 +115,8 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
   (format stream "  desktop [options]              Build, install, or push a :desktop generation bundle~%")
   (format stream "  host host-ID OUTPUT.tar.zst    Pack hardware userspace from a built checkout~%")
   (format stream "  host-baseline ROOT             Record stock files in a staged hardware image~%")
+  (format stream "  headless-host ID OUTPUT.tar.zst Pack standalone v2 headless host userspace~%")
+  (format stream "  headless-host-baseline ROOT    Record v2 stock files in a staged headless image~%")
   (format stream "  publish <bundle.tar.zst> ...   Sign and publish an existing generation bundle archive~%")
   (format stream "  pkg [options]                  Build and optionally publish a Tier 2 live Generix package~%")
   (format stream "  release <mode> --spec FILE ... Coordinated multi-arch fixture, preflight, publish or verify~%~%")
@@ -386,6 +388,15 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
        (return-from parse-build-cli-args (list :mode :host :id (second argv) :output (third argv))))
       ((and (string= first-arg "host-baseline") (= 2 (length argv)))
        (return-from parse-build-cli-args (list :mode :host-baseline :root (second argv))))
+      ((and (string= first-arg "headless-host") (= 3 (length argv)))
+       (return-from parse-build-cli-args (list :mode :headless-host :id (second argv) :output (third argv))))
+      ((and (string= first-arg "headless-host-baseline") (member (length argv) '(2 3)))
+       (if (and (= 3 (length argv)) (string/= (third argv) "--allow-live-root"))
+           (return-from parse-build-cli-args
+             (list :mode :error :error (format nil "Unknown option ~S for headless-host-baseline" (third argv))))
+           (return-from parse-build-cli-args
+             (list :mode :headless-host-baseline :root (second argv)
+                   :allow-live-root (and (= 3 (length argv)) t)))))
       ((string= first-arg "publish")
        (return-from parse-build-cli-args (%build-parse-publish-args (rest argv))))
       ((string= first-arg "pkg")
@@ -394,7 +405,7 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
        (return-from parse-build-cli-args (%build-parse-release-args (rest argv))))
       ((string/= first-arg "desktop")
        (return-from parse-build-cli-args
-         (list :mode :error :error (format nil "Unknown subcommand ~S (expected desktop, host, host-baseline, publish, pkg or release)" first-arg))))))
+         (list :mode :error :error (format nil "Unknown subcommand ~S (expected desktop, host, host-baseline, headless-host, headless-host-baseline, publish, pkg or release)" first-arg))))))
   (let ((plan-only nil)
         (install-p nil)
         (activate-p nil)
@@ -514,15 +525,26 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
                    (getf opts :error)))
        (finish-output *error-output*)
        (sb-ext:exit :code 2))
-      ((:host :host-baseline)
+      ((:host :host-baseline :headless-host :headless-host-baseline)
        (handler-case
            (progn
-             (if (eq mode :host)
-                 (format t "~A~%" (%build-host (getf opts :id) (getf opts :output)))
-                 (let ((root (namestring (truename (getf opts :root)))))
-                   (when (equal root "/") (error "Refusing to baseline the live root"))
-                   (setf root (string-right-trim "/" root))
-                   (%host-write-stock root (%host-manifest "host-image" (%host-file-digests root)))))
+             (ecase mode
+               (:host
+                (format t "~A~%" (%build-host (getf opts :id) (getf opts :output))))
+               (:host-baseline
+                (let ((root (namestring (truename (getf opts :root)))))
+                  (when (equal root "/") (error "Refusing to baseline the live root"))
+                  (setf root (string-right-trim "/" root))
+                  (%host-write-stock root (%host-manifest "host-image" (%host-file-digests root)))))
+               (:headless-host
+                (format t "~A~%" (%build-headless-host (getf opts :id) (getf opts :output))))
+               (:headless-host-baseline
+                (let ((root (namestring (truename (getf opts :root)))))
+                  (when (and (equal root "/") (not (getf opts :allow-live-root)))
+                    (error "Refusing to baseline the live root without --allow-live-root"))
+                  (setf root (string-right-trim "/" root))
+                  (%host-write-stock root (%headless-host-manifest "headless-host-image"
+                                                                   (%headless-host-file-digests root))))))
              (sb-ext:exit :code 0))
          (error (e) (format *error-output* "Host build failed. ~A~%" e) (sb-ext:exit :code 1))))
       (:pkg
@@ -617,7 +639,8 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
                   (abi-req (%build-compute-abi-requires
                             :no-abi-requires (getf opts :no-abi-requires)
                             :abi-glibc (getf opts :abi-glibc)
-                            :abi-wlroots (getf opts :abi-wlroots)))
+                            :abi-wlroots (getf opts :abi-wlroots)
+                            :include-wlroots (not (eq slot :headless-host))))
                   (progress-fn
                     (lambda (ev)
                       (if sexp
@@ -634,7 +657,9 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
                         :gen-id (getf opts :id)
                         :description (getf opts :description)
                         :abi-requires abi-req
-                        :git (when (eq slot :host) (%host-publish-source provider opts arch channel))
+                        :git (cond
+                               ((eq slot :host) (%host-publish-source provider opts arch channel))
+                               ((eq slot :headless-host) (%headless-host-publish-source opts arch channel)))
                         :signing-key signing-key
                         :set-latest (getf opts :set-latest)
                         :on-progress progress-fn))

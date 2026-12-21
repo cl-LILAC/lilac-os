@@ -479,7 +479,7 @@ Returns NIL when allowed, or a hostd error reply plist when denied/auth-required
 
 (defparameter *hostd-readonly-ops*
   '(:ping :list-providers :net-links :net-routes :net-dns :net-status
-    :os-list :power-status :power-policy :power-inhibitors :power-watch :audio-status :world-status :epoch-inventory :epoch-result
+    :os-list :host-status :power-status :power-policy :power-inhibitors :power-watch :audio-status :world-status :epoch-inventory :epoch-result
     :auth-status :auth-verify :auth-revoke
     :session-list :session-get :session-login :session-unlock
     :session-lock :session-logout))
@@ -1054,6 +1054,14 @@ Returns (values actual-peer policy-peer)."
              (if p
                  (list :id id :ok t
                        :result (mapcar #'%os-snapshot->plist (provider-list-snapshots p)))
+                 (%hostd-error-reply id :provider-not-found "No :snapshot provider registered"))))
+          (:host-status
+           (list :id id :ok t :result (%host-status-report srv)))
+          (:host-stage
+           (let ((p (%require-snapshot-provider srv)))
+             (if p
+                 (list :id id :ok t
+                       :result (%headless-host-stage-direct p args actual-peer))
                  (%hostd-error-reply id :provider-not-found "No :snapshot provider registered"))))
           (:os-create
            (let ((p (%require-snapshot-provider srv)))

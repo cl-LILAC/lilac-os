@@ -29,7 +29,7 @@ DESKTOP_GEN := image/desktop/mkosi.extra/var/lib/lilac/generations/desktop/gen-0
 HARDWARE_GEN := image/hardware/mkosi.extra/var/lib/lilac/generations/desktop/gen-001
 INITRD_IMG   := build/lilac-initrd.cpio.zst
 
-.PHONY: test test-replica test-world-runtime build-auth build-logd build-hostd build-ctl build-install build-builder build-glish build-generix-core build-bins build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial smoke-qemu-install stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop stage-hardware image-hardware image-hardware-fresh qemu-hardware smoke-qemu-hardware stage-headless image-headless image-headless-fresh qemu-headless smoke-qemu-headless image boot-qemu clean
+.PHONY: test test-replica test-world-runtime build-auth build-logd build-hostd build-ctl build-install build-builder build-glish build-generix-core build-bins build-initrd check-image-tools stage-minimal image-minimal image-minimal-fresh qemu-serial smoke-qemu-serial smoke-qemu-install stage-desktop image-desktop image-desktop-fresh qemu-desktop smoke-qemu-desktop stage-hardware image-hardware image-hardware-fresh qemu-hardware smoke-qemu-hardware stage-headless image-headless image-headless-fresh qemu-headless smoke-qemu-headless smoke-qemu-headless-update image boot-qemu clean
 
 test: build-auth
 	@test -x "$(LILAC_INIT)/build/cl-init" || $(MAKE) -C "$(LILAC_INIT)" all
@@ -432,6 +432,9 @@ qemu-headless:
 smoke-qemu-headless:
 	./scripts/smoke-qemu-headless.sh
 
+smoke-qemu-headless-update:
+	./scripts/smoke-qemu-headless-update.sh
+
 image: check-image-tools
 	cd image && mkosi build
 
@@ -527,4 +530,5 @@ clean:
 		image/headless/mkosi.extra/usr/local/bin/halt \
 		image/headless/mkosi.extra/usr/local/bin/shutdown \
 		image/headless/mkosi.extra/usr/local/libexec/lilac-spawn \
-		image/headless/mkosi.extra/usr/local/libexec/lilac-auth
+		image/headless/mkosi.extra/usr/local/libexec/lilac-auth \
+		image/headless/mkosi.extra/usr/local/share/lilac/stock

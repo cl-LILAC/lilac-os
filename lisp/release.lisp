@@ -24,27 +24,44 @@
 
 (defun %release-target-id (spec slot)
   (ecase slot
-    (:desktop (getf spec :desktop-id))
+    (:desktop (or (getf spec :desktop-id)
+                  (%reg-error :validate "Release spec includes a :desktop target without :desktop-id")))
     (:host (or (getf spec :host-id)
-               (%reg-error :validate "Release spec includes a :host target without :host-id")))))
+               (%reg-error :validate "Release spec includes a :host target without :host-id")))
+    (:headless-host (or (getf spec :headless-host-id)
+                        (%reg-error :validate "Release spec includes a :headless-host target without :headless-host-id")))))
 
-(defun %release-normalize-abi (arch abi-plist)
-  (let* ((raw (or abi-plist
+(defun %release-normalize-abi (arch abi-plist &optional (slot :desktop))
+  (let* ((headless-p (eq slot :headless-host))
+         (raw (or abi-plist
                   (when (eq arch (detect-host-arch))
                     (let ((h (detect-host-abi)))
-                      (list :glibc-min (getf h :glibc) :wlroots (getf h :wlroots))))))
+                      (if headless-p
+                          (list :glibc-min (getf h :glibc))
+                          (list :glibc-min (getf h :glibc) :wlroots (getf h :wlroots)))))))
          (glibc (getf raw :glibc-min))
          (wlroots (getf raw :wlroots)))
-    (unless (and (%reg-unique-plist-p raw)
-                 (stringp glibc) (plusp (length glibc))
-                 (stringp wlroots) (plusp (length wlroots)))
-      (%reg-error :validate "Target ~A requires explicit (:glibc-min ... :wlroots ...) ABI metadata" arch))
-    (list :glibc-min glibc :wlroots wlroots)))
+    (if headless-p
+        (progn
+          (unless (and (%reg-unique-plist-p raw)
+                       (stringp glibc) (plusp (length glibc))
+                       (or (null wlroots) (and (stringp wlroots) (plusp (length wlroots)))))
+            (%reg-error :validate "Headless target ~A requires (:glibc-min ...) ABI metadata" arch))
+          (if wlroots
+              (list :glibc-min glibc :wlroots wlroots)
+              (list :glibc-min glibc)))
+        (progn
+          (unless (and (%reg-unique-plist-p raw)
+                       (stringp glibc) (plusp (length glibc))
+                       (stringp wlroots) (plusp (length wlroots)))
+            (%reg-error :validate "Target ~A requires explicit (:glibc-min ... :wlroots ...) ABI metadata" arch))
+          (list :glibc-min glibc :wlroots wlroots)))))
 
 (defun %release-host-abi-for-check (arch abi-requires)
-  (list :arch arch
-        :glibc (getf abi-requires :glibc-min)
-        :wlroots (getf abi-requires :wlroots)))
+  (append (list :arch arch
+                :glibc (getf abi-requires :glibc-min))
+          (when (getf abi-requires :wlroots)
+            (list :wlroots (getf abi-requires :wlroots)))))
 
 (defun %release-validate-spec (spec-path)
   (unless (%build-file-p spec-path)
@@ -56,20 +73,26 @@
     (unless (%reg-unique-plist-p raw)
       (%reg-error :validate "Release spec must be a unique-key plist"))
     (%reg-check-known-keys
-     raw '(:format :desktop-id :host-id :description :host-description
-           :expected-git :preserve-defaults :targets)
+     raw '(:format :desktop-id :host-id :headless-host-id :description :host-description
+           :headless-host-description :expected-git :preserve-defaults :targets)
      :validate "release spec")
     (unless (eql 1 (getf raw :format))
       (%reg-error :validate "Unsupported release spec :format ~S (expected 1)" (getf raw :format)))
     (let ((desktop-id (getf raw :desktop-id))
           (host-id (getf raw :host-id))
+          (headless-host-id (getf raw :headless-host-id))
           (targets (getf raw :targets))
           (seen nil))
-      (unless (%slug-p desktop-id)
-        (%reg-error :validate "Invalid :desktop-id ~S" desktop-id))
+      (when desktop-id
+        (unless (%slug-p desktop-id)
+          (%reg-error :validate "Invalid :desktop-id ~S" desktop-id)))
       (when host-id (%host-id host-id))
+      (when headless-host-id (%headless-host-id headless-host-id))
       (unless (and (listp targets) (plusp (length targets)))
         (%reg-error :validate "Release spec requires a non-empty :targets list"))
+      (when (and (null desktop-id)
+                 (some (lambda (tgt) (member (getf tgt :slot) '(:desktop :host) :test #'eq)) targets))
+        (%reg-error :validate "Invalid :desktop-id ~S" desktop-id))
       (dolist (tgt targets)
         (unless (%reg-unique-plist-p tgt)
           (%reg-error :validate "Each target must be a plist"))
@@ -78,20 +101,23 @@
         (let ((arch (getf tgt :arch)) (slot (getf tgt :slot)))
           (unless (member arch *registry-allowed-arches* :test #'eq)
             (%reg-error :validate "Unsupported target :arch ~S" arch))
-          (unless (member slot '(:desktop :host) :test #'eq)
-            (%reg-error :validate "Unsupported target :slot ~S (expected :desktop or :host)" slot))
+          (unless (member slot '(:desktop :host :headless-host) :test #'eq)
+            (%reg-error :validate "Unsupported target :slot ~S (expected :desktop, :host, or :headless-host)" slot))
           (let ((key (cons arch slot)))
             (when (member key seen :test #'equal)
               (%reg-error :validate "Duplicate target (~S ~S)" arch slot))
             (push key seen))))
       ;; Order desktops before hosts so host pairing checks always find the desktop first.
       (let ((ordered (append (remove-if-not (lambda (x) (eq :desktop (getf x :slot))) targets)
-                             (remove-if-not (lambda (x) (eq :host (getf x :slot))) targets))))
+                             (remove-if-not (lambda (x) (eq :host (getf x :slot))) targets)
+                             (remove-if-not (lambda (x) (eq :headless-host (getf x :slot))) targets))))
         (values (list :base-dir base-dir
                       :desktop-id desktop-id
                       :host-id host-id
+                      :headless-host-id headless-host-id
                       :description (getf raw :description)
                       :host-description (getf raw :host-description)
+                      :headless-host-description (getf raw :headless-host-description)
                       :expected-git (getf raw :expected-git)
                       :preserve-defaults (getf raw :preserve-defaults)
                       :targets ordered)
@@ -132,32 +158,42 @@
       (%reg-error :verify "Missing candidate archive ~A" bundle))
     (let* ((digest (compute-file-sha256 bundle))
            (manifest (%release-read-manifest bundle id manifest-path))
-           (abi (%release-normalize-abi arch (getf target :abi))))
+           (abi (%release-normalize-abi arch (getf target :abi) slot))
+           (expected-format (if (eq slot :headless-host) 2 1)))
       (when sums-path (%release-verify-sums sums-path bundle digest))
-      (unless (and (eql 1 (getf manifest :format))
+      (unless (and (eql expected-format (getf manifest :format))
                    (equal id (getf manifest :id))
                    (eq arch (getf manifest :arch))
                    (eq slot (getf manifest :slot)))
         (%reg-error :verify "Manifest mismatch for ~A (~S ~S)" bundle arch slot))
       (let ((git nil) (desc nil))
-        (if (eq slot :host)
-            (progn
-              (unless (equal (mapcar #'first (getf manifest :files))
-                             (mapcar #'first (%host-files-for-arch arch)))
-                (%reg-error :verify "Host manifest file table differs from *host-files* in ~A" bundle))
-              (setf desc (or (getf target :description)
-                             (getf spec :host-description)
-                             "LILAC hardware host generation")))
-            (progn
-              (setf git (%build-git-revs-to-registry-git (getf manifest :git-revs)))
-              (when (some (lambda (item) (getf item :dirty-p)) git)
-                (%reg-error :verify "Desktop archive ~A was built from dirty sources" bundle))
-              (when (getf spec :expected-git)
-                (%release-check-expected-git git (getf spec :expected-git)))
-              (setf desc (or (getf target :description)
-                             (getf spec :description)
-                             (getf manifest :description)
-                             "Self-contained LILAC Generix desktop generation"))))
+        (cond
+          ((eq slot :host)
+           (unless (equal (mapcar #'first (getf manifest :files))
+                          (mapcar #'first (%host-files-for-arch arch)))
+             (%reg-error :verify "Host manifest file table differs from *host-files* in ~A" bundle))
+           (setf desc (or (getf target :description)
+                          (getf spec :host-description)
+                          "LILAC hardware host generation")))
+          ((eq slot :headless-host)
+           (unless (and (eq :headless (getf manifest :profile))
+                        (equal (mapcar #'first (getf manifest :files))
+                               (mapcar #'first (%headless-host-files-for-arch arch))))
+             (%reg-error :verify "Headless host manifest file table differs from *headless-host-files* in ~A" bundle))
+           (setf desc (or (getf target :description)
+                          (getf spec :headless-host-description)
+                          (getf spec :host-description)
+                          "LILAC headless host generation")))
+          (t
+           (setf git (%build-git-revs-to-registry-git (getf manifest :git-revs)))
+           (when (some (lambda (item) (getf item :dirty-p)) git)
+             (%reg-error :verify "Desktop archive ~A was built from dirty sources" bundle))
+           (when (getf spec :expected-git)
+             (%release-check-expected-git git (getf spec :expected-git)))
+           (setf desc (or (getf target :description)
+                          (getf spec :description)
+                          (getf manifest :description)
+                          "Self-contained LILAC Generix desktop generation"))))
         (list :arch arch :slot slot :id id :channel channel
               :bundle bundle :digest digest :abi abi :git git :description desc)))))
 
@@ -218,15 +254,21 @@
                  (equal (getf candidate :abi) (getf plan :abi-requires))
                  (equal (getf candidate :digest) (getf plan :sha256)))
       (%reg-error :verify "Signed pull plan mismatch for ~A/~A" ch id))
-    (if (eq slot :host)
-        (let ((want (list :id (getf spec :desktop-id)
-                          :channel (default-registry-channel :desktop arch)
-                          :sha256 (gethash arch desktop-hashes))))
-          (unless (equal (%host-recommendation entry) want)
-            (%reg-error :verify "Host ~A recommendation mismatch: got ~S, expected ~S"
-                        id (%host-recommendation entry) want)))
-        (unless (equal (getf candidate :git) (getf entry :git))
-          (%reg-error :verify "Desktop ~A :git metadata mismatch" id)))
+    (cond
+      ((eq slot :host)
+       (let ((want (list :id (getf spec :desktop-id)
+                         :channel (default-registry-channel :desktop arch)
+                         :sha256 (gethash arch desktop-hashes))))
+         (unless (equal (%host-recommendation entry) want)
+           (%reg-error :verify "Host ~A recommendation mismatch: got ~S, expected ~S"
+                       id (%host-recommendation entry) want))))
+      ((eq slot :headless-host)
+       ;; Standalone v2 headless host has no desktop recommendation pin.
+       (when (%host-recommendation entry)
+         (%reg-error :verify "Headless host ~A unexpectedly carries a desktop recommendation" id)))
+      (t
+       (unless (equal (getf candidate :git) (getf entry :git))
+         (%reg-error :verify "Desktop ~A :git metadata mismatch" id))))
     (when proof-dir
       (let ((dir (format nil "~A/~(~A~)/~A" (string-right-trim "/" proof-dir) arch id)))
         (ensure-directories-exist (format nil "~A/" dir))
@@ -291,14 +333,19 @@
       (dolist (c candidates)
         (let* ((arch (getf c :arch)) (slot (getf c :slot))
                (ch (getf c :channel)) (id (getf c :id))
-               (git (if (eq slot :host)
-                        (%host-publish-source
-                         provider
-                         (list :id id :bundle-path (getf c :bundle)
-                               :desktop-id (getf spec :desktop-id)
-                               :desktop-sha256 (gethash arch desktop-hashes))
-                         arch ch)
-                        (getf c :git)))
+               (git (cond
+                      ((eq slot :host)
+                       (%host-publish-source
+                        provider
+                        (list :id id :bundle-path (getf c :bundle)
+                              :desktop-id (getf spec :desktop-id)
+                              :desktop-sha256 (gethash arch desktop-hashes))
+                        arch ch))
+                      ((eq slot :headless-host)
+                       (%headless-host-publish-source
+                        (list :id id :bundle-path (getf c :bundle))
+                        arch ch))
+                      (t (getf c :git))))
                (res (publish-generation-to-registry
                      provider :channel ch :slot slot :arch arch :gen-id id
                      :bundle-path (getf c :bundle) :description (getf c :description)
@@ -346,8 +393,12 @@
                          (provider (make-local-dir-registry-provider
                                     :root-dir tmp :name "fixture" :trusted-keys (list pub)))
                          (seeded-defaults (or (getf spec :preserve-defaults)
-                                              (loop for c in candidates when (eq :desktop (getf c :slot))
-                                                    collect (list (getf c :arch) :desktop "gen-000")))))
+                                              (loop for c in candidates
+                                                    when (member (getf c :slot) '(:desktop :headless-host) :test #'eq)
+                                                    collect (list (getf c :arch) (getf c :slot)
+                                                                  (if (eq (getf c :slot) :headless-host)
+                                                                      "headless-host-000"
+                                                                      "gen-000"))))))
                     (dolist (def seeded-defaults)
                       (destructuring-bind (arch slot id) def
                         (publish-generation-to-registry
