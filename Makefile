@@ -408,6 +408,8 @@ stage-headless: build-bins build-glish build-initrd
 	install -Dm755 scripts/lilac-pre-upgrade-snapshot image/headless/mkosi.extra/usr/local/bin/lilac-pre-upgrade-snapshot
 	if [ -f "$(HERBARIUM_CA_CERT)" ]; then \
 		install -Dm644 "$(HERBARIUM_CA_CERT)" image/headless/mkosi.extra/etc/lilac/watson-lan-caddy-ca.crt; \
+	elif [ -f "/etc/lilac/watson-lan-caddy-ca.crt" ]; then \
+		install -Dm644 "/etc/lilac/watson-lan-caddy-ca.crt" image/headless/mkosi.extra/etc/lilac/watson-lan-caddy-ca.crt; \
 	fi
 	if [ -x "$(GLISH_DIR)/build/glish" ]; then \
 		install -Dm755 "$(GLISH_DIR)/build/glish" image/headless/mkosi.extra/usr/local/bin/glish; \
