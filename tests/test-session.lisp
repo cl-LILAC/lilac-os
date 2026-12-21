@@ -98,20 +98,43 @@ sys.exit(1)
 ;;; ---------------------------------------------------------------------------
 
 (defun test-session-config-and-passwd (tmpdir)
-  ;; Load real desktop image session.sexp
-  (let* ((dsk-cfg-path (namestring (merge-pathnames "image/desktop/mkosi.extra/etc/lilac/session.sexp"
-                                                    (truename "."))))
-         (cfg (load-session-config :path dsk-cfg-path)))
-    (check "staged desktop image session.sexp loads cleanly as :greeter with :manage-compositor t and :generation-slot :desktop"
-           (and (eql 1 (getf cfg :version))
-                (eq :greeter (getf cfg :mode))
-                (string= "lilac" (getf cfg :autologin-user))
-                (string= "seat0" (getf cfg :seat))
-                (eql 1 (getf cfg :vt))
-                (eq t (getf cfg :manage-compositor))
-                (eq :desktop (getf cfg :generation-slot))
-                (member "LIBSEAT_BACKEND=seatd" (getf cfg :compositor-env) :test #'string=)
-                (string= "/run/user" (getf cfg :runtime-dir-root)))))
+  ;; Load real desktop, hardware, and MNT Reform 2 image session.sexp templates
+  (let* ((root (truename "."))
+         (dsk-cfg (load-session-config
+                   :path (namestring (merge-pathnames "image/desktop/mkosi.extra/etc/lilac/session.sexp" root))))
+         (hw-cfg (load-session-config
+                  :path (namestring (merge-pathnames "image/hardware/mkosi.extra/etc/lilac/session.sexp" root))))
+         (ref-cfg (load-session-config
+                   :path (namestring (merge-pathnames "image/reform/etc/lilac/session.sexp" root)))))
+    (check "staged desktop image session.sexp loads cleanly as :greeter with :generix default and :minimal profile"
+           (and (eql 1 (getf dsk-cfg :version))
+                (eq :greeter (getf dsk-cfg :mode))
+                (string= "lilac" (getf dsk-cfg :autologin-user))
+                (string= "seat0" (getf dsk-cfg :seat))
+                (eql 1 (getf dsk-cfg :vt))
+                (eq t (getf dsk-cfg :manage-compositor))
+                (eq :desktop (getf dsk-cfg :generation-slot))
+                (eq :generix (getf dsk-cfg :default-session))
+                (equal '(:generix :minimal)
+                       (mapcar (lambda (p) (getf p :id)) (getf dsk-cfg :sessions)))
+                (equal '("--minimal") (getf (second (getf dsk-cfg :sessions)) :args))
+                (member "LIBSEAT_BACKEND=seatd" (getf dsk-cfg :compositor-env) :test #'string=)
+                (string= "/run/user" (getf dsk-cfg :runtime-dir-root))))
+    (check "staged hardware image session.sexp loads cleanly with :generix default and :minimal profile"
+           (and (eq :greeter (getf hw-cfg :mode))
+                (eq :generix (getf hw-cfg :default-session))
+                (equal '(:generix :minimal)
+                       (mapcar (lambda (p) (getf p :id)) (getf hw-cfg :sessions)))))
+    (check "staged MNT Reform 2 session.sexp defaults to :minimal and offers :minimal-pixman and :generix"
+           (let ((pix (find :minimal-pixman (getf ref-cfg :sessions)
+                            :key (lambda (p) (getf p :id)) :test #'eq)))
+             (and (eq :greeter (getf ref-cfg :mode))
+                  (eq :minimal (getf ref-cfg :default-session))
+                  (equal '(:minimal :minimal-pixman :generix)
+                         (mapcar (lambda (p) (getf p :id)) (getf ref-cfg :sessions)))
+                  pix
+                  (equal '("--minimal") (getf pix :args))
+                  (member "WLR_RENDERER=pixman" (getf pix :env) :test #'string=)))))
 
   ;; Missing file returns safe disabled default
   (let ((missing (load-session-config :path (format nil "~A/nonexistent-session.sexp" tmpdir))))
