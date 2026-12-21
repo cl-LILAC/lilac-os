@@ -42,6 +42,7 @@
      (:file "replica")
      (:file "unit-import")
      (:file "world-client")
+     (:file "status-display")
      (:file "ctl")
      (:file "world-commands")
      (:file "pkg-commands")

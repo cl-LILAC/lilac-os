@@ -1401,6 +1401,64 @@
                          :channel channel
                          :dry-run dry-run)))))
 
+(defun %ctl-parse-status-display (rest base)
+  "Parse `lilac-ctl status-display [--fb PATH] [--rotate 0|1|2|3|auto] [--interval SECS] [--idle-dim SECS] [--ansi] [--once] [--dump-ppm PATH]`."
+  (let ((tail rest)
+        (fb-path "/dev/fb0")
+        (rotate :auto)
+        (interval 2.0)
+        (idle-dim 120.0)
+        (ansi nil)
+        (once nil)
+        (dump-ppm nil)
+        (sexp (getf base :sexp)))
+    (flet ((need-val (flag)
+             (unless tail
+               (return-from %ctl-parse-status-display
+                 (%ctl-parse-error base "Missing argument after ~A" flag)))
+             (pop tail)))
+      (loop while tail do
+        (let ((tok (pop tail)))
+          (cond
+            ((string= tok "--sexp") (setf sexp t))
+            ((string= tok "--ansi") (setf ansi t))
+            ((string= tok "--once") (setf once t))
+            ((string= tok "--fb") (setf fb-path (need-val tok)))
+            ((string= tok "--dump-ppm") (setf dump-ppm (need-val tok)))
+            ((string= tok "--rotate")
+             (let ((raw (need-val tok)))
+               (cond
+                 ((string-equal raw "auto") (setf rotate :auto))
+                 ((member raw '("0" "1" "2" "3") :test #'string=)
+                  (setf rotate (parse-integer raw)))
+                 (t (return-from %ctl-parse-status-display
+                      (%ctl-parse-error base "Invalid --rotate ~S (expected 0, 1, 2, 3, or auto)" raw))))))
+            ((string= tok "--interval")
+             (let ((v (%ctl-parse-positive-real (need-val tok))))
+               (unless v
+                 (return-from %ctl-parse-status-display
+                   (%ctl-parse-error base "--interval must be a positive number")))
+               (setf interval v)))
+            ((string= tok "--idle-dim")
+             (let ((v (%ctl-parse-positive-real (need-val tok))))
+               (unless v
+                 (return-from %ctl-parse-status-display
+                   (%ctl-parse-error base "--idle-dim must be a positive number")))
+               (setf idle-dim v)))
+            (t
+             (return-from %ctl-parse-status-display
+               (%ctl-parse-error base "Unknown status-display option: ~A" tok)))))))
+    (let ((opts (copy-list base)))
+      (setf (getf opts :sexp) sexp)
+      (append opts (list :command :status-display
+                         :fb-path fb-path
+                         :rotate rotate
+                         :interval interval
+                         :idle-dim idle-dim
+                         :ansi ansi
+                         :once once
+                         :dump-ppm dump-ppm)))))
+
 (defun parse-ctl-args (argv)
   "Pure argument parser for lilac-ctl (ARGV excludes the program name).
 Returns a plist describing global socket/format options and the parsed command."
@@ -1482,6 +1540,7 @@ Returns a plist describing global socket/format options and the parsed command."
           (:pkg        (%ctl-parse-pkg tail base))
           (:gen        (%ctl-parse-gen tail base))
           (:host       (%ctl-parse-host tail base))
+          (:status-display (%ctl-parse-status-display tail base))
           (:os         (%ctl-parse-os tail base))
           (:mounts     (%ctl-parse-no-arg-command :mounts tail base))
           (:net        (%ctl-parse-net tail base))
@@ -1761,7 +1820,8 @@ Returns a plist describing global socket/format options and the parsed command."
   (format stream "  do [--working-dir DIR] [--env KEY=VALUE] [--] <cmd> [args...]~%")
   (format stream "  session [list|status <id>|login <user> [--password-stdin] [--seat S] [--vt N] [-- cmd...]|logout <id>|lock <id>|unlock <id> [--password-stdin]]~%")
   (format stream "  greeter [--seat S] [--vt N] [--once] [-- cmd...]~%")
-  (format stream "  host [status|list [--registry R]|pull [--registry R] [--id ID] [--sha256 SHA]|stage [--registry R] [--id ID] [--sha256 SHA] [--dry-run]]~%"))
+  (format stream "  host [status|list [--registry R]|pull [--registry R] [--id ID] [--sha256 SHA]|stage [--registry R] [--id ID] [--sha256 SHA] [--dry-run]]~%")
+  (format stream "  status-display [--fb PATH] [--rotate 0|1|2|3|auto] [--interval SECS] [--idle-dim SECS] [--ansi] [--once] [--dump-ppm PATH]~%"))
 
 (defun %ctl-print-services-table (services stream)
   (if (null services)
@@ -3158,6 +3218,20 @@ output to STREAM. Returns (values structured-result exit-code)."
                           (format stream "Staged ~A (previous: ~A, 1-boot trial).~%Reboot to boot into the trial; auto-confirms after ~Ds with 6 core services + non-loopback IP.~%"
                                   (getf res :id) (getf res :previous)
                                   (or (getf res :confirm-seconds) 30)))))))))
+
+        (:status-display
+         (let ((res (run-status-display backend
+                                        :fb-path (getf parsed-opts :fb-path)
+                                        :rotate (getf parsed-opts :rotate)
+                                        :interval (getf parsed-opts :interval)
+                                        :idle-dim-seconds (getf parsed-opts :idle-dim)
+                                        :ansi (getf parsed-opts :ansi)
+                                        :once (getf parsed-opts :once)
+                                        :dump-ppm (getf parsed-opts :dump-ppm)
+                                        :stream stream)))
+           (when (and sexp res)
+             (%ctl-write-sexp res stream))
+           (values res 0)))
 
         (:greeter
          (multiple-value-bind (sess status)
