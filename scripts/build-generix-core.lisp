@@ -152,6 +152,11 @@
     ;; Explicit development reloads use the working tree, independent of ASDF.
     (dolist (name (asdf:registered-systems))
       (when (%lilac-system-p name) (asdf:register-immutable-system name)))
+    ;; Pre-loaded SBCL contrib modules (e.g. sb-bsd-sockets) must stay
+    ;; resolvable by ASDF even when a worker launches without pre-set SBCL_HOME.
+    (dolist (contrib '("sb-posix" "sb-bsd-sockets" "sb-introspect" "sb-cltl2" "sb-concurrency"))
+      (when (member contrib *modules* :test #'string-equal)
+        (asdf:register-immutable-system contrib)))
     (dolist (pkg '(:generix.syntax :generix.shader-hal))
       (%reset-symbol-value-if-bound pkg "*SOURCE-DIRECTORY*" (merge-pathnames "lisp/" root)))
     (generix.icons:reload-icons)
@@ -218,6 +223,9 @@
 
 (defun lilac-generix-desktop-main ()
   "Standalone toplevel entrypoint for the pre-dumped Generix + cl-lblm desktop image."
+  ;; Refresh UIOP runtime caches (uiop:*user-cache*, *temporary-directory*,
+  ;; stdio streams) from the live user environment before redirecting stdout.
+  (uiop:call-image-restore-hook)
   ;; No config, plugins, FFI, display connection, readiness or session for workers.
   ;; Keep every byte of stdout reserved for the framed transport.
   (when (equal (rest sb-ext:*posix-argv*) '("--worker"))
@@ -266,6 +274,7 @@
     (error "Refusing to save a running desktop, workers or background threads"))
   (ensure-directories-exist out-path)
   (%reset-generix-ffi-state)
+  (uiop:call-image-dump-hook)
   (format t "~&[build-generix-core] Saving executable core to ~A~%" out-path)
   (finish-output)
   (sb-ext:save-lisp-and-die out-path
