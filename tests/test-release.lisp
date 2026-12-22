@@ -197,4 +197,48 @@
                      (%reg-remove-tree v2-stage))))))))
     (%reg-remove-tree tmp)))
 
+;; 3. Standalone v2 headless-host release fixture round trip (no :desktop-id, no :wlroots)
+(let* ((tmp (%reg-make-temp-dir "lilac-headless-rel-test"))
+       (out-x86 (format nil "~A/out/x86_64" tmp))
+       (stage (%reg-make-temp-dir "headless-stage"))
+       (id "headless-host-099")
+       (tree (format nil "~A/~A" stage id))
+       (bundle (format nil "~A/~A.tar.zst" out-x86 id)))
+  (unwind-protect
+       (progn
+         (loop for (file kind) in *headless-host-files-x86-64*
+               for dst = (format nil "~A/~A" tree file)
+               do (ensure-directories-exist (sb-ext:parse-native-namestring dst))
+                  (%reg-write-file-atomic dst (format nil "v2-~A" file) :mode (%host-mode kind)))
+         (%btrfs-write-sexp-atomic
+          (format nil "~A/bundle-manifest.sexp" tree)
+          (%headless-host-manifest id (%headless-host-file-digests tree :arch :x86_64) :x86_64))
+         (%build-ensure-dir out-x86 #o755)
+         (%build-pack-tar-zst stage id bundle)
+         (let ((sum (compute-file-sha256 bundle))
+               (spec-path (format nil "~A/headless-release-spec.sexp" tmp)))
+           (%reg-write-file-atomic (format nil "~A/SHA256SUMS" out-x86)
+                                   (format nil "~A  ~A.tar.zst~%" sum id))
+           (%btrfs-write-sexp-atomic
+            spec-path
+            (list :format 1
+                  :headless-host-id id
+                  :headless-host-description "Synthetic standalone headless host"
+                  :targets
+                  (list (list :arch :x86_64 :slot :headless-host
+                              :bundle (format nil "out/x86_64/~A.tar.zst" id)
+                              :sums "out/x86_64/SHA256SUMS"
+                              :abi '(:glibc-min "2.40")))))
+           (let ((res (run-coordinated-release :fixture spec-path
+                                               :proof-dir (format nil "~A/proof" tmp)
+                                               :stream (make-broadcast-stream))))
+             (check-release "Standalone headless-host v2 fixture publishes and verifies without :desktop-id or :wlroots"
+               (and (eq t (getf res :ok))
+                    (= 1 (length (getf res :targets)))
+                    (eq :headless-host (getf (first (getf res :targets)) :slot))
+                    (%build-file-p (format nil "~A/proof/x86_64/~A/~A.tar.zst" tmp id id))
+                    (%build-file-p (format nil "~A/proof/x86_64/~A/index.sexp.sig" tmp id)))))))
+    (%reg-remove-tree stage)
+    (%reg-remove-tree tmp)))
+
 (format t "~D coordinated release checks passed~%" *release-test-count*)

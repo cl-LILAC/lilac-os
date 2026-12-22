@@ -461,6 +461,55 @@ strictly excluding TARGET-DISK and its partitions."
     (error () nil))
   (values nil nil nil))
 
+(defun %inst-parse-subid-line (line)
+  "Parse a 'name:start:count' line from /etc/subuid or /etc/subgid.
+Returns (VALUES name start count) or (VALUES NIL NIL NIL)."
+  (let* ((trimmed (string-trim '(#\Space #\Tab #\Return #\Newline) line))
+         (parts (%split-char trimmed #\:)))
+    (when (and (plusp (length trimmed))
+               (char/= (char trimmed 0) #\#)
+               (= (length parts) 3))
+      (let ((start (ignore-errors (parse-integer (second parts))))
+            (count (ignore-errors (parse-integer (third parts)))))
+        (when (and (plusp (length (first parts)))
+                   (integerp start) (>= start 0)
+                   (integerp count) (> count 0))
+          (values (first parts) start count))))))
+
+(defun %inst-ensure-subid-file (path username &key (range-size 65536) (base-start 100000))
+  "Ensure USERNAME has a non-overlapping subordinate ID range in PATH (/etc/subuid or /etc/subgid).
+Preserves existing lines and is idempotent if USERNAME already has an entry."
+  (let ((lines nil)
+        (found nil)
+        (next-start base-start))
+    (when (%inst-regular-file-p path)
+      (with-open-file (in (sb-ext:parse-native-namestring path)
+                          :direction :input :external-format :utf-8)
+        (loop for line = (read-line in nil nil)
+              while line
+              do (push line lines)
+                 (multiple-value-bind (entry-name start count)
+                     (%inst-parse-subid-line line)
+                   (when entry-name
+                     (when (string= entry-name username)
+                       (setf found t))
+                     (setf next-start (max next-start (+ start count))))))))
+    (unless found
+      (push (format nil "~A:~D:~D" username next-start range-size) lines)
+      (%inst-write-text-file
+       path
+       (with-output-to-string (out)
+         (dolist (l (nreverse lines))
+           (write-line l out))))
+      (ignore-errors (sb-posix:chmod path #o644)))
+    (not found)))
+
+(defun %inst-ensure-subids (mount-root username)
+  "Ensure USERNAME has subordinate UID/GID ranges in target /etc/subuid and /etc/subgid."
+  (let ((clean-root (%inst-trim-trailing-slash mount-root)))
+    (%inst-ensure-subid-file (%inst-join-path clean-root "etc/subuid") username)
+    (%inst-ensure-subid-file (%inst-join-path clean-root "etc/subgid") username)))
+
 (defun %inst-provision-users (mount-root users stream)
   "Provision each user plist in USERS inside MOUNT-ROOT using explicit-argv tools (zero /bin/sh)."
   (let* ((clean-root (%inst-trim-trailing-slash mount-root))
@@ -523,7 +572,9 @@ strictly excluding TARGET-DISK and its partitions."
                  (%inst-run "chown" (list "-R" owner ssh-dir))))
               (:dev-autologin
                (%inst-run "passwd" (list "-R" clean-root "-d" name)
-                          :check nil :allow-missing t)))))))))
+                          :check nil :allow-missing t)))
+            ;; Ensure rootless container subordinate UID/GID ranges exist for every provisioned user
+            (%inst-ensure-subids clean-root name)))))))
 
 (defun %inst-top-level-component (abs-path)
   (let* ((trimmed (string-left-trim "/" abs-path))
@@ -911,7 +962,7 @@ installs systemd-boot + kernel + initrds, creates @snapshots/os-001, and unmount
 (defun %inst-print-usage (stream)
   (format stream "Usage: lilac-install <mode> [options]~%~%")
   (format stream "Modes:~%")
-  (format stream "  --print-default-spec [--disk DEV] [--hostname NAME] [--profile minimal|desktop|hardware]~%")
+  (format stream "  --print-default-spec [--disk DEV] [--hostname NAME] [--profile minimal|desktop|hardware|headless]~%")
   (format stream "      Print a valid v1 pure-data install-spec.sexp to stdout.~%~%")
   (format stream "  --plan <spec-file>~%")
   (format stream "      Validate <spec-file>, compute and print the install plan (no disk writes).~%~%")
@@ -927,6 +978,7 @@ installs systemd-boot + kernel + initrds, creates @snapshots/os-001, and unmount
       ((string= clean "minimal") :minimal)
       ((string= clean "desktop") :desktop)
       ((string= clean "hardware") :hardware)
+      ((string= clean "headless") :headless)
       (t nil))))
 
 (defun %inst-parse-cli-args (argv)
@@ -988,7 +1040,7 @@ installs systemd-boot + kernel + initrds, creates @snapshots/os-001, and unmount
                   (parsed (%inst-parse-profile-arg raw)))
              (unless parsed
                (return-from %inst-parse-cli-args
-                 (list :mode :error :error (format nil "Invalid --profile ~S (expected minimal, desktop, or hardware)" raw))))
+                 (list :mode :error :error (format nil "Invalid --profile ~S (expected minimal, desktop, hardware, or headless)" raw))))
              (setf profile parsed)))
           ((string= tok "--mount-root")
            (unless tail

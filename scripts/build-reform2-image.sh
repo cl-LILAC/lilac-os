@@ -10,6 +10,7 @@ set -euo pipefail
 #   /out/lilac-init/build/{cl-init,lilac-spawn,lilac-switch-root}
 #   /out/lilac-os/build/{lilac-auth,lilac-approve,lilac-logd,lilac-hostd,lilac-ctl,lilac-install,lilac-build}
 #   /out/glish/build/{glish,libglish_spawn.so}
+#   /out/cadrlet/build/{cadrlet,libcadrlet_tty.so} (optional, recommended for :minimal default session)
 #   /out/gen-001-aarch64.tar.zst
 #   /out/reform-boot/flash.bin
 #   /src/generix-font/dist/TTF (optional)
@@ -114,6 +115,10 @@ install -Dm755 "$OUT_DIR/lilac-os/build/lilac-install"       "$ROOTFS/usr/local/
 install -Dm755 "$OUT_DIR/lilac-os/build/lilac-build"         "$ROOTFS/usr/local/bin/lilac-build"
 install -Dm755 "$OUT_DIR/glish/build/glish"                  "$ROOTFS/usr/local/bin/glish"
 install -Dm755 "$OUT_DIR/glish/build/libglish_spawn.so"      "$ROOTFS/usr/local/lib/libglish_spawn.so"
+if [ -x "$OUT_DIR/cadrlet/build/cadrlet" ] && [ -f "$OUT_DIR/cadrlet/build/libcadrlet_tty.so" ]; then
+  install -Dm755 "$OUT_DIR/cadrlet/build/cadrlet"            "$ROOTFS/usr/local/bin/cadrlet"
+  install -Dm755 "$OUT_DIR/cadrlet/build/libcadrlet_tty.so"  "$ROOTFS/usr/local/lib/cadrlet/libcadrlet_tty.so"
+fi
 
 for cmd in poweroff reboot halt shutdown; do
   ln -sf lilac-ctl "$ROOTFS/usr/local/bin/$cmd"
@@ -221,26 +226,9 @@ EOF
 install -Dm644 /src-lilac-os/image/hardware/mkosi.extra/etc/lilac/policy.sexp \
   "$ROOTFS/etc/lilac/policy.sexp"
 
-# Session config (Generix on seatd + imx-dcss/etnaviv GLES2)
-cat > "$ROOTFS/etc/lilac/session.sexp" << 'EOF'
-;; Pure-data session manager configuration for MNT Reform 2 (imx8mq, aarch64)
-(:version 1
- :mode :greeter
- :seat "seat0"
- :vt 1
- :autologin-user "swatson"
- :manage-compositor t
- :generation-slot :desktop
- :runtime-dir-root "/run/user"
- :user-supervisor ("/usr/local/bin/cl-init" "--serve")
- :compositor ("/var/lib/lilac/generations/desktop/gen-001/generix-desktop")
- :working-dir "/opt/generix"
- :compositor-env ("TERMINAL=/usr/bin/foot"
-                  "XDG_SESSION_TYPE=wayland"
-                  "XDG_CURRENT_DESKTOP=generix"
-                  "LIBSEAT_BACKEND=seatd"
-                  "WLR_LIBINPUT_NO_DEVICES=1"))
-EOF
+# Session config (defaults to :minimal cadrlet WM; offers :minimal-pixman & full :generix at greeter)
+install -Dm644 /src-lilac-os/image/reform/etc/lilac/session.sexp \
+  "$ROOTFS/etc/lilac/session.sexp"
 
 # System services manifest tailored for Debian arm64 + MNT Reform 2
 cat > "$ROOTFS/etc/lilac/services.lisp" << 'EOF'

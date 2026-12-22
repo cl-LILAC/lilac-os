@@ -35,7 +35,8 @@ for tool in cpio zstd ldd readlink; do
 done
 
 STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
+LIBS_LIST="$(mktemp)"
+trap 'rm -rf "$STAGE" "$LIBS_LIST"' EXIT
 
 # 1. Minimal usr-merge directory layout (matches Arch + mkosi kernel-modules cpio)
 mkdir -p \
@@ -80,17 +81,17 @@ copy_lib() {
   fi
 }
 
+{ ldd "$CL_INIT_BIN"; ldd "$SWITCH_ROOT_BIN"; } \
+  | awk '{
+      for (i = 1; i <= NF; i++) {
+        if ($i ~ /^\//) { print $i; break }
+      }
+    }' \
+  | sort -u > "$LIBS_LIST"
+
 while IFS= read -r lib; do
   [[ -n "$lib" ]] && copy_lib "$lib"
-done < <(
-  { ldd "$CL_INIT_BIN"; ldd "$SWITCH_ROOT_BIN"; } \
-    | awk '{
-        for (i = 1; i <= NF; i++) {
-          if ($i ~ /^\//) { print $i; break }
-        }
-      }' \
-    | sort -u
-)
+done < "$LIBS_LIST"
 
 # 4. Pack deterministic newc cpio compressed with zstd
 mkdir -p "$(dirname "$OUT_PATH")"

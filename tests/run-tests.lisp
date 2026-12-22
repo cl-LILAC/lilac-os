@@ -1495,6 +1495,35 @@
                   (null (search "lilac.control_dev=/dev/ttyS1" entry))))
       (check "plan-install places CPU microcode initrd before lilac-initrd.cpio.zst"
              (and uc-pos ir-pos (< uc-pos ir-pos))))
+    ;; 9c. Bare-metal :headless profile (Podman @containers/@srv split, /bin/bash, mmcblk0, subuid/subgid)
+    (let* ((hl-spec (default-install-spec :disk "/dev/mmcblk0" :hostname "higole-01" :profile :headless))
+           (hl-plan (plan-install hl-spec
+                                  :esp-partuuid "33333333-4444-4555-8666-777777777777"
+                                  :root-partuuid "cccccccc-dddd-4eee-8fff-000000000000"
+                                  :kernel-version "7.3.9-arch1-1"
+                                  :ucode-initrds '("intel-ucode.img")
+                                  :mounted-sources '("/dev/sda1" "/dev/sda2")))
+           (hl-entry (getf hl-plan :boot-entry-text))
+           (hl-fstab (getf hl-plan :fstab-text))
+           (hl-user (first (getf hl-spec :users))))
+      (check "headless install-spec uses :headless, /bin/bash, @containers + @srv, mmcblk0p1/p2, and omits ttyS1"
+             (and (eq :headless (getf (getf hl-spec :system) :profile))
+                  (string= "en_US.UTF-8" (getf (getf hl-spec :system) :locale))
+                  (equal '("wheel") (getf hl-user :groups))
+                  (string= "/bin/bash" (getf hl-user :shell))
+                  (null (getf hl-user :autologin-seat))
+                  (string= "/dev/mmcblk0p1" (getf hl-plan :esp-dev))
+                  (string= "/dev/mmcblk0p2" (getf hl-plan :root-dev))
+                  (search "subvol=@containers" hl-fstab)
+                  (search "/var/lib/containers" hl-fstab)
+                  (search "subvol=@srv" hl-fstab)
+                  (search "initrd /lilac/intel-ucode.img" hl-entry)
+                  (search "console=tty0" hl-entry)
+                  (null (search "lilac.control_dev=/dev/ttyS1" hl-entry))))
+      (check "lilac-install CLI parser accepts --profile headless"
+             (eq :headless (getf (cl-lblm::%inst-parse-cli-args
+                                  '("--print-default-spec" "--profile" "headless"))
+                                 :profile))))
     ;; Target system config writer against an isolated temp directory
     (let* ((tmp-root (format nil "/tmp/lilac-inst-cfg-test-~D" (sb-posix:getpid))))
       (unwind-protect
@@ -1580,7 +1609,19 @@
                (check "%inst-init-pacman-keyring still runs gpgconf --kill all when --init fails"
                       (and (= 2 (length calls))
                            (equal (second calls) (list "chroot" tmp-root "/usr/bin/gpgconf"
-                                                       "--homedir" "/etc/pacman.d/gnupg" "--kill" "all"))))))
+                                                       "--homedir" "/etc/pacman.d/gnupg" "--kill" "all")))))
+             ;; Verify %inst-ensure-subids writes non-overlapping ranges and is idempotent
+             (cl-lblm::%inst-ensure-subids tmp-root "lilac")
+             (cl-lblm::%inst-ensure-subids tmp-root "lilac")
+             (cl-lblm::%inst-ensure-subids tmp-root "ops")
+             (flet ((read-lines (p)
+                      (with-open-file (in p :direction :input)
+                        (loop for l = (read-line in nil nil) while l collect l))))
+               (let ((su (read-lines (format nil "~A/etc/subuid" tmp-root)))
+                     (sg (read-lines (format nil "~A/etc/subgid" tmp-root))))
+                 (check "%inst-ensure-subids populates non-overlapping /etc/subuid and /etc/subgid idempotently"
+                        (and (equal su '("lilac:100000:65536" "ops:165536:65536"))
+                             (equal sg '("lilac:100000:65536" "ops:165536:65536")))))))
         (ignore-errors (cl-lblm::%delete-tree tmp-root))))))
 
 ;; 10. Path C: systemd .service parser/translator, drop-in writer, and reload-os-manifests.

@@ -48,6 +48,13 @@
       (when (= code 1) (return-from %host-text-diff output))))
   (%host-fallback-diff stock path))
 
+(defparameter *headless-host-core-services*
+  '(:lilac-logd :udevd :dbus :iwd :lilac-hostd :sshd)
+  "Core services that must remain running with stable PIDs before a headless host trial auto-confirms.")
+
+(defparameter *headless-host-confirm-seconds* 30
+  "Continuous monotonic seconds of healthy core services + non-loopback IP required to auto-confirm a headless trial.")
+
 (defun %host-stock-change (root file kind expected &optional (format 1))
   (handler-case
       (let* ((path (%host-regular root file kind))
@@ -57,7 +64,9 @@
           ;; changes. Report digests even when we cannot show a text diff.
           (or (when (and (not (eq kind :binary)) (<= (%build-file-size path) 262144))
                 (ignore-errors
-                  (let* ((ref (%host-stock-ref-relpath file format))
+                  (let* ((ref (if (eq format :headless-v2)
+                                  (format nil "usr/local/share/lilac/stock/~A" file)
+                                  (%host-stock-ref-relpath file format)))
                          (stock (%host-regular root ref :config)))
                     (when (and (<= (%build-file-size stock) 262144)
                                (equal expected (compute-file-sha256 stock)))
@@ -188,6 +197,114 @@ Return NIL if safe, or a review message."
         (%host-write-stock root stock-manifest)
         (unless (equal stock-manifest (%host-check-stock root))
           (%generation-error "Staged host did not verify"))))))
+
+(defun %host-check-stock-v2 (root &optional baseline (arch (detect-host-arch)))
+  (when (%exists-p (format nil "~A/var/lib/pacman/db.lck" root))
+    (%generation-error "Package transaction in progress"))
+  (let* ((manifest (or baseline (%host-read-manifest (%host-stock root))))
+         (table (%headless-host-files-for-arch arch))
+         (files (getf manifest :files)))
+    (unless (and (equal manifest (%headless-host-manifest (getf manifest :id) files arch))
+                 (equal (mapcar #'first files) (mapcar #'first table))
+                 (every #'%reg-hex64-p (mapcar #'second files)))
+      (%generation-error "Invalid headless host v2 baseline"))
+    (let ((changes (loop for (file kind) in table for (nil expected) in files
+                         for diff = (%host-stock-change root file kind expected :headless-v2)
+                         when diff collect (cons file diff))))
+      (when changes (%host-report-conflicts changes)))
+    manifest))
+
+(defun %host-populate-v2 (root payload manifest baseline &optional (arch (detect-host-arch)))
+  (%host-check-stock-v2 root baseline arch)
+  (loop for (file kind) in (%headless-host-files-for-arch arch)
+        for path = (format nil "~A/~A" root file)
+        do (sb-posix:unlink path)
+           (%build-copy-file (format nil "~A/~A" payload file) path (%host-mode kind)))
+  (%host-write-stock root manifest)
+  (unless (equal manifest (%host-check-stock-v2 root nil arch))
+    (%generation-error "Staged headless host did not verify")))
+
+(defun %headless-host-receipt (path proof)
+  (unless (and (%reg-unique-plist-p proof) (eq :registry (getf proof :type))
+               (eq :headless-host (getf proof :slot)) (%world-system-keys (getf proof :registry))
+               (equal (getf proof :channel) (default-registry-channel :headless-host)))
+    (%generation-error "Headless host releases require a system-trusted headless-host channel"))
+  (let ((verified (verify-world-bundle path proof)))
+    (unless (and (eq :verified (getf verified :origin))
+                 (null (getf verified :desktop))
+                 (eq :headless-host (getf verified :slot))
+                 (eq (detect-host-arch) (getf verified :arch))
+                 (check-generation-abi (getf verified :abi-requires) :entry-arch (getf verified :arch)))
+      (%generation-error "Invalid or incompatible headless host receipt"))
+    verified))
+
+(defun %headless-host-delivery (provider params uid function)
+  ;; Never extract the caller's pathname directly. Privately copy and authenticate first.
+  (%with-world-staging (dir tree (btrfs-snap-generations-dir provider))
+    (let* ((proof (getf params :proof))
+           (path (%world-stage-delivery (getf params :bundle-path) dir proof uid (* 256 1024 1024)))
+           (verified (%headless-host-receipt path proof)))
+      (funcall function verified path tree))))
+
+(defun %headless-host-stage-direct (provider params peer)
+  "Validate, unpack, populate a new Btrfs OS snapshot pair from a signed v2 headless-host
+bundle, and activate it as a 1-boot trial with headless 30s auto-confirm."
+  (unless (typep provider 'btrfs-snapshot-provider)
+    (%generation-error "Headless host updates require a Btrfs snapshot provider"))
+  (unless (%reg-unique-plist-p params)
+    (%generation-error ":host-stage requires a plist with :bundle-path and :proof"))
+  (dolist (k (loop for (key nil) on params by #'cddr collect key))
+    (unless (member k '(:bundle-path :proof :dry-run) :test #'eq)
+      (%generation-error "Unknown :host-stage option ~S" k)))
+  (let* ((state (%btrfs-read-state provider))
+         (running (%btrfs-running-id provider))
+         (dry-run (and (getf params :dry-run) t))
+         (desc (and running (%btrfs-read-descriptor provider running)))
+         (restore-id (getf (getf desc :metadata) :restore-id))
+         (source (%epoch-require-point provider running restore-id nil)))
+    (unless (and running (equal running (getf state :active))
+                 (equal running (getf state :known-good))
+                 (not (getf state :trial))
+                 (%epoch-volume-p (%epoch-mounts) "/var/lib/lilac"))
+      (%generation-error "Require a confirmed, non-trial OS generation and separate /var/lib/lilac subvolume"))
+    (%headless-host-delivery provider params (getf peer :uid)
+      (lambda (receipt path tree)
+        (let* ((hid (%headless-host-id (getf receipt :id)))
+               (id (format nil "os-~A" hid))
+               (registry (getf receipt :registry))
+               (sha (getf receipt :bundle-sha256))
+               (manifest (%unpack-headless-host path tree hid))
+               (baseline (%host-check-stock-v2 "")))
+          (when (%btrfs-read-descriptor provider id)
+            (%generation-error "Already installed ~A. Delete or inspect the existing OS snapshot first." id))
+          (when dry-run
+            (return-from %headless-host-stage-direct
+              (list :ok t :dry-run t :id id :release-id hid :previous running
+                    :registry registry :channel (getf receipt :channel) :sha256 sha
+                    :file-count (length (getf manifest :files))
+                    :confirm-seconds *headless-host-confirm-seconds*)))
+          (let* ((pair (%btrfs-create-pair
+                        provider id (format nil "LILAC headless release ~A" hid)
+                        source nil
+                        (lambda (root)
+                          (%host-populate-v2 root tree manifest baseline))))
+                 (tag (getf (os-snapshot-metadata pair) :restore-id))
+                 (fresh-state (%btrfs-read-state provider)))
+            (unless (and (equal running (getf fresh-state :known-good))
+                         (equal running (getf fresh-state :active))
+                         (equal running (%btrfs-running-id provider))
+                         (not (getf fresh-state :trial))
+                         (not (%exists-p "/var/lib/pacman/db.lck")))
+              (%generation-error "OS or package state changed during staging. Left ~A inactive." id))
+            (%btrfs-activate
+             provider id t 1
+             (list :mode :headless :id id :release-id hid :identity tag
+                   :previous running :uid (getf peer :uid) :user (getf peer :user)
+                   :registry registry :sha256 sha :channel (getf receipt :channel)))
+            (list :ok t :dry-run nil :id id :release-id hid :previous running
+                  :trial t :max-trial-boots 1 :registry registry
+                  :channel (getf receipt :channel) :sha256 sha
+                  :confirm-seconds *headless-host-confirm-seconds*)))))))
 
 (defun %host-receipt (path proof)
   (unless (and (%reg-unique-plist-p proof) (eq :registry (getf proof :type))
@@ -322,14 +439,102 @@ Return NIL if safe, or a review message."
           do (return nil)
         collect (os-service-pid svc)))
 
+(defun %headless-host-core-pids (services)
+  (loop for name in *headless-host-core-services*
+        for svc = (find name services :key #'os-service-name :test #'string-equal)
+        unless (and svc (eq :running (os-service-state svc)) (os-service-pid svc))
+          do (return nil)
+        collect (os-service-pid svc)))
+
+(defun %headless-ip-usable-p (addr)
+  "Return T iff ADDR (bare IP or CIDR) is a non-loopback, non-link-local IPv4 or IPv6 address."
+  (when (and (stringp addr) (plusp (length addr)))
+    (let* ((slash (position #\/ addr))
+           (ip (string-downcase (if slash (subseq addr 0 slash) addr))))
+      (and (plusp (length ip))
+           (not (uiop:string-prefix-p "127." ip))
+           (not (uiop:string-prefix-p "169.254." ip))
+           (not (string= ip "0.0.0.0"))
+           (not (string= ip "::1"))
+           (not (string= ip "::"))
+           (not (uiop:string-prefix-p "fe80:" ip))
+           (or (find #\. ip) (find #\: ip))))))
+
+(defun %headless-non-loopback-ip (links)
+  "Return the first usable non-loopback IP address on an active non-loopback link, or NIL."
+  (dolist (link links)
+    (let ((name (os-network-link-name link))
+          (state (os-network-link-operstate link)))
+      (unless (or (equal name "lo") (eq state :down))
+        (dolist (addr (append (os-network-link-ipv4-addresses link)
+                              (os-network-link-ipv6-addresses link)))
+          (when (%headless-ip-usable-p addr)
+            (return-from %headless-non-loopback-ip addr)))))))
+
+(defun %headless-host-health-sample (srv &key services links)
+  (let* ((svc-list (or services
+                       (list-os-services (make-cl-init-backend :timeout-seconds 1))))
+         (pids (%headless-host-core-pids svc-list))
+         (link-list (or links
+                        (let ((np (find-host-provider srv :network)))
+                          (when np (provider-list-links np)))))
+         (ip (%headless-non-loopback-ip link-list)))
+    (when (and pids ip)
+      (list :headless pids ip))))
+
 (defun %host-health-sample (srv trial)
-  (let* ((sp (%epoch-session-provider srv)) (uid (getf trial :uid))
-         (rec (and sp (%session-user-world sp uid))))
-    (when (and rec (eq :active (%session-record-state rec))
-               (equal (getf trial :user) (%session-record-user rec))
-               (equal (getf trial :login) (%session-world-id rec)))
-      (let ((pids (%host-core-pids (list-os-services (make-cl-init-backend :timeout-seconds 1)))))
-        (when pids (list (%session-record-id rec) (%session-record-compositor-pid rec) pids))))))
+  (if (eq :headless (getf trial :mode))
+      (%headless-host-health-sample srv)
+      (let* ((sp (%epoch-session-provider srv)) (uid (getf trial :uid))
+             (rec (and sp (%session-user-world sp uid))))
+        (when (and rec (eq :active (%session-record-state rec))
+                   (equal (getf trial :user) (%session-record-user rec))
+                   (equal (getf trial :login) (%session-world-id rec)))
+          (let ((pids (%host-core-pids (list-os-services (make-cl-init-backend :timeout-seconds 1)))))
+            (when pids (list (%session-record-id rec) (%session-record-compositor-pid rec) pids)))))))
+
+(defun %headless-host-finish-trial (srv provider trial)
+  (unless (equal trial (%host-current-trial provider))
+    (%generation-error "Headless host trial was cancelled or replaced"))
+  (provider-confirm-snapshot provider)
+  (setf (%host-check srv) nil
+        (%host-notice srv) (make-host-notice
+                            :text (format nil "Headless host ~A confirmed healthy." (getf trial :id))))
+  (audit-policy-event :allow (list :uid 0 :user "root" :pid (sb-posix:getpid)) :os-confirm
+                      :details (list :mode :headless :id (getf trial :id)
+                                     :release-id (getf trial :release-id))
+                      :logd-socket-path (hostd-server-logd-socket-path srv)))
+
+(defun %host-status-report (srv)
+  (let* ((provider (find-host-provider srv :snapshot))
+         (btrfs-p (typep provider 'btrfs-snapshot-provider))
+         (state (when btrfs-p (%btrfs-read-state provider)))
+         (running (when btrfs-p (%btrfs-running-id provider)))
+         (trial (when btrfs-p (%host-current-trial provider)))
+         (check (%host-check srv))
+         (notice (%host-notice srv))
+         (baseline (ignore-errors (%host-read-manifest (%host-stock ""))))
+         (elapsed (when (and (listp check) (getf check :sample) (getf check :since))
+                    (max 0 (floor (- (monotonic-seconds) (getf check :since))))))
+         (req-secs (if (eq :headless (getf trial :mode)) *headless-host-confirm-seconds* 20)))
+    (list :running running
+          :active (getf state :active)
+          :known-good (getf state :known-good)
+          :trial (getf state :trial)
+          :profile (or (getf baseline :profile) :unknown)
+          :baseline-format (getf baseline :format)
+          :baseline-id (getf baseline :id)
+          :host-trial (when trial
+                        (list :mode (or (getf trial :mode) :hardware)
+                              :id (getf trial :id)
+                              :release-id (getf trial :release-id)
+                              :previous (getf trial :previous)
+                              :registry (getf trial :registry)
+                              :sha256 (getf trial :sha256)
+                              :healthy-p (not (null (and (listp check) (getf check :sample))))
+                              :elapsed-seconds (or elapsed 0)
+                              :required-seconds req-secs))
+          :notice (when notice (host-notice-text notice)))))
 
 (defun %host-schedule-desktop (srv slot trial pin)
   (let* ((uid (getf trial :uid)) (selection (%world-selection slot uid))
@@ -377,15 +582,31 @@ Return NIL if safe, or a review message."
             (cond
               ((null trial) (setf (%host-check srv) nil (%host-notice srv) nil))
               (t
-               (let* ((sample (%host-health-sample srv trial))
-                      (since (if (and sample (listp check) (equal trial (getf check :trial))
-                                      (equal sample (getf check :sample)))
-                                 (getf check :since) now)))
+               (let* ((headless-p (eq :headless (getf trial :mode)))
+                      (req-secs (if headless-p *headless-host-confirm-seconds* 20))
+                      (sample (%host-health-sample srv trial))
+                      (same-sample (and sample (listp check) (equal trial (getf check :trial))
+                                        (if headless-p
+                                            ;; Headless: require identical core service PIDs; any non-loopback IP qualifies
+                                            (and (eq :headless (first (getf check :sample)))
+                                                 (equal (second sample) (second (getf check :sample))))
+                                            (equal sample (getf check :sample)))))
+                      (since (if same-sample (getf check :since) now))
+                      (elapsed (max 0 (floor (- now since)))))
                  (setf (%host-check srv) (list :trial trial :next (+ now 2) :sample sample :since since)
-                       (%host-notice srv) (make-host-notice
-                                           :text "Waiting for core services and 20 seconds of stable login."))
-                 (when (and sample (>= (- now since) 20) (not (%epoch-busy-p srv)))
-                   (%host-finish-trial srv provider trial (first sample)))))))
+                       (%host-notice srv)
+                       (make-host-notice
+                        :text (if headless-p
+                                  (if sample
+                                      (format nil "Headless trial healthy (~D/~Ds): 6 core services + IP ~A."
+                                              elapsed req-secs (third sample))
+                                      (format nil "Waiting for 6 core services and a non-loopback IP (~Ds gate)."
+                                              req-secs))
+                                  "Waiting for core services and 20 seconds of stable login.")))
+                 (when (and sample (>= (- now since) req-secs) (not (%epoch-busy-p srv)))
+                   (if headless-p
+                       (%headless-host-finish-trial srv provider trial)
+                       (%host-finish-trial srv provider trial (first sample))))))))
         (error (e)
           (setf (%host-check srv) (list :next (+ now 5))
                 (%host-notice srv) (make-host-notice :text (format nil "Health checks pending. ~A" e))))))))

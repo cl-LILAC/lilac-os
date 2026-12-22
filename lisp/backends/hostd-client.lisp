@@ -971,6 +971,19 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
                                 :message "Expected list of sessions from lilac-hostd"))
     (mapcar (lambda (row) (%hydrate-os-session backend :session-list row)) rows)))
 
+(defmethod list-os-session-profiles ((backend hostd-backend))
+  (let ((res (%hostd-rpc backend :session-profiles nil)))
+    (unless (%plist-p res)
+      (error 'os-protocol-error :backend backend :operation :session-profiles
+                                :message "Expected session profiles plist from lilac-hostd"))
+    (let ((default-id (getf res :default))
+          (profiles (getf res :profiles)))
+      (unless (and (or (null default-id) (keywordp default-id))
+                   (%proper-list-p profiles))
+        (error 'os-protocol-error :backend backend :operation :session-profiles
+                                  :message "Invalid session profiles payload from lilac-hostd"))
+      res)))
+
 (defmethod get-os-session ((backend hostd-backend) id)
   (unless (and (stringp id) (> (length id) 0))
     (error 'os-backend-error :backend backend :operation :session-get
@@ -980,7 +993,7 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
     (when res
       (%hydrate-os-session backend :session-get res))))
 
-(defmethod login-os-session ((backend hostd-backend) username password &key seat vt command)
+(defmethod login-os-session ((backend hostd-backend) username password &key seat vt command profile)
   (unless (and (stringp username) (> (length username) 0))
     (error 'os-backend-error :backend backend :operation :session-login
                              :type :invalid-args
@@ -1001,14 +1014,20 @@ symbols, excessive nesting, and unbalanced delimiters outside quoted strings."
     (error 'os-backend-error :backend backend :operation :session-login
                              :type :invalid-args
                              :message "COMMAND must be a non-empty list of strings or NIL"))
+  (unless (or (null profile) (keywordp profile))
+    (error 'os-backend-error :backend backend :operation :session-login
+                             :type :invalid-args
+                             :message "PROFILE must be a keyword or NIL"))
   (%hydrate-os-session
    backend :session-login
    (%hostd-rpc backend :session-login
-               (list :username username
-                     :password password
-                     :seat seat
-                     :vt vt
-                     :command command))))
+               (append (list :username username
+                             :password password
+                             :seat seat
+                             :vt vt
+                             :command command)
+                       (when profile
+                         (list :profile profile))))))
 
 (defmethod logout-os-session ((backend hostd-backend) id)
   (unless (and (stringp id) (> (length id) 0))

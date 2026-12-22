@@ -42,16 +42,21 @@
   (:method ((provider session-provider))
     (%provider-unsupported provider :provider-list-sessions)))
 
+(defgeneric provider-list-session-profiles (provider)
+  (:documentation "Return plist (:DEFAULT keyword-or-nil :PROFILES list) describing configured login session profiles.")
+  (:method ((provider session-provider))
+    (%provider-unsupported provider :provider-list-session-profiles)))
+
 (defgeneric provider-get-session (provider id)
   (:documentation "Return the OS-SESSION object for ID, or NIL if not found.")
   (:method ((provider session-provider) id)
     (declare (ignore id))
     (%provider-unsupported provider :provider-get-session)))
 
-(defgeneric provider-login-session (provider username password &key seat vt command skip-auth)
+(defgeneric provider-login-session (provider username password &key seat vt command profile skip-auth)
   (:documentation "Authenticate USERNAME (unless SKIP-AUTH) and open a login session, returning OS-SESSION.")
-  (:method ((provider session-provider) username password &key seat vt command skip-auth)
-    (declare (ignore username password seat vt command skip-auth))
+  (:method ((provider session-provider) username password &key seat vt command profile skip-auth)
+    (declare (ignore username password seat vt command profile skip-auth))
     (%provider-unsupported provider :provider-login-session)))
 
 (defgeneric provider-logout-session (provider id)
@@ -176,6 +181,57 @@ Returns (values uid gid home shell) or (values nil nil nil nil)."
                        (not (find #\Return entry)))))
               env)))
 
+(defun %valid-session-profile-id-p (id)
+  (and (keywordp id)
+       (let ((name (symbol-name id)))
+         (and (<= 1 (length name) 64)
+              (every #'%session-ident-char-p name)))))
+
+(defun %valid-session-label-p (label)
+  (and (stringp label)
+       (<= 1 (length label) 128)
+       (not (find #\Nul label))
+       (not (find #\Newline label))
+       (not (find #\Return label))))
+
+(defun %valid-session-args-p (args)
+  (and (%string-list-p args)
+       (every (lambda (arg) (not (find #\Nul arg))) args)))
+
+(defun %validate-session-profile-entry (entry)
+  (unless (%plist-p entry)
+    (error "Session profile entry must be a plist with unique keyword keys: ~S" entry))
+  (loop for (k nil) on entry by #'cddr do
+    (unless (member k '(:id :label :command :args :env :working-dir) :test #'eq)
+      (error "Unknown key ~S in session profile entry" k)))
+  (let* ((id (getf entry :id))
+         (label-present (%plist-key-present-p entry :label))
+         (label (if label-present
+                    (getf entry :label)
+                    (when (keywordp id) (string-capitalize (symbol-name id)))))
+         (command (getf entry :command))
+         (args (getf entry :args))
+         (env (getf entry :env))
+         (working-dir (getf entry :working-dir)))
+    (unless (%valid-session-profile-id-p id)
+      (error "Invalid session profile :id ~S (expected keyword)" id))
+    (unless (%valid-session-label-p label)
+      (error "Invalid session profile :label ~S for ~S" label id))
+    (when (and command (not (%valid-session-command-p command)))
+      (error "Invalid session profile :command ~S for ~S" command id))
+    (when (and args (not (%valid-session-args-p args)))
+      (error "Invalid session profile :args ~S for ~S" args id))
+    (when (and env (not (%valid-session-env-list-p env)))
+      (error "Invalid session profile :env ~S for ~S" env id))
+    (when (and working-dir (not (%valid-session-abs-path-p working-dir)))
+      (error "Invalid session profile :working-dir ~S for ~S" working-dir id))
+    (list :id id
+          :label label
+          :command command
+          :args args
+          :env env
+          :working-dir working-dir)))
+
 (defun %default-disabled-session-config ()
   (list :version 1
         :mode :disabled
@@ -189,7 +245,9 @@ Returns (values uid gid home shell) or (values nil nil nil nil)."
         :user-supervisor nil
         :compositor nil
         :compositor-env nil
-        :working-dir nil))
+        :working-dir nil
+        :default-session nil
+        :sessions nil))
 
 (defun %plist-key-present-p (plist key)
   (loop for (k) on plist by #'cddr thereis (eq k key)))
@@ -200,7 +258,8 @@ Returns (values uid gid home shell) or (values nil nil nil nil)."
   (loop for (k nil) on form by #'cddr do
     (unless (member k '(:version :mode :seat :vt :autologin-user :manage-compositor
                         :generation-slot :generations-root
-                        :runtime-dir-root :user-supervisor :compositor :compositor-env :working-dir)
+                        :runtime-dir-root :user-supervisor :compositor :compositor-env :working-dir
+                        :default-session :sessions)
                     :test #'eq)
       (error "Unknown key ~S in session config" k)))
   (let* ((version (if (%plist-key-present-p form :version) (getf form :version) 1))
@@ -217,7 +276,11 @@ Returns (values uid gid home shell) or (values nil nil nil nil)."
          (user-supervisor (getf form :user-supervisor))
          (compositor (getf form :compositor))
          (compositor-env (getf form :compositor-env))
-         (working-dir (getf form :working-dir)))
+         (working-dir (getf form :working-dir))
+         (raw-default-session (getf form :default-session))
+         (raw-sessions (getf form :sessions))
+         (validated-sessions nil)
+         (default-session nil))
     (unless (eql version 1)
       (error "Unsupported session config :version ~S (expected 1)" version))
     (unless (member mode '(:autologin :greeter :disabled) :test #'eq)
@@ -247,6 +310,29 @@ Returns (values uid gid home shell) or (values nil nil nil nil)."
       (error "Invalid session config :compositor-env ~S (expected list of KEY=VALUE strings)" compositor-env))
     (when (and working-dir (not (%valid-session-abs-path-p working-dir)))
       (error "Invalid session config :working-dir ~S" working-dir))
+    (when raw-sessions
+      (unless (and (listp raw-sessions) (null (cdr (last raw-sessions))))
+        (error "Invalid session config :sessions ~S (expected proper list)" raw-sessions))
+      (let ((seen-ids nil))
+        (dolist (entry raw-sessions)
+          (let* ((validated (%validate-session-profile-entry entry))
+                 (id (getf validated :id)))
+            (when (member id seen-ids :test #'eq)
+              (error "Duplicate session profile :id ~S in :sessions" id))
+            (push id seen-ids)
+            (push validated validated-sessions)))
+        (setf validated-sessions (nreverse validated-sessions))))
+    (cond
+      ((null raw-default-session)
+       (setf default-session (when validated-sessions (getf (first validated-sessions) :id))))
+      ((not (%valid-session-profile-id-p raw-default-session))
+       (error "Invalid session config :default-session ~S (expected keyword)" raw-default-session))
+      ((null validated-sessions)
+       (error "Session config :default-session ~S requires non-empty :sessions" raw-default-session))
+      ((not (find raw-default-session validated-sessions :key (lambda (e) (getf e :id)) :test #'eq))
+       (error "Session config :default-session ~S does not match any entry in :sessions" raw-default-session))
+      (t
+       (setf default-session raw-default-session)))
     (list :version version
           :mode mode
           :seat seat
@@ -259,7 +345,9 @@ Returns (values uid gid home shell) or (values nil nil nil nil)."
           :user-supervisor user-supervisor
           :compositor compositor
           :compositor-env compositor-env
-          :working-dir working-dir)))
+          :working-dir working-dir
+          :default-session default-session
+          :sessions validated-sessions)))
 
 (defun load-session-config (&key (path *default-session-config-path*))
   "Load and validate pure-data session config from PATH using *READ-EVAL* NIL
@@ -551,11 +639,12 @@ Missing PATH returns the safe :DISABLED default configuration."
 
 (defun %session-apply-cmdline-overrides (provider cfg)
   "Allow kernel cmdline overrides (lilac.session_mode=autologin|greeter,
-lilac.autologin=<user>) for automated smokes and recovery boots."
+lilac.autologin=<user>, lilac.session=<profile-id>) for automated smokes and recovery boots."
   (let* ((out (copy-list cfg))
          (cmdline (session-provider-cmdline-path provider))
          (mode-str (%session-read-cmdline-param cmdline "lilac.session_mode"))
-         (auto-user (%session-read-cmdline-param cmdline "lilac.autologin")))
+         (auto-user (%session-read-cmdline-param cmdline "lilac.autologin"))
+         (session-str (%session-read-cmdline-param cmdline "lilac.session")))
     (when (and auto-user (%valid-session-username-p auto-user))
       (setf (getf out :autologin-user) auto-user
             (getf out :mode) :autologin))
@@ -566,6 +655,12 @@ lilac.autologin=<user>) for automated smokes and recovery boots."
        (setf (getf out :mode) :greeter))
       ((and mode-str (string-equal mode-str "disabled"))
        (setf (getf out :mode) :disabled)))
+    (when (and session-str (plusp (length session-str)) (getf out :sessions))
+      (let ((match (find-if (lambda (entry)
+                              (string-equal (symbol-name (getf entry :id)) session-str))
+                            (getf out :sessions))))
+        (when match
+          (setf (getf out :default-session) (getf match :id)))))
     out))
 
 (defun %session-world-root (provider &optional (cfg (%session-provider-config provider)))
@@ -823,7 +918,21 @@ Returns (values process-or-nil pid-or-nil)."
       t)))
 
 (defmethod provider-capabilities ((provider linux-session-provider))
-  '(:session-list :session-get :session-login :session-logout :session-lock :session-unlock))
+  '(:session-list :session-profiles :session-get :session-login :session-logout :session-lock :session-unlock))
+
+(defmethod provider-list-session-profiles ((provider linux-session-provider))
+  (let* ((cfg (%session-provider-config provider))
+         (default-id (getf cfg :default-session))
+         (entries (getf cfg :sessions)))
+    (list :default default-id
+          :profiles (mapcar (lambda (entry)
+                              (let ((id (getf entry :id)))
+                                (list :id id
+                                      :label (getf entry :label)
+                                      :default-p (eq id default-id)
+                                      :has-command-p (not (null (getf entry :command)))
+                                      :args (copy-list (getf entry :args)))))
+                            entries))))
 
 (defmethod provider-health ((provider linux-session-provider))
   (let ((cfg (%session-provider-config provider)))
@@ -1005,15 +1114,40 @@ notifications never extend a grace window or affect a subsequent trial."
                     :details (list :id sid :reason reason))
     (list :stopped t :id sid :user user)))
 
+(defun %session-resolve-profile (cfg profile)
+  "Resolve PROFILE (keyword or NIL for :default-session) against CFG's :sessions list.
+Signals SESSION-PROVIDER-ERROR (:invalid-args) if an explicit PROFILE is not found."
+  (let ((entries (getf cfg :sessions)))
+    (cond
+      (profile
+       (unless (%valid-session-profile-id-p profile)
+         (%session-error :invalid-args "Invalid session profile ~S" profile))
+       (or (find profile entries :key (lambda (e) (getf e :id)) :test #'eq)
+           (%session-error :invalid-args "Unknown session profile ~S" profile)))
+      (entries
+       (let ((default-id (getf cfg :default-session)))
+         (or (and default-id
+                  (find default-id entries :key (lambda (e) (getf e :id)) :test #'eq))
+             (first entries))))
+      (t nil))))
+
 (defmethod provider-login-session ((provider linux-session-provider) username password
-                                   &key seat vt command skip-auth)
+                                   &key seat vt command profile skip-auth)
   (unless (%valid-session-username-p username)
     (%session-error :invalid-args "Invalid username ~S" username))
   (unless (or skip-auth (stringp password))
     (%session-error :invalid-args "Password must be a string"))
+  (when (and command profile)
+    (%session-error :invalid-args "Cannot specify both :command and :profile"))
   (let* ((cfg (%session-provider-config provider))
          (eff-seat (or seat (getf cfg :seat) "seat0"))
-         (eff-vt (if vt vt (getf cfg :vt))))
+         (eff-vt (if vt vt (getf cfg :vt)))
+         (selected-profile
+           (cond
+             (command nil)
+             (profile (%session-resolve-profile cfg profile))
+             ((getf cfg :manage-compositor) (%session-resolve-profile cfg nil))
+             (t nil))))
     (multiple-value-bind (uid gid home shell)
         (resolve-user-passwd-entry username :passwd-path (session-provider-passwd-path provider))
       (unless (and uid gid)
@@ -1029,11 +1163,38 @@ notifications never extend a grace window or affect a subsequent trial."
                           :details (list :reason :invalid-credentials :seat eff-seat :vt eff-vt))
           (%session-error :auth-failed "Authentication failed for user ~A" username)))
       (multiple-value-bind (resolved-cmd resolved-wd gen-env gen-id slot ledger state)
-          (if (and (null command) (getf cfg :manage-compositor))
-              (%session-resolve-compositor-spec provider cfg uid)
-              (values command (getf cfg :working-dir) nil nil))
-        (let ((eff-cmd resolved-cmd)
-              (eff-wd (or resolved-wd (getf cfg :working-dir))))
+          (cond
+            (command
+             (values command (getf cfg :working-dir) nil nil nil nil nil))
+            ((and selected-profile (getf selected-profile :command))
+             (values (append (getf selected-profile :command)
+                             (getf selected-profile :args))
+                     (or (getf selected-profile :working-dir)
+                         (getf cfg :working-dir))
+                     nil nil nil nil nil))
+            ((getf cfg :manage-compositor)
+             (multiple-value-bind (base-cmd base-wd g-env g-id g-slot g-ledger g-state)
+                 (%session-resolve-compositor-spec provider cfg uid)
+               (values (if (and base-cmd selected-profile (getf selected-profile :args))
+                           (append base-cmd (getf selected-profile :args))
+                           base-cmd)
+                       (or (and selected-profile (getf selected-profile :working-dir))
+                           base-wd)
+                       g-env g-id g-slot g-ledger g-state)))
+            (t
+             (values nil (getf cfg :working-dir) nil nil nil nil nil)))
+        (let* ((eff-cmd resolved-cmd)
+               (eff-wd (or resolved-wd (getf cfg :working-dir)))
+               (profile-id (when selected-profile (getf selected-profile :id)))
+               (profile-env
+                 (when selected-profile
+                   (%session-merge-env-strings
+                    (list (format nil "LILAC_SESSION_PROFILE=~(~A~)" profile-id))
+                    (getf selected-profile :env))))
+               (comp-env
+                 (%session-merge-env-strings
+                  (%session-merge-env-strings (getf cfg :compositor-env) profile-env)
+                  gen-env)))
           (unless (%valid-session-seat-p eff-seat)
             (%session-error :invalid-args "Invalid seat name ~S" eff-seat))
           (unless (%valid-session-vt-p eff-vt)
@@ -1063,6 +1224,8 @@ notifications never extend a grace window or affect a subsequent trial."
                                               (+ (monotonic-seconds) (getf state :grace-seconds)))
                                             :started-at (get-universal-time)
                                             :metadata (append (list :autologin (and skip-auth t))
+                                                              (when profile-id
+                                                                (list :session-profile profile-id))
                                                               (when gen-id
                                                                 (list :desktop-generation gen-id))))))
             (incf (%session-next-seq provider))
@@ -1075,8 +1238,7 @@ notifications never extend a grace window or affect a subsequent trial."
             (when eff-cmd
               (handler-case
                   (%session-open-compositor
-                   provider rec eff-cmd (or eff-wd home)
-                   (%session-merge-env-strings (getf cfg :compositor-env) gen-env))
+                   provider rec eff-cmd (or eff-wd home) comp-env)
                 (error (cause)
                   (unwind-protect
                        (%session-record-world-outcome provider rec nil :launch-failed)
@@ -1089,6 +1251,7 @@ notifications never extend a grace window or affect a subsequent trial."
                                            :seat eff-seat
                                            :vt eff-vt
                                            :runtime-dir runtime-dir
+                                           :session-profile profile-id
                                            :desktop-generation gen-id
                                            :autologin (and skip-auth t)
                                            :user-supervisor-pid (%session-record-user-supervisor-pid rec)

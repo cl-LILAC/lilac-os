@@ -479,9 +479,9 @@ Returns NIL when allowed, or a hostd error reply plist when denied/auth-required
 
 (defparameter *hostd-readonly-ops*
   '(:ping :list-providers :net-links :net-routes :net-dns :net-status
-    :os-list :power-status :power-policy :power-inhibitors :power-watch :audio-status :world-status :epoch-inventory :epoch-result
+    :os-list :host-status :power-status :power-policy :power-inhibitors :power-watch :audio-status :world-status :epoch-inventory :epoch-result
     :auth-status :auth-verify :auth-revoke
-    :session-list :session-get :session-login :session-unlock
+    :session-list :session-profiles :session-get :session-login :session-unlock
     :session-lock :session-logout))
 
 (defparameter *hostd-exec-max-stdout-bytes* 16384)
@@ -1059,6 +1059,14 @@ Returns (values actual-peer policy-peer)."
                  (list :id id :ok t
                        :result (mapcar #'%os-snapshot->plist (provider-list-snapshots p)))
                  (%hostd-error-reply id :provider-not-found "No :snapshot provider registered"))))
+          (:host-status
+           (list :id id :ok t :result (%host-status-report srv)))
+          (:host-stage
+           (let ((p (%require-snapshot-provider srv)))
+             (if p
+                 (list :id id :ok t
+                       :result (%headless-host-stage-direct p args actual-peer))
+                 (%hostd-error-reply id :provider-not-found "No :snapshot provider registered"))))
           (:os-create
            (let ((p (%require-snapshot-provider srv)))
              (cond
@@ -1342,6 +1350,12 @@ Returns (values actual-peer policy-peer)."
                  (list :id id :ok t
                        :result (mapcar #'%os-session->plist (provider-list-sessions p)))
                  (%hostd-error-reply id :provider-not-found "No :session provider registered"))))
+          (:session-profiles
+           (let ((p (%require-session-provider srv)))
+             (if p
+                 (list :id id :ok t
+                       :result (provider-list-session-profiles p))
+                 (%hostd-error-reply id :provider-not-found "No :session provider registered"))))
           (:session-get
            (let ((p (%require-session-provider srv)))
              (cond
@@ -1363,16 +1377,18 @@ Returns (values actual-peer policy-peer)."
                           (stringp (getf args :password))
                           (or (null (getf args :seat)) (%valid-session-seat-p (getf args :seat)))
                           (%valid-session-vt-p (getf args :vt))
-                          (or (null (getf args :command)) (%valid-session-command-p (getf args :command)))))
+                          (or (null (getf args :command)) (%valid-session-command-p (getf args :command)))
+                          (or (null (getf args :profile)) (%valid-session-profile-id-p (getf args :profile)))))
                 (%hostd-error-reply id :invalid-args
-                                    ":session-login requires valid :username, string :password, and optional :seat, :vt, :command"))
+                                    ":session-login requires valid :username, string :password, and optional :seat, :vt, :command, :profile"))
                (t
                 (let ((sess (provider-login-session p
                                                     (getf args :username)
                                                     (getf args :password)
                                                     :seat (getf args :seat)
                                                     :vt (getf args :vt)
-                                                    :command (getf args :command))))
+                                                    :command (getf args :command)
+                                                    :profile (getf args :profile))))
                   (list :id id :ok t
                         :result (if (typep sess 'os-session)
                                     (%os-session->plist sess)

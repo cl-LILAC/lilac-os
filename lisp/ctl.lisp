@@ -1087,6 +1087,17 @@
                          :working-dir working-dir
                          :env (nreverse env))))))
 
+(defun %ctl-parse-session-profile-id (raw)
+  "Parse a session profile ID string (e.g. \"minimal\" or \":minimal\") into a keyword, or NIL if invalid."
+  (when (stringp raw)
+    (let* ((trimmed (string-trim '(#\Space #\Tab #\Return #\Newline) raw))
+           (name (if (and (> (length trimmed) 0) (char= (char trimmed 0) #\:))
+                     (subseq trimmed 1)
+                     trimmed)))
+      (when (and (<= 1 (length name) 64)
+                 (every #'%session-ident-char-p name))
+        (intern (string-upcase name) :keyword)))))
+
 (defun %ctl-parse-session (rest base)
   (when (null rest)
     (return-from %ctl-parse-session
@@ -1100,6 +1111,12 @@
            (return-from %ctl-parse-session
              (%ctl-parse-error base "Usage: session list")))
          (append base (list :command :session :subcommand :list))))
+      (:profiles
+       (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
+         (when args
+           (return-from %ctl-parse-session
+             (%ctl-parse-error base "Usage: session profiles")))
+         (append base (list :command :session :subcommand :profiles))))
       (:status
        (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
          (unless (= (length args) 1)
@@ -1110,6 +1127,7 @@
        (let ((password-stdin nil)
              (seat nil)
              (vt nil)
+             (profile nil)
              (sexp (getf base :sexp))
              (username nil)
              (command nil)
@@ -1122,6 +1140,16 @@
                 (return))
                ((string= tok "--sexp") (setf sexp t))
                ((string= tok "--password-stdin") (setf password-stdin t))
+               ((string= tok "--session")
+                (unless cur
+                  (return-from %ctl-parse-session
+                    (%ctl-parse-error base "Missing value for --session")))
+                (let* ((raw (pop cur))
+                       (parsed (%ctl-parse-session-profile-id raw)))
+                  (unless parsed
+                    (return-from %ctl-parse-session
+                      (%ctl-parse-error base "Invalid --session ~S" raw)))
+                  (setf profile parsed)))
                ((string= tok "--seat")
                 (unless cur
                   (return-from %ctl-parse-session
@@ -1147,7 +1175,10 @@
                   (%ctl-parse-error base "Unexpected session login argument ~A (use -- before command)" tok))))))
          (unless username
            (return-from %ctl-parse-session
-             (%ctl-parse-error base "Usage: session login <user> [--password-stdin] [--seat S] [--vt N] [-- cmd...]")))
+             (%ctl-parse-error base "Usage: session login <user> [--session ID] [--password-stdin] [--seat S] [--vt N] [-- cmd...]")))
+         (when (and profile command)
+           (return-from %ctl-parse-session
+             (%ctl-parse-error base "Cannot combine --session with an explicit -- command")))
          (let ((opts (copy-list base)))
            (setf (getf opts :sexp) sexp)
            (append opts (list :command :session
@@ -1156,6 +1187,7 @@
                               :password-stdin password-stdin
                               :seat seat
                               :vt vt
+                              :profile profile
                               :exec-command command)))))
       ((:logout :lock)
        (multiple-value-bind (args base) (%ctl-extract-trailing-sexp tail base)
@@ -1188,12 +1220,13 @@
                               :id (first pos)
                               :password-stdin password-stdin)))))
       (otherwise
-       (%ctl-parse-error base "Unknown session subcommand ~S (expected list, status, login, logout, lock, or unlock)"
+       (%ctl-parse-error base "Unknown session subcommand ~S (expected list, profiles, status, login, logout, lock, or unlock)"
                          (first rest))))))
 
 (defun %ctl-parse-greeter (rest base)
   (let ((seat "seat0")
         (vt 1)
+        (profile nil)
         (once nil)
         (wait-p nil)
         (loop-p nil)
@@ -1210,6 +1243,16 @@
           ((string= tok "--once") (setf once t))
           ((string= tok "--wait") (setf wait-p t))
           ((string= tok "--loop") (setf loop-p t wait-p t))
+          ((string= tok "--session")
+           (unless cur
+             (return-from %ctl-parse-greeter
+               (%ctl-parse-error base "Missing value for --session")))
+           (let* ((raw (pop cur))
+                  (parsed (%ctl-parse-session-profile-id raw)))
+             (unless parsed
+               (return-from %ctl-parse-greeter
+                 (%ctl-parse-error base "Invalid --session ~S" raw)))
+             (setf profile parsed)))
           ((string= tok "--seat")
            (unless cur
              (return-from %ctl-parse-greeter
@@ -1228,11 +1271,15 @@
           (t
            (return-from %ctl-parse-greeter
              (%ctl-parse-error base "Unknown greeter option or argument: ~A" tok))))))
+    (when (and profile command)
+      (return-from %ctl-parse-greeter
+        (%ctl-parse-error base "Cannot combine --session with an explicit -- command")))
     (let ((opts (copy-list base)))
       (setf (getf opts :sexp) sexp)
       (append opts (list :command :greeter
                          :seat seat
                          :vt vt
+                         :profile profile
                          :once once
                          :wait-p wait-p
                          :loop-p loop-p
@@ -1348,6 +1395,156 @@
           (append opts (list :command :swap :subcommand sub))
           (%ctl-parse-error opts "Usage: swap status|enable|disable|activate (local administrator only)")))))
 
+(defun %ctl-parse-host (rest base)
+  "Parse `lilac-ctl host <status|list|pull|stage> [options]`."
+  (let* ((sub-str (or (first rest) "status"))
+         (sub (%ctl-to-keyword sub-str))
+         (tail (if rest (rest rest) nil))
+         (registry nil) (id nil) (sha256 nil) (channel nil)
+         (dry-run nil) (sexp (getf base :sexp)))
+    (unless (member sub '(:status :list :pull :stage) :test #'eq)
+      (return-from %ctl-parse-host
+        (%ctl-parse-error base "Unknown host subcommand ~S (expected status, list, pull, or stage)" sub-str)))
+    (flet ((need-val (flag)
+             (unless tail
+               (return-from %ctl-parse-host
+                 (%ctl-parse-error base "Missing argument after ~A" flag)))
+             (pop tail)))
+      (loop while tail do
+        (let ((tok (pop tail)))
+          (cond
+            ((string= tok "--sexp") (setf sexp t))
+            ((string= tok "--dry-run")
+             (unless (eq sub :stage)
+               (return-from %ctl-parse-host
+                 (%ctl-parse-error base "--dry-run is only valid for host stage")))
+             (setf dry-run t))
+            ((string= tok "--registry")
+             (unless (member sub '(:list :pull :stage) :test #'eq)
+               (return-from %ctl-parse-host
+                 (%ctl-parse-error base "--registry is not valid for host status")))
+             (setf registry (need-val tok)))
+            ((string= tok "--channel")
+             (unless (member sub '(:list :pull :stage) :test #'eq)
+               (return-from %ctl-parse-host
+                 (%ctl-parse-error base "--channel is not valid for host status")))
+             (setf channel (need-val tok)))
+            ((string= tok "--id")
+             (unless (member sub '(:pull :stage) :test #'eq)
+               (return-from %ctl-parse-host
+                 (%ctl-parse-error base "--id is only valid for host pull or host stage")))
+             (setf id (need-val tok)))
+            ((string= tok "--sha256")
+             (unless (member sub '(:pull :stage) :test #'eq)
+               (return-from %ctl-parse-host
+                 (%ctl-parse-error base "--sha256 is only valid for host pull or host stage")))
+             (setf sha256 (need-val tok)))
+            ((and (plusp (length tok)) (char= (char tok 0) #\-))
+             (return-from %ctl-parse-host
+               (%ctl-parse-error base "Unknown host option: ~A" tok)))
+            ((and (member sub '(:pull :stage) :test #'eq) (null id))
+             (setf id tok))
+            (t
+             (return-from %ctl-parse-host
+               (%ctl-parse-error base "Unexpected host argument: ~A" tok)))))))
+    (let ((opts (copy-list base)))
+      (setf (getf opts :sexp) sexp)
+      (append opts (list :command :host
+                         :subcommand sub
+                         :registry registry
+                         :id id
+                         :sha256 sha256
+                         :channel channel
+                         :dry-run dry-run)))))
+
+(defun %ctl-parse-status-display (rest base)
+  "Parse `lilac-ctl status-display [--fb PATH] [--rotate 0|1|2|3|auto] [--interval SECS] [--idle-dim SECS] [--page 0|1|2] [--ansi] [--json] [--http-bind ADDR] [--http-port PORT] [--http-only] [--once] [--dump-ppm PATH]`."
+  (let ((tail rest)
+        (fb-path "/dev/fb0")
+        (rotate :auto)
+        (interval 2.0)
+        (idle-dim 120.0)
+        (page 0)
+        (ansi nil)
+        (json nil)
+        (http-bind "127.0.0.1")
+        (http-port nil)
+        (http-only nil)
+        (once nil)
+        (dump-ppm nil)
+        (sexp (getf base :sexp)))
+    (flet ((need-val (flag)
+             (unless tail
+               (return-from %ctl-parse-status-display
+                 (%ctl-parse-error base "Missing argument after ~A" flag)))
+             (pop tail)))
+      (loop while tail do
+        (let ((tok (pop tail)))
+          (cond
+            ((string= tok "--sexp") (setf sexp t))
+            ((string= tok "--ansi") (setf ansi t))
+            ((string= tok "--json") (setf json t))
+            ((string= tok "--http-only") (setf http-only t))
+            ((string= tok "--once") (setf once t))
+            ((string= tok "--fb") (setf fb-path (need-val tok)))
+            ((string= tok "--dump-ppm") (setf dump-ppm (need-val tok)))
+            ((string= tok "--http-bind")
+             (let ((raw (need-val tok)))
+               (unless (sd-parse-ipv4-vector raw)
+                 (return-from %ctl-parse-status-display
+                   (%ctl-parse-error base "Invalid --http-bind IPv4 address: ~S" raw)))
+               (setf http-bind raw)))
+            ((string= tok "--http-port")
+             (let ((v (ignore-errors (parse-integer (need-val tok)))))
+               (unless (and (integerp v) (<= 1 v 65535))
+                 (return-from %ctl-parse-status-display
+                   (%ctl-parse-error base "--http-port must be an integer between 1 and 65535")))
+               (setf http-port v)))
+            ((string= tok "--page")
+             (let ((v (ignore-errors (parse-integer (need-val tok)))))
+               (unless (and (integerp v) (<= 0 v 2))
+                 (return-from %ctl-parse-status-display
+                   (%ctl-parse-error base "--page must be 0, 1, or 2")))
+               (setf page v)))
+            ((string= tok "--rotate")
+             (let ((raw (need-val tok)))
+               (cond
+                 ((string-equal raw "auto") (setf rotate :auto))
+                 ((member raw '("0" "1" "2" "3") :test #'string=)
+                  (setf rotate (parse-integer raw)))
+                 (t (return-from %ctl-parse-status-display
+                      (%ctl-parse-error base "Invalid --rotate ~S (expected 0, 1, 2, 3, or auto)" raw))))))
+            ((string= tok "--interval")
+             (let ((v (%ctl-parse-positive-real (need-val tok))))
+               (unless v
+                 (return-from %ctl-parse-status-display
+                   (%ctl-parse-error base "--interval must be a positive number")))
+               (setf interval v)))
+            ((string= tok "--idle-dim")
+             (let ((v (%ctl-parse-positive-real (need-val tok))))
+               (unless v
+                 (return-from %ctl-parse-status-display
+                   (%ctl-parse-error base "--idle-dim must be a positive number")))
+               (setf idle-dim v)))
+            (t
+             (return-from %ctl-parse-status-display
+               (%ctl-parse-error base "Unknown status-display option: ~A" tok)))))))
+    (let ((opts (copy-list base)))
+      (setf (getf opts :sexp) sexp)
+      (append opts (list :command :status-display
+                         :fb-path fb-path
+                         :rotate rotate
+                         :interval interval
+                         :idle-dim idle-dim
+                         :page page
+                         :ansi ansi
+                         :json json
+                         :http-bind http-bind
+                         :http-port http-port
+                         :http-only http-only
+                         :once once
+                         :dump-ppm dump-ppm)))))
+
 (defun parse-ctl-args (argv)
   "Pure argument parser for lilac-ctl (ARGV excludes the program name).
 Returns a plist describing global socket/format options and the parsed command."
@@ -1428,6 +1625,8 @@ Returns a plist describing global socket/format options and the parsed command."
           (:world      (%ctl-parse-world tail base))
           (:pkg        (%ctl-parse-pkg tail base))
           (:gen        (%ctl-parse-gen tail base))
+          (:host       (%ctl-parse-host tail base))
+          (:status-display (%ctl-parse-status-display tail base))
           (:os         (%ctl-parse-os tail base))
           (:swap       (%ctl-parse-swap tail base argv))
           (:mounts     (%ctl-parse-no-arg-command :mounts tail base))
@@ -1708,8 +1907,10 @@ Returns a plist describing global socket/format options and the parsed command."
   (format stream "  guest [list [--dir DIR]|plan [--dir DIR] <name> [-- args...]|run [--dir DIR] <name> [-- args...]|tiers]~%")
   (format stream "  auth [status|login [--password-stdin] [--ttl SECS]|revoke]~%")
   (format stream "  do [--working-dir DIR] [--env KEY=VALUE] [--] <cmd> [args...]~%")
-  (format stream "  session [list|status <id>|login <user> [--password-stdin] [--seat S] [--vt N] [-- cmd...]|logout <id>|lock <id>|unlock <id> [--password-stdin]]~%")
-  (format stream "  greeter [--seat S] [--vt N] [--once] [-- cmd...]~%"))
+  (format stream "  session [list|profiles|status <id>|login <user> [--session ID] [--password-stdin] [--seat S] [--vt N] [-- cmd...]|logout <id>|lock <id>|unlock <id> [--password-stdin]]~%")
+  (format stream "  greeter [--session ID] [--seat S] [--vt N] [--once] [--wait] [--loop] [-- cmd...]~%")
+  (format stream "  host [status|list [--registry R]|pull [--registry R] [--id ID] [--sha256 SHA]|stage [--registry R] [--id ID] [--sha256 SHA] [--dry-run]]~%")
+  (format stream "  status-display [--fb PATH] [--rotate 0|1|2|3|auto] [--interval SECS] [--idle-dim SECS] [--ansi] [--once] [--dump-ppm PATH]~%"))
 
 (defun %ctl-print-services-table (services stream)
   (if (null services)
@@ -2183,19 +2384,38 @@ via POSIX termios and restoring it in UNWIND-PROTECT."
                sessions))))
 
 (defun %ctl-print-session-detail (sess stream)
-  (format stream "Session: ~A~%" (%ctl-str (os-session-id sess)))
-  (format stream "  User:            ~A (uid ~D, gid ~D)~%"
-          (%ctl-str (os-session-user sess))
-          (os-session-uid sess)
-          (os-session-gid sess))
-  (format stream "  Seat / VT:       ~A / ~A~%"
-          (%ctl-str (os-session-seat sess))
-          (%ctl-str (os-session-vt sess)))
-  (format stream "  State:           ~A~%" (%ctl-str (os-session-state sess)))
-  (format stream "  Runtime Dir:     ~A~%" (%ctl-str (os-session-runtime-dir sess)))
-  (format stream "  Supervisor PID:  ~A~%" (%ctl-str (os-session-user-supervisor-pid sess)))
-  (format stream "  Compositor PID:  ~A~%" (%ctl-str (os-session-compositor-pid sess)))
-  (format stream "  Started At:      ~A~%" (%ctl-format-timestamp (os-session-started-at sess))))
+  (let ((profile (getf (os-session-metadata sess) :session-profile)))
+    (format stream "Session: ~A~%" (%ctl-str (os-session-id sess)))
+    (format stream "  User:            ~A (uid ~D, gid ~D)~%"
+            (%ctl-str (os-session-user sess))
+            (os-session-uid sess)
+            (os-session-gid sess))
+    (format stream "  Seat / VT:       ~A / ~A~%"
+            (%ctl-str (os-session-seat sess))
+            (%ctl-str (os-session-vt sess)))
+    (when profile
+      (format stream "  Profile:         ~(~A~)~%" profile))
+    (format stream "  State:           ~A~%" (%ctl-str (os-session-state sess)))
+    (format stream "  Runtime Dir:     ~A~%" (%ctl-str (os-session-runtime-dir sess)))
+    (format stream "  Supervisor PID:  ~A~%" (%ctl-str (os-session-user-supervisor-pid sess)))
+    (format stream "  Compositor PID:  ~A~%" (%ctl-str (os-session-compositor-pid sess)))
+    (format stream "  Started At:      ~A~%" (%ctl-format-timestamp (os-session-started-at sess)))))
+
+(defun %ctl-print-session-profiles (info stream)
+  (let ((profiles (when (%plist-p info) (getf info :profiles))))
+    (if (null profiles)
+        (format stream "No session profiles configured.~%")
+        (%ctl-print-table
+         stream
+         '("ID" "DEFAULT" "LABEL" "ARGS")
+         (mapcar (lambda (p)
+                   (list (string-downcase (symbol-name (getf p :id)))
+                         (if (getf p :default-p) "*" "")
+                         (%ctl-str (getf p :label))
+                         (if (getf p :args)
+                             (format nil "~{~A~^ ~}" (getf p :args))
+                             "")))
+                 profiles)))))
 
 (defun %ctl-read-hostname ()
   (or (handler-case
@@ -2226,11 +2446,90 @@ via POSIX termios and restoring it in UNWIND-PROTECT."
         (return t)))
     (sleep poll-seconds)))
 
+(defun %greeter-find-profile (profiles id)
+  (when id
+    (find id profiles :key (lambda (p) (getf p :id)) :test #'eq)))
+
+(defun %greeter-next-profile-id (profiles current-id)
+  (when profiles
+    (let ((pos (and current-id
+                    (position current-id profiles :key (lambda (p) (getf p :id)) :test #'eq))))
+      (getf (nth (if pos (mod (1+ pos) (length profiles)) 0) profiles) :id))))
+
+(defun %greeter-read-username-tty (in-stream out-stream initial)
+  "Read a username on a TTY with instant Tab / F2 session cycling.
+Returns (values :line string), (values :cycle current-buffer), or (values :eof nil)."
+  (let* ((fd (%ctl-stream-tty-fd in-stream))
+         (orig (sb-posix:tcgetattr fd))
+         (raw (sb-posix:tcgetattr fd))
+         (buf (make-array 32 :element-type 'character :adjustable t :fill-pointer 0)))
+    (when (and (stringp initial) (plusp (length initial)))
+      (loop for ch across initial do (vector-push-extend ch buf))
+      (write-string initial out-stream)
+      (finish-output out-stream))
+    (setf (sb-posix:termios-lflag raw)
+          (logandc2 (sb-posix:termios-lflag raw)
+                    (logior sb-posix:icanon sb-posix:echo)))
+    (unwind-protect
+         (progn
+           (sb-posix:tcsetattr fd sb-posix:tcsanow raw)
+           (loop
+             (let ((ch (read-char in-stream nil :eof)))
+               (cond
+                 ((eq ch :eof)
+                  (return (values :eof nil)))
+                 ((or (char= ch #\Newline) (char= ch #\Return))
+                  (terpri out-stream)
+                  (finish-output out-stream)
+                  (return (values :line (copy-seq buf))))
+                 ((char= ch #\Tab)
+                  (return (values :cycle (copy-seq buf))))
+                 ((= (char-code ch) 4) ; Ctrl+D
+                  (when (zerop (length buf))
+                    (terpri out-stream)
+                    (finish-output out-stream)
+                    (return (values :eof nil))))
+                 ((= (char-code ch) 21) ; Ctrl+U
+                  (loop repeat (length buf) do (write-string (format nil "~C ~C" #\Backspace #\Backspace) out-stream))
+                  (setf (fill-pointer buf) 0)
+                  (finish-output out-stream))
+                 ((or (= (char-code ch) 8) (= (char-code ch) 127)) ; BS / DEL
+                  (when (plusp (length buf))
+                    (decf (fill-pointer buf))
+                    (write-string (format nil "~C ~C" #\Backspace #\Backspace) out-stream)
+                    (finish-output out-stream)))
+                 ((char= ch #\Escape)
+                  ;; Detect F2: ESC O Q, ESC [ [ B (Linux VT), ESC [ 1 2 ~
+                  (let ((c1 (read-char-no-hang in-stream nil nil)))
+                    (cond
+                      ((and c1 (char= c1 #\O))
+                       (let ((c2 (read-char-no-hang in-stream nil nil)))
+                         (when (and c2 (char= c2 #\Q))
+                           (return (values :cycle (copy-seq buf))))))
+                      ((and c1 (char= c1 #\[))
+                       (let ((c2 (read-char-no-hang in-stream nil nil)))
+                         (cond
+                           ((and c2 (char= c2 #\[))
+                            (let ((c3 (read-char-no-hang in-stream nil nil)))
+                              (when (and c3 (char= c3 #\B))
+                                (return (values :cycle (copy-seq buf))))))
+                           ((and c2 (char= c2 #\1))
+                            (let ((c3 (read-char-no-hang in-stream nil nil))
+                                  (c4 (read-char-no-hang in-stream nil nil)))
+                              (when (and c3 (char= c3 #\2) c4 (char= c4 #\~))
+                                (return (values :cycle (copy-seq buf))))))))))))
+                 ((<= 32 (char-code ch) 126)
+                  (vector-push-extend ch buf)
+                  (write-char ch out-stream)
+                  (finish-output out-stream))))))
+      (ignore-errors (sb-posix:tcsetattr fd sb-posix:tcsanow orig)))))
+
 (defun run-greeter-session (backend &key (input *standard-input*)
                                       (output *standard-output*)
                                       (seat "seat0")
                                       (vt 1)
                                       command
+                                      profile
                                       once-p
                                       wait-p
                                       loop-p
@@ -2238,21 +2537,46 @@ via POSIX termios and restoring it in UNWIND-PROTECT."
   "Minimal Common Lisp TUI login greeter over os-protocol.
 Prompts for username and password (echo disabled on TTY), calls LOGIN-OS-SESSION,
 and loops on authentication failure unless ONCE-P is true.
+When session profiles are configured in lilac-hostd (and COMMAND is NIL), displays
+the active session and lets the user cycle or choose profiles via Tab/F2 (on TTY)
+or /s and /session <id> before entering credentials.
 When WAIT-P or LOOP-P is true, waits silently while any session on SEAT/VT is
 active (never contending for TTY input with the Wayland compositor), and with
 LOOP-P re-displays the login screen automatically after logout.
 Returns (values os-session-or-nil status-keyword)."
   (let* ((tty-p (not (null (%ctl-stream-tty-fd input))))
          (should-wait (or wait-p loop-p))
-         (last-sess nil))
+         (last-sess nil)
+         (profile-info (when (null command)
+                         (handler-case (list-os-session-profiles backend)
+                           (error () nil))))
+         (profiles (when (%plist-p profile-info) (getf profile-info :profiles)))
+         (selected-profile
+           (cond
+             (command nil)
+             ((and profile profiles (%greeter-find-profile profiles profile))
+              profile)
+             (profile profile)
+             (profiles
+              (or (getf profile-info :default)
+                  (getf (first profiles) :id)))
+             (t nil))))
     (flet ((print-banner ()
-             (let ((hostname (%ctl-read-hostname)))
+             (let ((hostname (%ctl-read-hostname))
+                   (cur-prof (%greeter-find-profile profiles selected-profile)))
                (when tty-p
                  ;; ANSI clear screen + cursor home on real VT1
                  (format output "~C[2J~C[H" #\Escape #\Escape))
                (format output "~%========================================~%")
                (format output "  LILAC OS Login (~A)~%" hostname)
                (format output "  Seat: ~A~@[   VT: ~D~]~%" seat vt)
+               (when cur-prof
+                 (format output "  Session: ~A [~(~A~)]~%"
+                         (getf cur-prof :label) (getf cur-prof :id))
+                 (when (> (length profiles) 1)
+                   (format output "  Switch:  ~A  [~{~(~A~)~^ | ~}]~%"
+                           (if tty-p "Tab / F2 or /s" "/s or /session <id>")
+                           (mapcar (lambda (p) (getf p :id)) profiles))))
                (format output "========================================~%")
                (finish-output output))))
       (loop
@@ -2264,48 +2588,101 @@ Returns (values os-session-or-nil status-keyword)."
               (%greeter-wait-for-session-end backend (os-session-id existing)
                                              :poll-seconds poll-seconds))))
         (print-banner)
-        (let ((logged-in
+        (let* ((typed-prefix "")
+               (logged-in
                 (loop
                   (write-string "Username: " output)
                   (finish-output output)
-                  (let ((raw-user (read-line input nil :eof)))
-                    (when (eq raw-user :eof)
-                      (return-from run-greeter-session
-                        (values last-sess (if last-sess :ok :eof))))
-                    (let ((username (string-trim '(#\Space #\Tab #\Return #\Newline) raw-user)))
-                      (cond
-                        ((zerop (length username))
-                         (when once-p
-                           (return-from run-greeter-session (values nil :empty))))
-                        (t
-                         (let ((password
-                                 (if tty-p
-                                     (%ctl-read-password-from-stream input output "Password: ")
-                                     (progn
-                                       (write-string "Password: " output)
-                                       (finish-output output)
-                                       (let ((raw-pw (read-line input nil :eof)))
-                                         (when (eq raw-pw :eof)
-                                           (return-from run-greeter-session
-                                             (values last-sess (if last-sess :ok :eof))))
-                                         (string-right-trim '(#\Return) raw-pw))))))
-                           (handler-case
-                               (let ((sess (login-os-session backend username password
-                                                             :seat seat :vt vt :command command)))
-                                 (format output "~%Welcome, ~A! Session ~A active (~A).~%"
-                                         (os-session-user sess)
-                                         (os-session-id sess)
-                                         (os-session-runtime-dir sess))
-                                 (finish-output output)
-                                 (return sess))
-                             (error (c)
-                               (format output "Login failed: ~A~%"
-                                       (if (typep c 'os-backend-error)
-                                           (or (os-error-message c) (princ-to-string c))
-                                           (princ-to-string c)))
-                               (finish-output output)
-                               (when once-p
-                                 (return-from run-greeter-session (values nil :failed)))))))))))))
+                  (multiple-value-bind (read-kind raw-user)
+                      (if (and tty-p (> (length profiles) 1))
+                          (%greeter-read-username-tty input output typed-prefix)
+                          (let ((ln (read-line input nil :eof)))
+                            (if (eq ln :eof)
+                                (values :eof nil)
+                                (values :line ln))))
+                    (cond
+                      ((eq read-kind :eof)
+                       (return-from run-greeter-session
+                         (values last-sess (if last-sess :ok :eof))))
+                      ((eq read-kind :cycle)
+                       (setf selected-profile (%greeter-next-profile-id profiles selected-profile)
+                             typed-prefix (or raw-user ""))
+                       (print-banner))
+                      (t
+                       (setf typed-prefix "")
+                       (let ((username (string-trim '(#\Space #\Tab #\Return #\Newline) raw-user)))
+                         (cond
+                           ;; Non-TTY Tab or /s or /session cycles active session profile
+                           ((and (> (length profiles) 1)
+                                 (or (string= raw-user (string #\Tab))
+                                     (string-equal username "/s")
+                                     (string-equal username "/session")))
+                            (setf selected-profile (%greeter-next-profile-id profiles selected-profile))
+                            (let ((cur (%greeter-find-profile profiles selected-profile)))
+                              (if tty-p
+                                  (print-banner)
+                                  (progn
+                                    (format output "Session: ~A [~(~A~)]~%"
+                                            (getf cur :label) (getf cur :id))
+                                    (finish-output output)))))
+                           ;; /session <id> selects a specific session profile by id
+                           ((and (> (length profiles) 0)
+                                 (>= (length username) 9)
+                                 (string-equal username "/session " :end1 9))
+                            (let* ((arg (string-trim '(#\Space #\Tab) (subseq username 9)))
+                                   (cand (%ctl-parse-session-profile-id arg))
+                                   (found (%greeter-find-profile profiles cand)))
+                              (if found
+                                  (progn
+                                    (setf selected-profile (getf found :id))
+                                    (if tty-p
+                                        (print-banner)
+                                        (progn
+                                          (format output "Session: ~A [~(~A~)]~%"
+                                                  (getf found :label) (getf found :id))
+                                          (finish-output output))))
+                                  (progn
+                                    (format output "Unknown session ~S. Available: ~{~(~A~)~^, ~}~%"
+                                            arg (mapcar (lambda (p) (getf p :id)) profiles))
+                                    (finish-output output)))))
+                           ((zerop (length username))
+                            (when once-p
+                              (return-from run-greeter-session (values nil :empty))))
+                           (t
+                            (let ((password
+                                    (if tty-p
+                                        (%ctl-read-password-from-stream input output "Password: ")
+                                        (progn
+                                          (write-string "Password: " output)
+                                          (finish-output output)
+                                          (let ((raw-pw (read-line input nil :eof)))
+                                            (when (eq raw-pw :eof)
+                                              (return-from run-greeter-session
+                                                (values last-sess (if last-sess :ok :eof))))
+                                            (string-right-trim '(#\Return) raw-pw))))))
+                              (handler-case
+                                  (let ((sess (if (and (null command) selected-profile)
+                                                  (login-os-session backend username password
+                                                                    :seat seat :vt vt
+                                                                    :command command
+                                                                    :profile selected-profile)
+                                                  (login-os-session backend username password
+                                                                    :seat seat :vt vt
+                                                                    :command command))))
+                                    (format output "~%Welcome, ~A! Session ~A active (~A).~%"
+                                            (os-session-user sess)
+                                            (os-session-id sess)
+                                            (os-session-runtime-dir sess))
+                                    (finish-output output)
+                                    (return sess))
+                                (error (c)
+                                  (format output "Login failed: ~A~%"
+                                          (if (typep c 'os-backend-error)
+                                              (or (os-error-message c) (princ-to-string c))
+                                              (princ-to-string c)))
+                                  (finish-output output)
+                                  (when once-p
+                                    (return-from run-greeter-session (values nil :failed)))))))))))))))
           (setf last-sess logged-in)
           (when should-wait
             (%greeter-wait-for-session-end backend (os-session-id logged-in)
@@ -3003,6 +3380,9 @@ output to STREAM. Returns (values structured-result exit-code)."
            (:list
             (let ((sessions (list-os-sessions backend)))
               (emit sessions (lambda () (%ctl-print-sessions-table sessions stream)))))
+           (:profiles
+            (let ((info (list-os-session-profiles backend)))
+              (emit info (lambda () (%ctl-print-session-profiles info stream)))))
            (:status
             (let* ((sid (getf parsed-opts :id))
                    (sess (get-os-session backend sid)))
@@ -3015,10 +3395,17 @@ output to STREAM. Returns (values structured-result exit-code)."
             (let* ((username (getf parsed-opts :username))
                    (password (%ctl-read-password :prompt (format nil "Password for ~A: " username)
                                                  :password-stdin (getf parsed-opts :password-stdin)))
-                   (sess (login-os-session backend username password
-                                           :seat (getf parsed-opts :seat)
-                                           :vt (getf parsed-opts :vt)
-                                           :command (getf parsed-opts :exec-command))))
+                   (profile (getf parsed-opts :profile))
+                   (sess (if profile
+                             (login-os-session backend username password
+                                               :seat (getf parsed-opts :seat)
+                                               :vt (getf parsed-opts :vt)
+                                               :command (getf parsed-opts :exec-command)
+                                               :profile profile)
+                             (login-os-session backend username password
+                                               :seat (getf parsed-opts :seat)
+                                               :vt (getf parsed-opts :vt)
+                                               :command (getf parsed-opts :exec-command)))))
               (emit sess (lambda () (%ctl-print-session-detail sess stream)))))
            (:logout
             (let* ((sid (getf parsed-opts :id))
@@ -3047,6 +3434,93 @@ output to STREAM. Returns (values structured-result exit-code)."
                               (os-session-id sess)
                               (%ctl-str (os-session-state sess)))))))))
 
+        (:host
+         (ecase (getf parsed-opts :subcommand)
+           (:status
+            (let ((st (%world-rpc backend :host-status nil)))
+              (emit st
+                    (lambda ()
+                      (format stream "Host profile:  ~A~%" (%ctl-str (getf st :profile)))
+                      (format stream "Running OS:    ~A (active: ~A, known-good: ~A~@[, trial: ~A~])~%"
+                              (%ctl-str (getf st :running))
+                              (%ctl-str (getf st :active))
+                              (%ctl-str (getf st :known-good))
+                              (getf st :trial))
+                      (format stream "Stock base:    ~A~@[ (format ~D)~]~%"
+                              (%ctl-str (getf st :baseline-id))
+                              (getf st :baseline-format))
+                      (let ((tr (getf st :host-trial)))
+                        (when tr
+                          (format stream "Host trial:    ~A (~A, ~:[unhealthy~;healthy~], ~D/~Ds)~%"
+                                  (%ctl-str (getf tr :id))
+                                  (%ctl-str (getf tr :mode))
+                                  (getf tr :healthy-p)
+                                  (or (getf tr :elapsed-seconds) 0)
+                                  (or (getf tr :required-seconds) 30))))
+                      (when (getf st :notice)
+                        (format stream "Notice:        ~A~%" (getf st :notice)))))))
+           (:list
+            (let* ((reg (or (getf parsed-opts :registry)
+                            (let ((providers (ignore-errors
+                                               (load-registry-providers :path *default-registries-config-path*))))
+                              (when providers (registry-name (first providers))))))
+                   (provider (resolve-registry-provider reg :config-path *default-registries-config-path*))
+                   (ch (or (getf parsed-opts :channel) (default-registry-channel :headless-host))))
+              (multiple-value-bind (entries _sig _idx)
+                  (list-remote-generations provider :channel ch :require-signature t)
+                (declare (ignore _sig _idx))
+                (emit entries (lambda () (%ctl-print-remote-generations-table entries stream))))))
+           (:pull
+            (let ((pulled (%fetch-headless-host (getf parsed-opts :registry)
+                                                :id (getf parsed-opts :id)
+                                                :sha256 (getf parsed-opts :sha256)
+                                                :channel (getf parsed-opts :channel))))
+              (emit pulled
+                    (lambda ()
+                      (format stream "Pulled & verified ~A from ~A/~A~%"
+                              (getf pulled :id) (getf pulled :registry) (getf pulled :channel))
+                      (format stream "  SHA256: ~A~%  Cached: ~A~%"
+                              (getf pulled :sha256) (getf pulled :bundle-path))))))
+           (:stage
+            (let* ((pulled (%fetch-headless-host (getf parsed-opts :registry)
+                                                 :id (getf parsed-opts :id)
+                                                 :sha256 (getf parsed-opts :sha256)
+                                                 :channel (getf parsed-opts :channel)))
+                   (res (%world-rpc backend :host-stage
+                                    (list :bundle-path (getf pulled :bundle-path)
+                                          :proof (getf pulled :proof)
+                                          :dry-run (getf parsed-opts :dry-run)))))
+              (emit res
+                    (lambda ()
+                      (if (getf res :dry-run)
+                          (format stream "Dry-run OK: would stage ~A (~A, ~D files, sha256 ~A) replacing ~A for a 1-boot ~Ds auto-confirm trial.~%"
+                                  (getf res :id) (getf res :registry)
+                                  (or (getf res :file-count) 0)
+                                  (subseq (or (getf res :sha256) "") 0 (min 12 (length (or (getf res :sha256) ""))))
+                                  (getf res :previous) (or (getf res :confirm-seconds) 30))
+                          (format stream "Staged ~A (previous: ~A, 1-boot trial).~%Reboot to boot into the trial; auto-confirms after ~Ds with 6 core services + non-loopback IP.~%"
+                                  (getf res :id) (getf res :previous)
+                                  (or (getf res :confirm-seconds) 30)))))))))
+
+        (:status-display
+         (let ((res (run-status-display backend
+                                        :fb-path (getf parsed-opts :fb-path)
+                                        :rotate (getf parsed-opts :rotate)
+                                        :interval (getf parsed-opts :interval)
+                                        :idle-dim-seconds (getf parsed-opts :idle-dim)
+                                        :page (getf parsed-opts :page)
+                                        :ansi (getf parsed-opts :ansi)
+                                        :json (getf parsed-opts :json)
+                                        :http-bind (getf parsed-opts :http-bind)
+                                        :http-port (getf parsed-opts :http-port)
+                                        :http-only (getf parsed-opts :http-only)
+                                        :once (getf parsed-opts :once)
+                                        :dump-ppm (getf parsed-opts :dump-ppm)
+                                        :stream stream)))
+           (when (and sexp res)
+             (%ctl-write-sexp res stream))
+           (values res 0)))
+
         (:greeter
          (multiple-value-bind (sess status)
              (run-greeter-session backend
@@ -3055,6 +3529,7 @@ output to STREAM. Returns (values structured-result exit-code)."
                                   :seat (or (getf parsed-opts :seat) "seat0")
                                   :vt (getf parsed-opts :vt)
                                   :command (getf parsed-opts :exec-command)
+                                  :profile (getf parsed-opts :profile)
                                   :once-p (getf parsed-opts :once)
                                   :wait-p (getf parsed-opts :wait-p)
                                   :loop-p (getf parsed-opts :loop-p))
