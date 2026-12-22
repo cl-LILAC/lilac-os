@@ -238,6 +238,7 @@ def cmd_init(args: argparse.Namespace) -> None:
     cl_side2_repo = Path(args.cl_side2_repo).resolve()
     handbook_repo = Path(args.handbook_repo).resolve() if args.handbook_repo else None
     glish_repo = Path(args.glish_repo).resolve() if args.glish_repo else None
+    cadrlet_repo = Path(args.cadrlet_repo).resolve() if args.cadrlet_repo else None
     host_format = args.host_format
 
     pins = {
@@ -247,6 +248,8 @@ def cmd_init(args: argparse.Namespace) -> None:
     }
     if handbook_repo and (handbook_repo / ".git").exists():
         pins["handbook"] = git_rev(handbook_repo, args.handbook_rev)
+    if cadrlet_repo and (cadrlet_repo / ".git").exists():
+        pins["cadrlet"] = git_rev(cadrlet_repo, args.cadrlet_rev)
     if host_format == 2 and not args.no_host and args.host_id:
         if not glish_repo or not (glish_repo / ".git").exists():
             sys.exit(f"--host-format 2 requires a git glish repo (missing {glish_repo})")
@@ -287,6 +290,13 @@ def cmd_init(args: argparse.Namespace) -> None:
             shutil.rmtree(dest)
         run_cmd(["git", "clone", "--no-checkout", str(glish_repo), str(dest)])
         run_cmd(["git", "-C", str(dest), "checkout", "--detach", pins["glish"]])
+
+    if "cadrlet" in pins and cadrlet_repo:
+        dest = ws / "src" / "cadrlet"
+        if dest.exists():
+            shutil.rmtree(dest)
+        run_cmd(["git", "clone", "--no-checkout", str(cadrlet_repo), str(dest)])
+        run_cmd(["git", "-C", str(dest), "checkout", "--detach", pins["cadrlet"]])
 
     if "handbook" in pins and handbook_repo:
         ed = ws / "src/generix/handbook/edition"
@@ -354,6 +364,8 @@ def cmd_init(args: argparse.Namespace) -> None:
         pins_md.append(f"- Handbook: `{pins['handbook']}`")
     if "glish" in pins:
         pins_md.append(f"- glish: `{pins['glish']}` (host format {host_format})")
+    if "cadrlet" in pins:
+        pins_md.append(f"- cadrlet: `{pins['cadrlet']}` (bundled in desktop bin/cadrlet)")
     (ws / "PINS.md").write_text("\n".join(pins_md) + "\n", encoding="utf-8")
     print(f"PASS initialized {ws} (spec: {spec})")
 
@@ -380,6 +392,8 @@ def build_x86(ws: Path, cfg: dict, args: argparse.Namespace) -> None:
     host_step = ""
     host_fmt = int(cfg.get("host_format", 1))
     glish_dir = ws / "src/glish"
+    cadrlet_dir = ws / "src/cadrlet"
+    has_cadrlet = (cadrlet_dir / "Makefile").is_file()
     if cfg.get("host_id") and not args.no_host:
         if host_fmt == 2 and (glish_dir / "glish.asd").is_file():
             host_step = (
@@ -393,6 +407,16 @@ def build_x86(ws: Path, cfg: dict, args: argparse.Namespace) -> None:
         else:
             host_step = f'(cd "{los}" && build/lilac-build host "{cfg["host_id"]}" "{out_dir / (cfg["host_id"] + ".tar.zst")}")'
 
+    cadrlet_step = ""
+    cadrlet_flags = ""
+    if has_cadrlet:
+        glish_arg = f'GLISH_DIR="{glish_dir}"' if (glish_dir / "glish.asd").is_file() else ""
+        cadrlet_step = f'make -C "{cadrlet_dir}" CL_SIDE2_DIR="{cs2}" {glish_arg} SBCL_HEAP_MB=512 build-image'
+        cadrlet_flags = (
+            f'  --cadrlet-bin "{cadrlet_dir}/build/cadrlet" \\\n'
+            f'  --cadrlet-shim "{cadrlet_dir}/build/libcadrlet_tty.so" \\'
+        )
+
     script = f"""
 set -euo pipefail
 export CL_SIDE2_DIR="{cs2}"
@@ -401,6 +425,7 @@ export SAMEBOY_DIR="{sameboy}"
 make -C "{los}" -j1 build-bins build-splash
 make -C "{gen}" -j2 SIDE2_REQUIRE_NATIVE=1 CL_SIDE2_DIR="{cs2}" {glisp_make} SAMEBOY_DIR="{sameboy}" {' '.join(SHIM_TARGETS)}
 {host_step}
+{cadrlet_step}
 "{los}/build/lilac-build" desktop \\
   --id "{cfg['desktop_id']}" \\
   --description "{cfg['description']}" \\
@@ -408,6 +433,7 @@ make -C "{gen}" -j2 SIDE2_REQUIRE_NATIVE=1 CL_SIDE2_DIR="{cs2}" {glisp_make} SAM
   --lilac-os-dir "{los}" \\
   --side2-bin "{side2}" \\
   --sameboy-lib "{sameboy}/build/lib/libsameboy.so" \\
+{cadrlet_flags}
   --output "{out_dir / (cfg['desktop_id'] + '.tar.zst')}"
 """
     cmd, env = wrap_agent_heavy(["bash", "-c", script], mem_max=args.mem_max, no_guard=args.no_guard)
@@ -445,9 +471,11 @@ def build_arm64(ws: Path, cfg: dict, args: argparse.Namespace) -> None:
     arm_cs2 = arm_root / "cl-side2"
     arm_glisp = arm_root / "glisp"
     arm_glish = arm_root / "glish"
+    arm_cadrlet = arm_root / "cadrlet"
     has_glisp = (ws / "src/glisp/glisp.asd").is_file()
     host_fmt = int(cfg.get("host_format", 1))
     has_glish = host_fmt == 2 and (ws / "src/glish/glish.asd").is_file()
+    has_cadrlet = (ws / "src/cadrlet/Makefile").is_file()
     out_dir = ws / "out/aarch64"
 
     if not args.dry_run:
@@ -461,6 +489,8 @@ def build_arm64(ws: Path, cfg: dict, args: argparse.Namespace) -> None:
             copies.append((ws / "src/glisp", arm_glisp))
         if has_glish:
             copies.append((ws / "src/glish", arm_glish))
+        if has_cadrlet:
+            copies.append((ws / "src/cadrlet", arm_cadrlet))
         for src, dst in copies:
             if dst.exists():
                 shutil.rmtree(dst)
@@ -469,6 +499,8 @@ def build_arm64(ws: Path, cfg: dict, args: argparse.Namespace) -> None:
         shutil.rmtree(arm_los / "build", ignore_errors=True)
         if has_glish:
             shutil.rmtree(arm_glish / "build", ignore_errors=True)
+        if has_cadrlet:
+            shutil.rmtree(arm_cadrlet / "build", ignore_errors=True)
 
     # Step 1: Cross-compile all ARM64 Generix C shims under agent-heavy
     glisp_arm_make = f'GLISP_DIR="{arm_glisp}"' if has_glisp else ""
@@ -535,11 +567,17 @@ readelf -d "{arm_gen}/build/libgenerix_gbc.so" | grep -F '$ORIGIN/../lib'
         (
             "uname -m | grep -qx aarch64 && "
             f"{arm_host_step}"
-            f"build/lilac-build desktop --id {cfg['desktop_id']} "
-            f"--description {json.dumps(cfg['description'])} "
-            "--generix-dir /work/generix --lilac-os-dir /work/lilac-os "
-            "--side2-bin /inputs/side2d --sameboy-lib /inputs/libsameboy.so "
-            f"--output /out/{cfg['desktop_id']}.tar.zst"
+            + (
+                f"make -C /work/cadrlet CL_SIDE2_DIR=/work/cl-side2 "
+                f"{'GLISH_DIR=/work/glish ' if has_glish else ''}SBCL_HEAP_MB=512 build-image && "
+                if has_cadrlet else ""
+            )
+            + f"build/lilac-build desktop --id {cfg['desktop_id']} "
+            + f"--description {json.dumps(cfg['description'])} "
+            + "--generix-dir /work/generix --lilac-os-dir /work/lilac-os "
+            + "--side2-bin /inputs/side2d --sameboy-lib /inputs/libsameboy.so "
+            + ("--cadrlet-bin /work/cadrlet/build/cadrlet --cadrlet-shim /work/cadrlet/build/libcadrlet_tty.so " if has_cadrlet else "")
+            + f"--output /out/{cfg['desktop_id']}.tar.zst"
         ),
     ]
     run_cmd(podman_cmd, dry_run=args.dry_run)
@@ -728,6 +766,8 @@ def audit_bundle(ws: Path, cfg: dict, arch: str, slot: str) -> None:
                 native.add(rel)
             if rel == "bin/side2d":
                 print(f"  {arch} side2d sha256: {sha256_bytes(data)}")
+            if rel == "bin/cadrlet":
+                print(f"  {arch} cadrlet sha256: {sha256_bytes(data)}")
             key_pat = b"^-----BEGIN " + b"(OPENSSH |RSA |EC )?PRIVATE KEY-----"
             if re.search(key_pat, data, re.MULTILINE):
                 raise ValueError(f"Private key header detected in {p}")
@@ -740,6 +780,9 @@ def audit_bundle(ws: Path, cfg: dict, arch: str, slot: str) -> None:
         missing_elfs = REQUIRED_DESKTOP_ELFS - native
         assert not missing_elfs, f"Missing required native binaries in {bundle}: {sorted(missing_elfs)}"
         pins = cfg.get("pins", {})
+        if "cadrlet" in pins:
+            missing_cadrlet = {"bin/cadrlet", "lib/cadrlet/libcadrlet_tty.so"} - native
+            assert not missing_cadrlet, f"Missing bundled cadrlet ELFs in {bundle}: {sorted(missing_cadrlet)}" 
         want_shas = [pins["generix"][:7], pins["cl_side2"][:7], pins["lilac_os"][:7]]
         got_shas = re.findall(r':SHA "([0-9a-f]+)"', manifest)
         assert got_shas == want_shas, f"Manifest git SHAs {got_shas} != pinned {want_shas}"
@@ -1203,6 +1246,8 @@ def build_parser() -> argparse.ArgumentParser:
     pi.add_argument("--handbook-rev", default="HEAD")
     pi.add_argument("--glish-repo", default=str(DEFAULT_LILAC_ROOT / "glish"))
     pi.add_argument("--glish-rev", default="HEAD")
+    pi.add_argument("--cadrlet-repo", default=str(DEFAULT_LILAC_ROOT / "cadrlet"))
+    pi.add_argument("--cadrlet-rev", default="HEAD")
     pi.add_argument("--side2d-x86", default=str(DEFAULT_LILAC_ROOT / "side2d/dist/side2d"))
     pi.add_argument("--side2d-arm64")
     pi.add_argument("--sameboy-x86", default=str(Path.home() / "Repos/SameBoy"))

@@ -213,6 +213,7 @@ Returns (values exit-code stdout stderr)."
       (string-right-trim "/" cand))))
 
 (defun default-desktop-build-spec (&key id generix-dir lilac-os-dir cl-side2-dir side2-bin sameboy-lib
+                                        cadrlet-bin cadrlet-shim
                                         output-path (generations-root *default-generations-root*)
                                         (rebuild-shims nil) description)
   "Return a default pure-data desktop generation build spec plist."
@@ -243,6 +244,8 @@ Returns (values exit-code stdout stderr)."
           :cl-side2-dir (or cl-side2-dir (%build-client-dir gdir))
           :side2-bin s2
           :sameboy-lib sb
+          :cadrlet-bin cadrlet-bin
+          :cadrlet-shim cadrlet-shim
           :output-path output-path
           :generations-root generations-root
           :rebuild-shims (and rebuild-shims t)
@@ -260,6 +263,8 @@ Returns (values exit-code stdout stderr)."
         (ldir (getf spec :lilac-os-dir))
         (s2 (getf spec :side2-bin))
         (sb (getf spec :sameboy-lib))
+        (cbin (getf spec :cadrlet-bin))
+        (cshim (getf spec :cadrlet-shim))
         (out (getf spec :output-path))
         (groot (or (getf spec :generations-root) *default-generations-root*))
         (rebuild (and (getf spec :rebuild-shims) t))
@@ -290,6 +295,8 @@ Returns (values exit-code stdout stderr)."
             :cl-side2-dir (or (getf spec :cl-side2-dir) (%build-client-dir gdir))
             :side2-bin s2
             :sameboy-lib sb
+            :cadrlet-bin cbin
+            :cadrlet-shim cshim
             :output-path out
             :generations-root (string-right-trim "/" groot)
             :rebuild-shims rebuild
@@ -308,6 +315,8 @@ and build steps. Returns a pure-data plan plist suitable for CLI or GUI preview.
          (id (or (getf norm :id) (next-generation-id slot :root groot)))
          (s2 (getf norm :side2-bin))
          (sb (getf norm :sameboy-lib))
+         (cbin (getf norm :cadrlet-bin))
+         (cshim (getf norm :cadrlet-shim))
          (rebuild (getf norm :rebuild-shims)))
     (unless (%build-dir-p gdir)
       (%build-error :plan "Generix directory not found: ~A" gdir))
@@ -326,6 +335,7 @@ and build steps. Returns a pure-data plan plist suitable for CLI or GUI preview.
            (has-bootroms (%build-dir-p (format nil "~A/build/bootroms" gdir)))
            (has-side2 (and s2 (%build-file-p s2)))
            (has-sameboy (and sb (%build-file-p sb)))
+           (has-cadrlet (and cbin (%build-file-p cbin) cshim (%build-file-p cshim)))
            (git-revs (list :generix (%build-git-info gdir)
                            :cl-side2 (%build-git-info client)
                            :lilac-os (%build-git-info ldir)))
@@ -351,6 +361,8 @@ and build steps. Returns a pure-data plan plist suitable for CLI or GUI preview.
             :has-bootroms-p (and has-bootroms t)
             :side2-bin (when has-side2 s2)
             :sameboy-lib (when has-sameboy sb)
+            :cadrlet-bin (when has-cadrlet cbin)
+            :cadrlet-shim (when has-cadrlet cshim)
             :output-path (getf norm :output-path)
             :generations-root groot
             :rebuild-shims rebuild
@@ -379,6 +391,7 @@ and build steps. Returns a pure-data plan plist suitable for CLI or GUI preview.
   (format stream "  Bootroms:       ~A~%" (if (getf plan :has-bootroms-p) "included" "absent"))
   (format stream "  SameBoy lib:    ~A~%" (or (getf plan :sameboy-lib) "absent"))
   (format stream "  SIDE2 binary:   ~A~%" (or (getf plan :side2-bin) "absent"))
+  (format stream "  cadrlet binary: ~A~%" (or (getf plan :cadrlet-bin) "absent"))
   (when (getf plan :output-path)
     (format stream "  Output archive: ~A~%" (getf plan :output-path)))
   (format stream "  Steps:~%")
@@ -491,7 +504,9 @@ desktop installs have a distinct namespace and cannot activate on install."
         (os (getf plan :lilac-os-dir))
         (client (getf plan :cl-side2-dir))
         (s2 (getf plan :side2-bin))
-        (sb (getf plan :sameboy-lib)))
+        (sb (getf plan :sameboy-lib))
+        (cbin (getf plan :cadrlet-bin))
+        (cshim (getf plan :cadrlet-shim)))
     (%build-ensure-dir dir #o755)
     (%build-copy-source gdir dir '("generix.asd" "lisp" "apps" "assets" "scripts"))
     (dolist (name '("docs" "handbook"))
@@ -523,7 +538,10 @@ desktop installs have a distinct namespace and cannot activate on install."
     (when (and s2 (%build-file-p s2))
       (%build-copy-file s2 (format nil "~A/bin/side2d" dir) #o755)
       (dolist (name '("side2" "side2ctl"))
-        (sb-posix:symlink "side2d" (format nil "~A/bin/~A" dir name))))))
+        (sb-posix:symlink "side2d" (format nil "~A/bin/~A" dir name))))
+    (when (and cbin (%build-file-p cbin) cshim (%build-file-p cshim))
+      (%build-copy-file cbin (format nil "~A/bin/cadrlet" dir) #o755)
+      (%build-copy-file cshim (format nil "~A/lib/cadrlet/libcadrlet_tty.so" dir) #o755))))
 
 (defun %build-inputs (dir)
   "Fingerprint all input bytes, modes, directory names and allowed helper links.
@@ -563,7 +581,8 @@ Reject special files and escaping symlinks before invoking any staged code."
                     :git-revs (getf plan :git-revs) :shims shims
                     :has-bootroms-p (%build-dir-p (format nil "~A/build/bootroms" dir))
                     :has-sameboy-p (present "lib/libsameboy.so")
-                    :has-side2-p (present "bin/side2d"))
+                    :has-side2-p (present "bin/side2d")
+                    :has-cadrlet-p (present "bin/cadrlet"))
               (when sbcl-version
                 (list :sbcl-version sbcl-version :source-roots *desktop-source-roots*
                       :build-roots (list :generix (format nil "~A/" dir)

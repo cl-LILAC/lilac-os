@@ -1021,6 +1021,54 @@ sys.exit(1)
 ;;; Runner
 ;;; ---------------------------------------------------------------------------
 
+(defun test-legacy-minimal-fallback (tmpdir)
+  (let* ((base (format nil "~A/legacy-min" tmpdir))
+         (cfg-path (format nil "~A/session.sexp" base))
+         (passwd-path (format nil "~A/passwd" base))
+         (group-path (format nil "~A/group" base))
+         (gens-root (format nil "~A/generations" base))
+         (spawned-calls nil))
+    (ensure-directories-exist (format nil "~A/" base))
+    (write-file-text passwd-path (format nil "lilac:x:~D:~D:Lilac:~A/home:/bin/sh~%"
+                                         (sb-posix:geteuid) (sb-posix:getegid) base))
+    (write-file-text group-path (format nil "seat:x:~D:lilac~%" (sb-posix:getegid)))
+    (stage-os-generation :desktop "gen-020"
+                         '("/opt/generix/generix-desktop")
+                         :root gens-root)
+    (write-file-text cfg-path
+                     (format nil "(:version 1 :mode :greeter :seat \"seat0\" :vt 1~% ~
+                                  :manage-compositor t :generation-slot :desktop~% ~
+                                  :generations-root ~S~% ~
+                                  :runtime-dir-root ~S~% ~
+                                  :user-supervisor (\"/bin/true\")~% ~
+                                  :compositor (\"/opt/generix/generix-desktop\")~% ~
+                                  :compositor-env (\"XDG_CURRENT_DESKTOP=generix\"))~%"
+                             gens-root (format nil "~A/run" base)))
+    (let ((prov (make-linux-session-provider
+                 :config-path cfg-path :passwd-path passwd-path :group-path group-path
+                 :runtime-dir-root (format nil "~A/run" base)
+                 :generations-root gens-root
+                 :cmdline-path (format nil "~A/no-cmdline" base)
+                 :chown-p nil
+                 :spawn-fn (lambda (cmd &key user uid gid chdir env)
+                             (declare (ignore uid gid))
+                             (push (list :cmd cmd :user user :chdir chdir :env env) spawned-calls)
+                             4400))))
+      (provider-start prov)
+      (let ((pinfo (provider-list-session-profiles prov)))
+        (check "legacy managed desktop session.sexp automatically synthesizes :generix and :minimal profiles"
+               (and (eq :generix (getf pinfo :default))
+                    (equal '(:generix :minimal)
+                           (mapcar (lambda (p) (getf p :id)) (getf pinfo :profiles)))
+                    (equal '("--minimal") (getf (second (getf pinfo :profiles)) :args)))))
+      (let* ((sess (provider-login-session prov "lilac" nil :profile :minimal :skip-auth t))
+             (comp-call (find "/opt/generix/generix-desktop" spawned-calls
+                              :key (lambda (c) (first (getf c :cmd))) :test #'string=)))
+        (check "legacy session.sexp login with :profile :minimal appends --minimal and sets LILAC_SESSION_PROFILE"
+               (and (typep sess 'os-session)
+                    (equal '("/opt/generix/generix-desktop" "--minimal") (getf comp-call :cmd))
+                    (member "LILAC_SESSION_PROFILE=minimal" (getf comp-call :env) :test #'string=)))))))
+
 (defun main ()
   (format t "~&Running session manager test suite...~%")
   (let ((tmpdir (make-temp-dir "lilac-session-test")))
@@ -1030,7 +1078,8 @@ sys.exit(1)
            (test-provider-autologin-and-reaping tmpdir)
            (test-end-to-end-session-stack tmpdir)
            (test-vt1-greeter-loop-and-generations tmpdir)
-           (test-multi-session-profiles tmpdir))
+           (test-multi-session-profiles tmpdir)
+           (test-legacy-minimal-fallback tmpdir))
       (rm-rf tmpdir)))
   (format t "~&Session manager results: ~D passed, ~D failed.~%" *pass* *fail*)
   (sb-ext:exit :code (if (zerop *fail*) 0 1)))

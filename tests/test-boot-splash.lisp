@@ -84,7 +84,10 @@
       (power-action p nil action)
       (check "demo never invokes the OS" (search "Demo only" (panel-message p))))))
 
-(defclass fake-seat (os-backend) ((ready :initform nil :accessor seat-ready)))
+(defclass fake-seat (os-backend)
+  ((ready :initform nil :accessor seat-ready)
+   (profiles :initform nil :accessor seat-profiles)
+   (last-login :initform nil :accessor seat-last-login)))
 (defmethod request-os-power ((b fake-seat) action)
   (setf (seat-ready b) action))
 (defmethod suspend-os ((b fake-seat) &key state force)
@@ -94,8 +97,11 @@
   (loop for name in '(:seatd :lilac-hostd)
         collect (make-instance 'os-service :name name :autostart t
                                :state (if (or (seat-ready b) (eq name :seatd)) :running :starting))))
-(defmethod login-os-session ((b fake-seat) user password &key seat vt command)
-  (declare (ignore b))
+(defmethod list-os-session-profiles ((b fake-seat))
+  (seat-profiles b))
+
+(defmethod login-os-session ((b fake-seat) user password &key seat vt command profile)
+  (setf (seat-last-login b) (list :user user :seat seat :vt vt :command command :profile profile))
   (unless (and (equal user "lilac") (equal password "pass")
                (equal seat "seat0") (eql vt 1) (null command))
     (error "Rejected"))
@@ -124,7 +130,28 @@
         (complete-auth p (sb-thread:join-thread worker))
         (check (format nil "native PAM result ~A wipes password" expected)
                (and (eq expected (panel-phase p)) (empty-buffer-p secret)
-                    (empty-buffer-p (panel-secret p))))))))
+                    (empty-buffer-p (panel-secret p))))))
+    ;; Verify inventory loads hostd :sessions profiles, selects :default-p, and dispatches :profile
+    (setf (seat-profiles b)
+          '(:default :minimal
+            :profiles ((:id :generix :label "Generix Desktop" :default-p nil)
+                       (:id :minimal :label "Generix Minimal (cadrlet)" :default-p t))))
+    (inventory p b)
+    (check "inventory populates hostd session profiles and selects default"
+           (and (= 2 (length (panel-sessions p)))
+                (= 1 (panel-selection p))
+                (equal "Generix Minimal (cadrlet)" (car (selected p)))
+                (eq :minimal (session-entry-profile (selected p)))
+                (null (session-entry-command (selected p)))))
+    (set-phase p :login)
+    (setf (panel-focus p) :password)
+    (type-text p "pass")
+    (let ((worker (start-auth p b nil nil nil)))
+      (complete-auth p (sb-thread:join-thread worker))
+      (check "native login with selected profile passes :profile :minimal to login-os-session"
+             (and (eq :launch (panel-phase p))
+                  (eq :minimal (getf (seat-last-login b) :profile))
+                  (null (getf (seat-last-login b) :command)))))))
 
 (defun test-terminal ()
   ;; Exercise the real kernel line discipline without changing the caller's TTY.

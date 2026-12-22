@@ -150,6 +150,8 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
   (format stream "  --lilac-os-dir DIR             Path to lilac-os checkout~%")
   (format stream "  --side2-bin PATH               Path to side2d binary to bundle~%")
   (format stream "  --sameboy-lib PATH             Path to libsameboy.so to bundle~%")
+  (format stream "  --cadrlet-bin PATH             Path to cadrlet binary to bundle~%")
+  (format stream "  --cadrlet-shim PATH            Path to libcadrlet_tty.so to bundle~%")
   (format stream "  --generations-root D           Target generations directory (default: /var/lib/lilac/generations)~%")
   (format stream "  --rebuild-shims                Recompile Generix C shims before bundling~%")
   (format stream "  --description TEXT             Human description recorded in generation.sexp / index.sexp~%")
@@ -548,6 +550,8 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
         (ldir nil)
         (s2 nil)
         (sb nil)
+        (cbin nil)
+        (cshim nil)
         (groot *default-generations-root*)
         (desc nil)
         (tail (rest argv)))
@@ -584,6 +588,8 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
             ((string= tok "--lilac-os-dir") (setf ldir (need-val tok)))
             ((string= tok "--side2-bin") (setf s2 (need-val tok)))
             ((string= tok "--sameboy-lib") (setf sb (need-val tok)))
+            ((string= tok "--cadrlet-bin") (setf cbin (need-val tok)))
+            ((string= tok "--cadrlet-shim") (setf cshim (need-val tok)))
             ((string= tok "--generations-root") (setf groot (need-val tok)))
             ((string= tok "--description") (setf desc (need-val tok)))
             (t
@@ -615,6 +621,8 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
           :lilac-os-dir ldir
           :side2-bin s2
           :sameboy-lib sb
+          :cadrlet-bin cbin
+          :cadrlet-shim cshim
           :generations-root groot
           :description desc)))
 
@@ -846,6 +854,8 @@ the bundle to the resolved generation registry. Returns a pure-data summary plis
                          :lilac-os-dir (getf opts :lilac-os-dir)
                          :side2-bin (getf opts :side2-bin)
                          :sameboy-lib (getf opts :sameboy-lib)
+                         :cadrlet-bin (getf opts :cadrlet-bin)
+                         :cadrlet-shim (getf opts :cadrlet-shim)
                          :output-path (getf opts :output-path)
                          :generations-root (getf opts :generations-root)
                          :rebuild-shims (getf opts :rebuild-shims)

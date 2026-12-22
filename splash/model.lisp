@@ -17,6 +17,14 @@
 (defun selected (p)
   (nth (panel-selection p) (panel-sessions p)))
 
+(defun session-entry-profile (entry)
+  (when (and (consp entry) (eq :profile (second entry)))
+    (third entry)))
+
+(defun session-entry-command (entry)
+  (when (and (consp entry) (not (eq :profile (second entry))))
+    (rest entry)))
+
 (defun set-phase (p name)
   (setf (panel-phase p) name (panel-since p) (panel-tick p)))
 
@@ -124,12 +132,24 @@
          (active (find-if #'os-generation-active-p gens))
          (root (ignore-errors (cl-lblm::%btrfs-running-subvol)))
          (os (and root (find root (ignore-errors (list-os-snapshots backend))
-                             :test #'equal :key #'os-snapshot-subvol))))
+                             :test #'equal :key #'os-snapshot-subvol)))
+         (pinfo (ignore-errors (list-os-session-profiles backend)))
+         (profiles (and (listp pinfo) (getf pinfo :profiles)))
+         (pub (remove nil (mapcar #'public-session gens))))
     (setf (panel-epoch p) (if active (os-generation-id active) "--")
-          (panel-os p) (cond (os (os-snapshot-id os)) (root root) (t "--"))
-          (panel-sessions p)
-          (cons '("Generix Desktop") (remove nil (mapcar #'public-session gens)))
-          (panel-selection p) 0)))
+          (panel-os p) (cond (os (os-snapshot-id os)) (root root) (t "--")))
+    (if profiles
+        (setf (panel-sessions p)
+              (append (loop for pr in profiles
+                            for id = (getf pr :id)
+                            for lbl = (or (getf pr :label)
+                                          (string-downcase (princ-to-string id)))
+                            collect (list lbl :profile id))
+                      pub)
+              (panel-selection p)
+              (or (position-if (lambda (pr) (getf pr :default-p)) profiles) 0))
+        (setf (panel-sessions p) (cons '("Generix Desktop") pub)
+              (panel-selection p) 0))))
 
 (defun new-panel (mode)
   (let ((p (make-panel :mode mode :host (or (machine-instance) "lilac")

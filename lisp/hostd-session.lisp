@@ -637,6 +637,25 @@ Missing PATH returns the safe :DISABLED default configuration."
                           (return-from %session-read-cmdline-param (subseq tok plen))))))))
       (error () nil))))
 
+(defun %session-effective-sessions (cfg)
+  "Return (values entries default-id) for CFG.
+When CFG declares :sessions, return them verbatim. When CFG is a legacy managed
+desktop config (:manage-compositor t, :generation-slot :desktop) with no explicit
+:sessions list, synthesize :generix (default) and :minimal (--minimal) so upgraded
+hosts expose the Minimal GUI choice without requiring manual session.sexp edits."
+  (let ((explicit (getf cfg :sessions)))
+    (cond
+      (explicit
+       (values explicit (or (getf cfg :default-session) (getf (first explicit) :id))))
+      ((and (getf cfg :manage-compositor)
+            (eq :desktop (getf cfg :generation-slot)))
+       (values (list (list :id :generix :label "Generix Desktop"
+                           :command nil :args nil :env nil :working-dir nil)
+                     (list :id :minimal :label "Generix Minimal (cadrlet)"
+                           :command nil :args '("--minimal") :env nil :working-dir nil))
+               (or (getf cfg :default-session) :generix)))
+      (t (values nil nil)))))
+
 (defun %session-apply-cmdline-overrides (provider cfg)
   "Allow kernel cmdline overrides (lilac.session_mode=autologin|greeter,
 lilac.autologin=<user>, lilac.session=<profile-id>) for automated smokes and recovery boots."
@@ -655,12 +674,15 @@ lilac.autologin=<user>, lilac.session=<profile-id>) for automated smokes and rec
        (setf (getf out :mode) :greeter))
       ((and mode-str (string-equal mode-str "disabled"))
        (setf (getf out :mode) :disabled)))
-    (when (and session-str (plusp (length session-str)) (getf out :sessions))
-      (let ((match (find-if (lambda (entry)
-                              (string-equal (symbol-name (getf entry :id)) session-str))
-                            (getf out :sessions))))
-        (when match
-          (setf (getf out :default-session) (getf match :id)))))
+    (when (and session-str (plusp (length session-str)))
+      (multiple-value-bind (entries default-id) (%session-effective-sessions out)
+        (declare (ignore default-id))
+        (when entries
+          (let ((match (find-if (lambda (entry)
+                                  (string-equal (symbol-name (getf entry :id)) session-str))
+                                entries)))
+            (when match
+              (setf (getf out :default-session) (getf match :id)))))))
     out))
 
 (defun %session-world-root (provider &optional (cfg (%session-provider-config provider)))
@@ -921,18 +943,17 @@ Returns (values process-or-nil pid-or-nil)."
   '(:session-list :session-profiles :session-get :session-login :session-logout :session-lock :session-unlock))
 
 (defmethod provider-list-session-profiles ((provider linux-session-provider))
-  (let* ((cfg (%session-provider-config provider))
-         (default-id (getf cfg :default-session))
-         (entries (getf cfg :sessions)))
-    (list :default default-id
-          :profiles (mapcar (lambda (entry)
-                              (let ((id (getf entry :id)))
-                                (list :id id
-                                      :label (getf entry :label)
-                                      :default-p (eq id default-id)
-                                      :has-command-p (not (null (getf entry :command)))
-                                      :args (copy-list (getf entry :args)))))
-                            entries))))
+  (let ((cfg (%session-provider-config provider)))
+    (multiple-value-bind (entries default-id) (%session-effective-sessions cfg)
+      (list :default default-id
+            :profiles (mapcar (lambda (entry)
+                                (let ((id (getf entry :id)))
+                                  (list :id id
+                                        :label (getf entry :label)
+                                        :default-p (eq id default-id)
+                                        :has-command-p (not (null (getf entry :command)))
+                                        :args (copy-list (getf entry :args)))))
+                              entries)))))
 
 (defmethod provider-health ((provider linux-session-provider))
   (let ((cfg (%session-provider-config provider)))
@@ -1115,9 +1136,9 @@ notifications never extend a grace window or affect a subsequent trial."
     (list :stopped t :id sid :user user)))
 
 (defun %session-resolve-profile (cfg profile)
-  "Resolve PROFILE (keyword or NIL for :default-session) against CFG's :sessions list.
+  "Resolve PROFILE (keyword or NIL for :default-session) against CFG's effective :sessions list.
 Signals SESSION-PROVIDER-ERROR (:invalid-args) if an explicit PROFILE is not found."
-  (let ((entries (getf cfg :sessions)))
+  (multiple-value-bind (entries default-id) (%session-effective-sessions cfg)
     (cond
       (profile
        (unless (%valid-session-profile-id-p profile)
@@ -1125,10 +1146,9 @@ Signals SESSION-PROVIDER-ERROR (:invalid-args) if an explicit PROFILE is not fou
        (or (find profile entries :key (lambda (e) (getf e :id)) :test #'eq)
            (%session-error :invalid-args "Unknown session profile ~S" profile)))
       (entries
-       (let ((default-id (getf cfg :default-session)))
-         (or (and default-id
-                  (find default-id entries :key (lambda (e) (getf e :id)) :test #'eq))
-             (first entries))))
+       (or (and default-id
+                (find default-id entries :key (lambda (e) (getf e :id)) :test #'eq))
+           (first entries)))
       (t nil))))
 
 (defmethod provider-login-session ((provider linux-session-provider) username password

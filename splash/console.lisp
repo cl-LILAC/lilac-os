@@ -76,13 +76,15 @@
                            (not (<= #xd800 value #xdfff)))
                   (code-char value)))))))))
 
-(defun auth-result (mode backend conversation path user password command answer)
+(defun auth-result (mode backend conversation path user password command answer &optional profile)
   (unwind-protect
        (handler-case
            (ecase mode
              (:demo (sleep 0.65) (if (equal password "fail") :failed :started))
              (:greetd (greetd-step conversation path user password command :answer answer))
-             (:native (login-os-session backend user password :seat "seat0" :vt 1 :command command)))
+             (:native (if profile
+                          (login-os-session backend user password :seat "seat0" :vt 1 :profile profile)
+                          (login-os-session backend user password :seat "seat0" :vt 1 :command command))))
          (sb-ext:timeout () :unavailable)
          (os-connection-error () :unavailable)
          (error () :failed))
@@ -90,13 +92,16 @@
 
 (defun start-auth (p backend c path answer)
   ;; The worker owns the old buffer exclusively until it has scrubbed it.
-  (let ((secret (panel-secret p)) (user (panel-user p))
-        (cmd (cdr (selected p))) (mode (panel-mode p)))
+  (let* ((secret (panel-secret p)) (user (panel-user p))
+         (entry (selected p))
+         (cmd (session-entry-command entry))
+         (profile (session-entry-profile entry))
+         (mode (panel-mode p)))
     (setf (panel-secret p) (secret-buffer)
           (panel-prompt p) nil (panel-visible p) nil)
     (set-phase p :busy)
     (sb-thread:make-thread
-     (lambda () (auth-result mode backend c path user secret cmd answer))
+     (lambda () (auth-result mode backend c path user secret cmd answer profile))
      :name "LILAC login")))
 
 (defun complete-auth (p result)
