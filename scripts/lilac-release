@@ -42,6 +42,7 @@ REQUIRED_DESKTOP_ELFS = {
     "bin/side2d",
     "toolchain/bin/sbcl",
     "build/libhal_wlroots.so",
+    "build/libhal_kms.so",
     "build/libgenerix_side2_grid.so",
     "build/libgenerix_microbench.so",
     "build/libgenerix_relay.so",
@@ -49,7 +50,7 @@ REQUIRED_DESKTOP_ELFS = {
 }
 ELF_MACHINES = {"x86_64": 62, "aarch64": 183}
 SHIM_TARGETS = [
-    "wlroots", "shader", "font", "pty", "term",
+    "wlroots", "kms", "shader", "font", "pty", "term",
     "ts", "side2", "gamepad", "gbc", "microbench", "relay",
 ]
 

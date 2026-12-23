@@ -51,6 +51,7 @@
            (%write-dummy-file (format nil "~A/assets/icons/lambda.png" mock-generix) "PNG")
            (%write-dummy-file (format nil "~A/scripts/run-standalone.lisp" mock-generix) "; run")
            (%write-dummy-file (format nil "~A/build/libhal_wlroots.so" mock-generix) "ELF-WLROOTS" #o755)
+           (%write-dummy-file (format nil "~A/build/libhal_kms.so" mock-generix) "ELF-KMS" #o755)
            (%write-dummy-file (format nil "~A/build/libgenerix_font.so" mock-generix) "ELF-FONT" #o755)
            (%write-dummy-file (format nil "~A/build/libgenerix_side2.so" mock-generix) "ELF-SIDE2" #o755)
            (%write-dummy-file (format nil "~A/build/libgenerix_gbc.so" mock-generix) "ELF-GBC" #o755)
@@ -75,6 +76,7 @@
              (check "plan-desktop-build enumerates shims, bootroms, side2d, sameboy, and steps"
                     (and (string= "gen-001" (getf plan :id))
                          (member "libhal_wlroots.so" (getf plan :shims) :test #'string=)
+                         (member "libhal_kms.so" (getf plan :shims) :test #'string=)
                          (member "libgenerix_side2.so" (getf plan :shims) :test #'string=)
                          (member "libgenerix_relay.so" (getf plan :shims) :test #'string=)
                          (getf plan :has-bootroms-p)
@@ -101,6 +103,7 @@
                              (> (or (getf res :archive-bytes) 0) 0)
                              (probe-file (format nil "~A/desktop/gen-001/generix-desktop" groot))
                              (probe-file (format nil "~A/desktop/gen-001/build/libhal_wlroots.so" groot))
+                             (probe-file (format nil "~A/desktop/gen-001/build/libhal_kms.so" groot))
                              (probe-file (format nil "~A/desktop/gen-001/build/libgenerix_relay.so" groot))
                              (probe-file (format nil "~A/desktop/gen-001/build/bootroms/cgb_boot.bin" groot))
                              (probe-file (format nil "~A/desktop/gen-001/lib/libsameboy.so" groot))
