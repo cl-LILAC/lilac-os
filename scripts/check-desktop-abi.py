@@ -79,7 +79,7 @@ HOST_ABI_CONTRACT: list[dict[str, object]] = [
     # Optional / companion Generix shims
     {"patterns": ["libtree-sitter.so.*"],
      "arch_pkg": "tree-sitter", "debian_rt": None, "debian_dev": None, "desktop_mkosi": False},
-    {"patterns": ["libssl.so.3", "libcrypto.so.3"],
+    {"patterns": ["libssl.so.3", "libcrypto.so.3", "libssl.so.4", "libcrypto.so.4"],
      "arch_pkg": "base", "debian_rt": None, "debian_dev": "libssl-dev"},
 
     # generix-stream (GXBR v2 over QUIC + LZ4 + VA-API/FFmpeg + Opus)
