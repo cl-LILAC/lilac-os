@@ -363,8 +363,7 @@ trap 'rm -rf "$TMPD"' EXIT
 cat > "$TMPD/Containerfile" <<'CF'
 FROM localhost/generix-test:arch-v2
 RUN pacman -Sy --noconfirm --needed \
-      git openssl libdrm mesa seatd libinput systemd-libs libxkbcommon \
-      libngtcp2 gnutls lz4 opus ffmpeg ccache && \
+      git libngtcp2 opus ffmpeg ccache && \
     pacman -Scc --noconfirm
 RUN pkg-config --modversion wlroots-0.20 libdrm gbm libseat libinput libudev xkbcommon egl glesv2 \
       openssl libngtcp2 libngtcp2_crypto_gnutls gnutls liblz4 opus libavcodec libavutil libswscale && \
@@ -416,7 +415,7 @@ if ! podman info >/dev/null 2>&1; then
   PODMAN_ARGS=(--storage-driver=btrfs --root="$HOME/.local/share/containers/storage-btrfs")
 fi
 if [ ! -f "$BASE/debs/.ready-v2" ]; then
-  podman "${{PODMAN_ARGS[@]}}" run --rm -v "$BASE/debs:/debs:Z" docker.io/library/debian:unstable-slim bash -ceu '
+  podman "${{PODMAN_ARGS[@]}}" run --rm --network=host -v "$BASE/debs:/debs:Z" docker.io/library/debian:unstable-slim bash -ceu '
     export DEBIAN_FRONTEND=noninteractive
     dpkg --add-architecture arm64
     apt-get update
@@ -429,7 +428,7 @@ if [ ! -f "$BASE/debs/.ready-v2" ]; then
   '
   touch "$BASE/debs/.ready-v2"
 fi
-podman "${{PODMAN_ARGS[@]}}" run --rm -v "$BASE/debs:/debs:ro,Z" -v "$BASE/rootfs:/rootfs:Z" docker.io/library/debian:unstable-slim bash -ceu '
+podman "${{PODMAN_ARGS[@]}}" run --rm --network=none -v "$BASE/debs:/debs:ro,Z" -v "$BASE/rootfs:/rootfs:Z" docker.io/library/debian:unstable-slim bash -ceu '
   shopt -s nullglob
   for deb in /debs/*.deb; do
     base=$(basename "$deb")
