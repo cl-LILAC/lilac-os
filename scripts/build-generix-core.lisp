@@ -65,8 +65,6 @@
       (if cache-root
           (asdf:initialize-output-translations
            (append (list :output-translations
-                         (list (merge-pathnames "**/*.*" root)
-                               (merge-pathnames "generix/**/*.*" cache-root))
                          (list (merge-pathnames "**/*.*" side2)
                                (merge-pathnames "cl-side2/**/*.*" cache-root))
                          (list (merge-pathnames "**/*.*" os)
@@ -74,7 +72,9 @@
                    (when glisp-asd
                      (list (list (merge-pathnames "**/*.*" glisp)
                                  (merge-pathnames "glisp/**/*.*" cache-root))))
-                   (list '(t :user-cache) :ignore-inherited-configuration)))
+                   (list (list (merge-pathnames "**/*.*" root)
+                               (merge-pathnames "generix/**/*.*" cache-root))
+                         '(t :user-cache) :ignore-inherited-configuration)))
           (asdf:initialize-output-translations
            '(:output-translations (t :user-cache) :ignore-inherited-configuration))))
     (dolist (name (asdf:registered-systems))
@@ -94,6 +94,13 @@
        (glisp (when (probe-file (merge-pathnames "glisp.asd" glisp-cand))
                 (truename glisp-cand))))
   (%lilac-source-roots root side2 os glisp)
+  ;; When compiling against a persistent FASL cache, mark already-required SBCL
+  ;; contribs immutable so freshly staged contrib .asd timestamps cannot force
+  ;; downstream systems (cl-side2/transport, cl-lblm, generix) to recompile.
+  (when (%lilac-env-nonempty "LILAC_BUILD_FASL_CACHE")
+    (dolist (contrib '("sb-posix" "sb-bsd-sockets"))
+      (when (member contrib *modules* :test #'string-equal)
+        (asdf:register-immutable-system contrib))))
   (format t "~&[build-generix-core] Loading ~A, ~A and ~A~%" os side2 root)
   (asdf:load-system :cl-lblm)
   (asdf:load-system :generix)

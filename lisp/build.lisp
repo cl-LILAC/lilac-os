@@ -498,7 +498,7 @@ desktop installs have a distinct namespace and cannot activate on install."
       (%build-error :toolchain "Install SBCL with its core, contrib and license under /usr"))
     (%build-copy-file "/usr/bin/sbcl" (format nil "~A/toolchain/bin/sbcl" dir) #o755)
     (%build-copy-file "/usr/lib/sbcl/sbcl.core" (format nil "~A/sbcl.core" home) #o644)
-    (%build-run "cp" (list "-RL" "--" "/usr/lib/sbcl/contrib" home) :stage :toolchain)
+    (%build-run "cp" (list "-RLp" "--" "/usr/lib/sbcl/contrib" home) :stage :toolchain)
     (%build-copy-file license (format nil "~A/toolchain/COPYING" dir) #o644)
     (when (%build-file-p "/usr/share/doc/sbcl/CREDITS")
       (%build-copy-file "/usr/share/doc/sbcl/CREDITS" (format nil "~A/toolchain/CREDITS" dir) #o644))))

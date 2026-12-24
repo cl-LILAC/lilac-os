@@ -81,17 +81,21 @@ def test_fasl_prep_content_hash_invalidation() -> None:
         (impl / "a.fasl").write_text("FASL-A")
         (impl / "b.fasl").write_text("FASL-B")
 
-        # Second run with no changes keeps both FASLs
+        # Second run with no changes keeps both FASLs and pins mtimes to past epoch
         out2 = subprocess.check_output([sys.executable, str(prep), str(cache), f"generix={repo}"], text=True)
         assert "kept=2 invalidated=0" in out2, out2
         assert (impl / "a.fasl").is_file() and (impl / "b.fasl").is_file()
+        assert (repo / "lisp/a.lisp").stat().st_mtime <= 1700000000.0
+        assert (repo / "lisp/b.lisp").stat().st_mtime <= 1700000000.0
 
-        # Modify b.lisp (even with an older mtime!) -> only b.fasl must be removed
+        # Modify b.lisp -> only b.fasl must be removed and b.lisp mtime bumped to now
         (repo / "lisp/b.lisp").write_text("(defparameter *b* 99)\n")
         out3 = subprocess.check_output([sys.executable, str(prep), str(cache), f"generix={repo}"], text=True)
         assert "kept=1 invalidated=1" in out3, out3
         assert (impl / "a.fasl").is_file(), "Unchanged a.fasl should be preserved"
         assert not (impl / "b.fasl").exists(), "Changed b.fasl must be invalidated"
+        assert (repo / "lisp/a.lisp").stat().st_mtime <= 1700000000.0
+        assert (repo / "lisp/b.lisp").stat().st_mtime > 1700000000.0
     print("  [PASS] Content-hash FASL prep preserves untouched FASLs and invalidates changed files")
 
 

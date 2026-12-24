@@ -66,15 +66,17 @@ ADOPT_DIGESTS = {
 }
 
 # Python helper run inside the builder container/guest to keep LILAC_BUILD_FASL_CACHE
-# 100% sound across git checkouts, cherry-picks, and rollbacks:
-#   - Restores every tracked file's mtime to its last git commit timestamp (so
-#     untouched files hit cached FASLs across fresh clones).
-#   - Compares SHA-256 of every .lisp/.asd file against <cache>/file-hashes.json.
+# 100% sound across git checkouts, merge commits, cherry-picks, and rollbacks:
+#   - Compares SHA-256 of every .lisp/.asd (and static .png/.py inside apps/)
+#     against <cache>/file-hashes.json.
+#   - For unchanged files (matching SHA-256), pins mtime to a deterministic past
+#     epoch (FIXED_UNCHANGED_TS) older than any cached .fasl so ASDF hits 100%
+#     of cached FASLs across fresh clones/stages without git-log merge quirks.
 #   - Whenever a file's SHA-256 differs from the cached hash (forward, backward,
 #     or local edit), deletes its cached .fasl AND bumps its mtime to now so
 #     ASDF recompiles it AND every transitive :depends-on dependent!
 FASL_PREP_PY = r'''
-import hashlib, json, os, subprocess, sys, time
+import hashlib, json, os, sys, time
 from pathlib import Path
 
 cache_dir = Path(sys.argv[1])
@@ -92,43 +94,23 @@ if hash_file.is_file():
     except Exception:
         old_hashes = {}
 
-def restore_git_mtimes(repo_dir: Path) -> None:
-    if not (repo_dir / ".git").exists():
-        return
-    # Single-pass git log: first timestamp seen for each path is its last commit time.
-    out = subprocess.check_output(
-        ["git", "-C", str(repo_dir), "log", "--format=TS %ct", "--name-only", "--diff-filter=AMCR", "--no-renames"],
-        text=True, errors="replace",
-    )
-    seen = set()
-    cur_ts = None
-    for line in out.splitlines():
-        if line.startswith("TS "):
-            cur_ts = int(line[3:].strip())
-        elif line and cur_ts is not None and line not in seen:
-            seen.add(line)
-            p = repo_dir / line
-            if p.is_file() and not p.is_symlink():
-                try:
-                    os.utime(p, (cur_ts, cur_ts))
-                except OSError:
-                    pass
-
+now = time.time()
+unchanged_ts = min(1700000000.0, now - 86400.0 * 365.0)
 new_hashes = {}
 invalidated = 0
 kept = 0
-now = time.time()
 
 for repo_name, repo_dir in repos.items():
     if not repo_dir.is_dir():
         continue
-    restore_git_mtimes(repo_dir)
     for p in repo_dir.rglob("*"):
         if not p.is_file() or p.is_symlink():
             continue
-        if p.suffix not in (".lisp", ".asd"):
-            continue
         if ".git" in p.parts or "build" in p.parts:
+            continue
+        is_lisp = p.suffix in (".lisp", ".asd")
+        is_static = ("apps" in p.parts and p.suffix in (".png", ".py"))
+        if not (is_lisp or is_static):
             continue
         rel = f"{repo_name}/{p.relative_to(repo_dir).as_posix()}"
         h = hashlib.sha256(p.read_bytes()).hexdigest()
@@ -141,14 +123,20 @@ for repo_name, repo_dir in repos.items():
             except OSError:
                 pass
             # Also remove any matching cached .fasl across impl subdirs.
-            stem = p.relative_to(repo_dir).with_suffix(".fasl").as_posix()
-            for impl_dir in cache_dir.iterdir():
-                if impl_dir.is_dir():
-                    cand = impl_dir / repo_name / stem
-                    if cand.is_file():
-                        cand.unlink(missing_ok=True)
+            if is_lisp:
+                stem = p.relative_to(repo_dir).with_suffix(".fasl").as_posix()
+                for impl_dir in cache_dir.iterdir():
+                    if impl_dir.is_dir():
+                        cand = impl_dir / repo_name / stem
+                        if cand.is_file():
+                            cand.unlink(missing_ok=True)
         else:
             kept += 1
+            # Pin mtime in the past so ASDF never spuriously recompiles unchanged files.
+            try:
+                os.utime(p, (unchanged_ts, unchanged_ts))
+            except OSError:
+                pass
 
 # Any deleted file should also drop its stale fasl
 for rel in set(old_hashes) - set(new_hashes):
