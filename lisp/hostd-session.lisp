@@ -641,8 +641,8 @@ Missing PATH returns the safe :DISABLED default configuration."
   "Return (values entries default-id) for CFG.
 When CFG declares :sessions, return them verbatim. When CFG is a legacy managed
 desktop config (:manage-compositor t, :generation-slot :desktop) with no explicit
-:sessions list, synthesize :generix (default) and :minimal (--minimal) so upgraded
-hosts expose the Minimal GUI choice without requiring manual session.sexp edits."
+:sessions list, synthesize :generix (default), :minimal (--minimal), :kms-bridge,
+and :kms so upgraded hosts expose the optional sessions without manual edits."
   (let ((explicit (getf cfg :sessions)))
     (cond
       (explicit
@@ -652,7 +652,15 @@ hosts expose the Minimal GUI choice without requiring manual session.sexp edits.
        (values (list (list :id :generix :label "Generix Desktop"
                            :command nil :args nil :env nil :working-dir nil)
                      (list :id :minimal :label "Generix Minimal (cadrlet)"
-                           :command nil :args '("--minimal") :env nil :working-dir nil))
+                           :command nil :args '("--minimal") :env nil :working-dir nil)
+                     (list :id :kms-bridge :label "Generix KMS + Wayland Bridge (experimental)"
+                           :command nil :args '("--backend" "kms" "--with-wl-bridge")
+                           :env '("GENERIX_HAL_BACKEND=kms" "GENERIX_WL_BRIDGE=1")
+                           :working-dir nil)
+                     (list :id :kms :label "Generix Pure KMS (no Wayland)"
+                           :command nil :args '("--backend" "kms")
+                           :env '("GENERIX_HAL_BACKEND=kms")
+                           :working-dir nil))
                (or (getf cfg :default-session) :generix)))
       (t (values nil nil)))))
 
