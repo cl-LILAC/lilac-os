@@ -76,8 +76,9 @@ else
     passwd login locales tzdata ca-certificates curl zstd tar coreutils acl libarchive13t64 git vim-tiny
     procps psmisc pciutils usbutils rfkill
     libzstd1 libpam0g libpam-modules libpam-runtime
-    # PipeWire audio stack
+    # PipeWire audio stack + generix-stream (QUIC/LZ4/Opus/FFmpeg) runtime
     pipewire wireplumber pipewire-pulse pipewire-alsa alsa-utils
+    libngtcp2-16 libngtcp2-crypto-gnutls8 libgnutls30t64 liblz4-1 libopus0 ffmpeg
   )
 
   PKGS_CSV="$(IFS=,; echo "${PKGS[*]}")"

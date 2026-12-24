@@ -151,6 +151,9 @@ Returns (values exit-code stdout stderr)."
   '("libhal_wlroots.so"
     "libhal_kms.so"
     "generix-wl-bridge"
+    "libgenerix_quic.so"
+    "libgenerix_gxbr_client.so"
+    "generix-stream"
     "libgenerix_shader.so"
     "libglisp_egl.so"
     "libgenerix_font.so"
@@ -761,7 +764,7 @@ Returns a pure-data result plist suitable for CLI --sexp or Generix GUI callers.
                                    (format nil "Compiling Generix C shims in ~A" gdir))
              (%build-run "make" (list "-C" gdir "-j1"
                                       (format nil "CL_SIDE2_DIR=~A" (truename client))
-                                      "SIDE2_REQUIRE_NATIVE=1" "wlroots" "kms" "wl-bridge" "shader" "font"
+                                      "SIDE2_REQUIRE_NATIVE=1" "wlroots" "kms" "wl-bridge" "quic" "gxbr-client" "stream" "shader" "font"
                                       "pty" "term" "ts" "side2" "gamepad" "gbc" "microbench" "relay")
                          :env (sb-ext:posix-environ) :stage :compile-shims)
              (%emit-build-progress on-progress :compile-shims step total-steps :done

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -44,6 +45,9 @@ REQUIRED_DESKTOP_ELFS = {
     "build/libhal_wlroots.so",
     "build/libhal_kms.so",
     "build/generix-wl-bridge",
+    "build/libgenerix_quic.so",
+    "build/libgenerix_gxbr_client.so",
+    "build/generix-stream",
     "build/libgenerix_side2_grid.so",
     "build/libgenerix_microbench.so",
     "build/libgenerix_relay.so",
@@ -51,9 +55,20 @@ REQUIRED_DESKTOP_ELFS = {
 }
 ELF_MACHINES = {"x86_64": 62, "aarch64": 183}
 SHIM_TARGETS = [
-    "wlroots", "kms", "wl-bridge", "shader", "font", "pty", "term",
+    "wlroots", "kms", "wl-bridge", "quic", "gxbr-client", "stream",
+    "shader", "font", "pty", "term",
     "ts", "side2", "gamepad", "gbc", "microbench", "relay",
 ]
+
+
+def _load_desktop_abi_checker():
+    checker_path = SCRIPT_DIR / "check-desktop-abi.py"
+    spec = importlib.util.spec_from_file_location("lilac_desktop_abi", checker_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load desktop ABI checker at {checker_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -425,6 +440,9 @@ export CL_SIDE2_DIR="{cs2}"
 {glisp_env}
 export SAMEBOY_DIR="{sameboy}"
 make -C "{los}" -j1 build-bins build-splash
+if grep -q '^check-stream-deps:' "{gen}/Makefile"; then
+  make -C "{gen}" check-stream-deps
+fi
 make -C "{gen}" -j2 SIDE2_REQUIRE_NATIVE=1 CL_SIDE2_DIR="{cs2}" {glisp_make} SAMEBOY_DIR="{sameboy}" {' '.join(SHIM_TARGETS)}
 {host_step}
 {cadrlet_step}
@@ -511,6 +529,9 @@ set -euo pipefail
 export PKG_CONFIG_SYSROOT_DIR="{sysroot}"
 export PKG_CONFIG_LIBDIR="{sysroot}/usr/lib/aarch64-linux-gnu/pkgconfig:{sysroot}/usr/share/pkgconfig"
 export PKG_CONFIG_PATH=""
+if grep -q '^check-stream-deps:' "{arm_gen}/Makefile"; then
+  make -C "{arm_gen}" CC="{arm_cc}" check-stream-deps
+fi
 make -C "{arm_gen}" -j2 \\
   CC="{arm_cc}" CXX="{arm_cxx}" \\
   CL_SIDE2_DIR="{arm_cs2}" {glisp_arm_make} SAMEBOY_DIR="{sameboy}" \\
@@ -726,6 +747,8 @@ def audit_bundle(ws: Path, cfg: dict, arch: str, slot: str) -> None:
 
     paths: set[PurePosixPath] = set()
     native: set[str] = set()
+    elf_records: dict[str, dict[str, object]] = {}
+    abi_checker = _load_desktop_abi_checker() if slot == "desktop" else None
     host_regular: set[str] = set()
     host_digests: dict[str, str] = {}
     matched = 0
@@ -766,6 +789,8 @@ def audit_bundle(ws: Path, cfg: dict, arch: str, slot: str) -> None:
                 machine = int.from_bytes(data[18:20], "little")
                 assert machine == ELF_MACHINES[arch], f"Wrong ELF machine {machine} for {arch} in {p}"
                 native.add(rel)
+                if abi_checker is not None:
+                    elf_records[rel] = abi_checker.parse_elf64_dynamic(data)
             if rel == "bin/side2d":
                 print(f"  {arch} side2d sha256: {sha256_bytes(data)}")
             if rel == "bin/cadrlet":
@@ -781,6 +806,11 @@ def audit_bundle(ws: Path, cfg: dict, arch: str, slot: str) -> None:
     if slot == "desktop":
         missing_elfs = REQUIRED_DESKTOP_ELFS - native
         assert not missing_elfs, f"Missing required native binaries in {bundle}: {sorted(missing_elfs)}"
+        assert abi_checker is not None
+        abi_errors = abi_checker.audit_desktop_elfs(elf_records, arch)
+        assert not abi_errors, f"Desktop ELF DT_NEEDED/ABI audit failed for {bundle}:\n  " + "\n  ".join(abi_errors)
+        manifest_errors = abi_checker.check_manifests(DEFAULT_LILAC_OS)
+        assert not manifest_errors, "LILAC OS image manifest ABI drift detected:\n  " + "\n  ".join(manifest_errors)
         pins = cfg.get("pins", {})
         if "cadrlet" in pins:
             missing_cadrlet = {"bin/cadrlet", "lib/cadrlet/libcadrlet_tty.so"} - native

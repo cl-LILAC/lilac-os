@@ -57,6 +57,7 @@ test: build-auth
 	./tests/test-sync-kernel.sh
 	./tests/test-reform-lpc.sh
 	./tests/test-pre-upgrade-snapshot.sh
+	python3 tests/test-desktop-abi.py
 	$(MAKE) test-z13-wifi
 
 .PHONY: z13-wifi-kit test-z13-wifi

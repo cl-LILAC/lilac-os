@@ -16,7 +16,10 @@ RUN apt-get update && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends libpam0g-dev file && \
+    apt-get install -y --no-install-recommends \
+      libpam0g-dev file libssl-dev \
+      libngtcp2-dev libngtcp2-crypto-gnutls-dev libgnutls28-dev \
+      liblz4-dev libopus-dev libavcodec-dev libavutil-dev libswscale-dev && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # Sanity check exact toolchain versions baked into builder
