@@ -57,8 +57,26 @@
                    (list :directory os))
              (when glisp-asd (list (list :directory glisp)))
              (list :ignore-inherited-configuration)))
-    (asdf:initialize-output-translations
-     '(:output-translations (t :user-cache) :ignore-inherited-configuration))
+    (let* ((cache-env (%lilac-env-nonempty "LILAC_BUILD_FASL_CACHE"))
+           (cache-root (when cache-env
+                         (merge-pathnames
+                          (format nil "~A/" (uiop:implementation-identifier))
+                          (%lilac-ensure-dir-pathname cache-env)))))
+      (if cache-root
+          (asdf:initialize-output-translations
+           (append (list :output-translations
+                         (list (merge-pathnames "**/*.*" root)
+                               (merge-pathnames "generix/**/*.*" cache-root))
+                         (list (merge-pathnames "**/*.*" side2)
+                               (merge-pathnames "cl-side2/**/*.*" cache-root))
+                         (list (merge-pathnames "**/*.*" os)
+                               (merge-pathnames "lilac-os/**/*.*" cache-root)))
+                   (when glisp-asd
+                     (list (list (merge-pathnames "**/*.*" glisp)
+                                 (merge-pathnames "glisp/**/*.*" cache-root))))
+                   (list '(t :user-cache) :ignore-inherited-configuration)))
+          (asdf:initialize-output-translations
+           '(:output-translations (t :user-cache) :ignore-inherited-configuration))))
     (dolist (name (asdf:registered-systems))
       (when (%lilac-system-p name) (asdf:clear-system name)))
     (mapc #'asdf:load-asd (remove nil (list system client glisp-asd desktop)))))
@@ -293,6 +311,9 @@
     (error "Refusing to save a running desktop, workers or background threads"))
   (ensure-directories-exist out-path)
   (%reset-generix-ffi-state)
+  ;; Clear build-time FASL output translations before dumping so no build cache
+  ;; path is retained in the saved desktop executable.
+  (asdf:clear-output-translations)
   (uiop:call-image-dump-hook)
   (format t "~&[build-generix-core] Saving executable core to ~A~%" out-path)
   (finish-output)

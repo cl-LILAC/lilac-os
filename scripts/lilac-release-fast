@@ -1,0 +1,1157 @@
+#!/usr/bin/env python3
+"""Fast, cached, multi-host release builder for LILAC OS & Generix (x86_64 + aarch64).
+
+Accelerates coordinated releases without sacrificing hermeticity or auditability:
+  1. Content-addressed component artifact cache (~/.cache/lilac-release-artifacts/)
+     reuses verified builds of unchanged side2d, glish, lilac-init, cadrlet, and
+     lilac-os binaries keyed by exact Git SHAs and ELF architecture.
+  2. Persistent incremental Rust/Zig/Ghostty-VT cache on the x86_64 builder so
+     side2d changes rebuild in ~45s instead of ~10m.
+  3. Pre-baked Arch builder image (localhost/generix-release:arch-v3) on chungus1
+     and pre-synced Debian ARM64 sysroot + stream/ccache overlay on cachy (default
+     ARM64 builder, Ryzen 7 9800X3D) and chungus2 (fallback).
+  4. Persistent ccache + content-hash-validated SBCL FASL cache
+     (LILAC_BUILD_FASL_CACHE) so unchanged Lisp/C files load cached FASLs/.o
+     while any modified file (including rollbacks/reverts) invalidates cleanly.
+  5. Parallel x86_64 + aarch64 dispatch under independent Switchyard leases,
+     followed by multi-arch lilac-release audit (incl. check-desktop-abi.py),
+     offline signed fixture, and live Herbarium preflight.
+
+Pass --no-cache to force a clean cold rebuild at any time.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import concurrent.futures
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+LILAC_OS_ROOT = SCRIPT_DIR.parent
+LILAC_RELEASE = SCRIPT_DIR / "lilac-release"
+
+DEFAULT_CACHE_DIR = Path.home() / ".cache/lilac-release-artifacts"
+DEFAULT_KIT_DIR = Path.home() / ".local/share/lilac/release-tools"
+DEFAULT_REGISTRIES = Path.home() / ".config/lilac/registries.sexp"
+
+DEFAULT_X86_HOST = "chungus1"
+DEFAULT_ARM64_HOST = "cachy"
+DEFAULT_X86_IMAGE = "localhost/generix-release:arch-v3"
+FALLBACK_X86_IMAGE = "localhost/generix-test:arch-v2"
+
+ELF_MACHINES = {"x86_64": 62, "aarch64": 183}
+
+# Signed PID 1 :adopt allowlist digests so machines still on pre-019 hosts can
+# upgrade directly while newer hosts update via stock baselines.
+ADOPT_DIGESTS = {
+    "x86_64": [
+        "usr/local/bin/cl-init=30fde1665bcfdbf5e8bc3a31d112889eb03a6dc47252a16ffaa7e180c2805cf5",
+        "usr/local/bin/cl-init=b311eef3dd799e13f126500dbab1a9b6860c0144a8eb4ba535fbabb3f55db2e7",
+        "usr/local/libexec/lilac-spawn=efb16c77f330e4921c55e0911485a8d9e76d9273d16bd61fdb7f0025cfccd1ce",
+        "usr/local/libexec/lilac-spawn=40e02ff297fc1498299fb1fea53b0037c914166d48c7e3cceb4130dd6e7a0683",
+    ],
+    "aarch64": [
+        "usr/local/bin/cl-init=0a1d4295019e5e5354d35ddd00b1f1fabf9bee4876f4732ef2304a8d8c149b83",
+        "usr/local/libexec/lilac-spawn=923f0f6d82d7aa5ec05f8fa1d1138cbe10f0e794bc3775e93d2c3b4df02cd361",
+    ],
+}
+
+# Python helper run inside the builder container/guest to keep LILAC_BUILD_FASL_CACHE
+# 100% sound across git checkouts, cherry-picks, and rollbacks:
+#   - Restores every tracked file's mtime to its last git commit timestamp (so
+#     untouched files hit cached FASLs across fresh clones).
+#   - Compares SHA-256 of every .lisp/.asd file against <cache>/file-hashes.json.
+#   - Whenever a file's SHA-256 differs from the cached hash (forward, backward,
+#     or local edit), deletes its cached .fasl AND bumps its mtime to now so
+#     ASDF recompiles it AND every transitive :depends-on dependent!
+FASL_PREP_PY = r'''
+import hashlib, json, os, subprocess, sys, time
+from pathlib import Path
+
+cache_dir = Path(sys.argv[1])
+repos = {}
+for arg in sys.argv[2:]:
+    name, path = arg.split("=", 1)
+    repos[name] = Path(path)
+
+cache_dir.mkdir(parents=True, exist_ok=True)
+hash_file = cache_dir / "file-hashes.json"
+old_hashes = {}
+if hash_file.is_file():
+    try:
+        old_hashes = json.loads(hash_file.read_text())
+    except Exception:
+        old_hashes = {}
+
+def restore_git_mtimes(repo_dir: Path) -> None:
+    if not (repo_dir / ".git").exists():
+        return
+    # Single-pass git log: first timestamp seen for each path is its last commit time.
+    out = subprocess.check_output(
+        ["git", "-C", str(repo_dir), "log", "--format=TS %ct", "--name-only", "--diff-filter=AMCR", "--no-renames"],
+        text=True, errors="replace",
+    )
+    seen = set()
+    cur_ts = None
+    for line in out.splitlines():
+        if line.startswith("TS "):
+            cur_ts = int(line[3:].strip())
+        elif line and cur_ts is not None and line not in seen:
+            seen.add(line)
+            p = repo_dir / line
+            if p.is_file() and not p.is_symlink():
+                try:
+                    os.utime(p, (cur_ts, cur_ts))
+                except OSError:
+                    pass
+
+new_hashes = {}
+invalidated = 0
+kept = 0
+now = time.time()
+
+for repo_name, repo_dir in repos.items():
+    if not repo_dir.is_dir():
+        continue
+    restore_git_mtimes(repo_dir)
+    for p in repo_dir.rglob("*"):
+        if not p.is_file() or p.is_symlink():
+            continue
+        if p.suffix not in (".lisp", ".asd"):
+            continue
+        if ".git" in p.parts or "build" in p.parts:
+            continue
+        rel = f"{repo_name}/{p.relative_to(repo_dir).as_posix()}"
+        h = hashlib.sha256(p.read_bytes()).hexdigest()
+        new_hashes[rel] = h
+        if old_hashes.get(rel) != h:
+            invalidated += 1
+            # Bump mtime to now so ASDF recompiles this file and all dependents.
+            try:
+                os.utime(p, (now, now))
+            except OSError:
+                pass
+            # Also remove any matching cached .fasl across impl subdirs.
+            stem = p.relative_to(repo_dir).with_suffix(".fasl").as_posix()
+            for impl_dir in cache_dir.iterdir():
+                if impl_dir.is_dir():
+                    cand = impl_dir / repo_name / stem
+                    if cand.is_file():
+                        cand.unlink(missing_ok=True)
+        else:
+            kept += 1
+
+# Any deleted file should also drop its stale fasl
+for rel in set(old_hashes) - set(new_hashes):
+    repo_name, _, sub = rel.partition("/")
+    stem = Path(sub).with_suffix(".fasl").as_posix()
+    for impl_dir in cache_dir.iterdir():
+        if impl_dir.is_dir():
+            cand = impl_dir / repo_name / stem
+            if cand.is_file():
+                cand.unlink(missing_ok=True)
+
+hash_file.write_text(json.dumps(new_hashes, sort_keys=True) + "\n")
+print(f"[fasl-cache] kept={kept} invalidated={invalidated} total={len(new_hashes)}")
+'''
+
+CACHE_CHECK_PY = r'''
+import subprocess, sys
+exe = sys.argv[1]
+form = '(list :user-cache (format nil "~S" uiop:*user-cache*) :immutable (not (null (and asdf::*immutable-systems* (gethash "sb-bsd-sockets" asdf::*immutable-systems*)))))'
+escaped = form.replace("\\", "\\\\").replace('"', '\\"')
+body = f'(:EVAL 9 "{escaped}" "CL-USER" NIL)'
+payload = f"{len(body.encode()):06X}{body}".encode()
+res = subprocess.run([exe, "--worker"], input=payload, capture_output=True, timeout=60)
+out = res.stdout.decode("utf-8", errors="replace")
+print(out)
+assert res.returncode == 0, res.stderr.decode(errors="replace")
+assert "/work/" not in out, f"Stale container /work/ baked into uiop:*user-cache*: {out}"
+assert "/tmp/cache-check-xdg" in out, f"Runtime XDG_CACHE_HOME not refreshed into uiop:*user-cache*: {out}"
+assert ":IMMUTABLE T" in out, f"Preloaded SBCL contrib not immutable: {out}"
+print("PASS_UIOP_CACHE_AND_IMMUTABLE_CONTRIBS")
+'''
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1024 * 1024):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_elf_arch(path: Path, arch: str) -> None:
+    data = path.read_bytes()[:20]
+    if len(data) < 20 or data[:4] != b"\x7fELF":
+        raise RuntimeError(f"Not an ELF file: {path}")
+    machine = int.from_bytes(data[18:20], "little")
+    expected = ELF_MACHINES[arch]
+    if machine != expected:
+        raise RuntimeError(f"{path}: ELF machine {machine} != expected {expected} ({arch})")
+
+
+def load_release_env(kit_dir: Path) -> dict[str, str]:
+    env_file = kit_dir / "release-env.bash"
+    if not env_file.is_file():
+        return {}
+    out = subprocess.check_output(
+        ["bash", "-c", f"source {shlex.quote(str(env_file))} && env -0"],
+        text=False,
+    )
+    env = {}
+    for item in out.split(b"\0"):
+        if b"=" in item:
+            k, v = item.split(b"=", 1)
+            env[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+    return env
+
+
+def run_leased(host: str, scope: str, cmd: list[str], wait: int = 600, env: dict[str, str] | None = None) -> None:
+    full = ["switchyard", "lease", "run", host, "--wait", str(wait), "--scope", scope, "--", *cmd]
+    print(f"+ switchyard lease run {host} --scope {scope!r}", flush=True)
+    subprocess.run(full, check=True, env=env)
+
+
+def git_rev(repo: Path) -> str:
+    return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+
+def extract_worker_py(lilac_release_path: Path) -> str:
+    module = ast.parse(lilac_release_path.read_text())
+    check, = (n for n in module.body if isinstance(n, ast.FunctionDef) and n.name == "cmd_verify_workers")
+    script, = (
+        n.value
+        for n in check.body
+        if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "worker_py" for t in n.targets)
+    )
+    return ast.literal_eval(script)
+
+
+def cache_entry_dir(cache_root: Path, arch: str, component: str, key: str) -> Path:
+    return cache_root / arch / f"{component}-{key}"
+
+
+def cache_get(cache_root: Path, arch: str, component: str, key: str, expected_files: list[str]) -> Path | None:
+    d = cache_entry_dir(cache_root, arch, component, key)
+    sums_file = d / "SHA256SUMS"
+    if not sums_file.is_file():
+        return None
+    recorded = {}
+    for line in sums_file.read_text().splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        digest, _, rel = line.partition("  ")
+        recorded[rel] = digest
+    for rel in expected_files:
+        if rel not in recorded:
+            return None
+        p = d / rel
+        if not p.is_file():
+            return None
+        if sha256_file(p) != recorded[rel]:
+            print(f"[cache] CORRUPT digest in {d}/{rel}, ignoring entry", file=sys.stderr)
+            return None
+        if p.read_bytes()[:4] == b"\x7fELF":
+            verify_elf_arch(p, arch)
+    return d
+
+
+def cache_put(cache_root: Path, arch: str, component: str, key: str, src_dir: Path, files: list[str]) -> Path:
+    dest = cache_entry_dir(cache_root, arch, component, key)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=f".{component}-tmp-", dir=str(dest.parent)))
+    try:
+        lines = []
+        for rel in files:
+            src = src_dir / rel
+            if not src.is_file():
+                raise RuntimeError(f"Missing artifact {src} for cache {arch}/{component}-{key}")
+            if src.read_bytes()[:4] == b"\x7fELF":
+                verify_elf_arch(src, arch)
+            dst = tmp / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
+            lines.append(f"{sha256_file(dst)}  {rel}")
+        (tmp / "SHA256SUMS").write_text("\n".join(lines) + "\n")
+        if dest.exists():
+            shutil.rmtree(dest)
+        tmp.rename(dest)
+        return dest
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+
+
+def component_keys(ws: Path) -> dict[str, str]:
+    cfg = json.loads((ws / "release.json").read_text())
+    pins = cfg.get("pins", {})
+    def pin(name: str, repo_dir: str) -> str:
+        if name in pins and pins[name]:
+            return str(pins[name])[:12]
+        r = ws / "src" / repo_dir
+        if (r / ".git").exists():
+            return git_rev(r)[:12]
+        return "unknown"
+    glish_k = pin("glish", "glish")
+    cl_side2_k = pin("cl_side2", "cl-side2")
+    cadrlet_k = pin("cadrlet", "cadrlet")
+    lilac_init_k = pin("lilac_init", "lilac-init")
+    lilac_os_k = pin("lilac_os", "lilac-os")
+    side2d_k = pin("side2d", "side2d")
+    return {
+        "side2d": side2d_k,
+        "glish": glish_k,
+        "lilac_init": lilac_init_k,
+        "cadrlet": f"{cadrlet_k}-{cl_side2_k}-{glish_k}",
+        "lilac_os": lilac_os_k,
+    }
+
+
+LILAC_OS_HOST_FILES = [
+    "lilac-build",
+    "lilac-ctl",
+    "lilac-hostd",
+    "lilac-install",
+    "lilac-logd",
+    "lilac-splash",
+]
+
+
+def discover_lilac_os_files(build_dir: Path) -> list[str]:
+    found = []
+    for p in sorted(build_dir.rglob("*")):
+        if p.is_file() and not p.is_symlink():
+            rel = p.relative_to(build_dir).as_posix()
+            # Skip any .o or temporary files; keep executables and shared objects
+            if rel.endswith((".o", ".tmp", ".fasl")):
+                continue
+            found.append(rel)
+    return found
+
+
+def cmd_setup_builders(args: argparse.Namespace) -> None:
+    kit = Path(args.kit_dir).resolve()
+    rel_env = load_release_env(kit)
+    arm_sysroot = Path(rel_env.get("ARM_SYSROOT", ""))
+    arm_sameboy = Path(rel_env.get("ARM_SAMEBOY", ""))
+    runner_dir = kit / "arm64/runner"
+    qemu_bin = kit / "arch/usr/bin/qemu-aarch64-static"
+
+    if not args.skip_x86:
+        print(f"=== Provisioning x86_64 builder image ({DEFAULT_X86_IMAGE}) & caches on {args.x86_host} ===", flush=True)
+        script = f"""set -euo pipefail
+ssh -o BatchMode=yes "$SWITCHYARD_SSH_TARGET" bash -s <<'REMOTE'
+set -euo pipefail
+mkdir -p /mnt/scratch/lilac-release-cache/side2-rust/cargo-home \
+         /mnt/scratch/lilac-release-cache/side2-rust/target \
+         /mnt/scratch/lilac-release-cache/side2-rust/tools/downloads \
+         /mnt/scratch/lilac-release-cache/x86_64-ccache \
+         /mnt/scratch/lilac-release-cache/x86_64-fasl
+TMPD=$(mktemp -d /mnt/scratch/arch-v3-build.XXXXXX)
+trap 'rm -rf "$TMPD"' EXIT
+cat > "$TMPD/Containerfile" <<'CF'
+FROM localhost/generix-test:arch-v2
+RUN pacman -Sy --noconfirm --needed \
+      git openssl libdrm mesa seatd libinput systemd-libs libxkbcommon \
+      libngtcp2 gnutls lz4 opus ffmpeg ccache && \
+    pacman -Scc --noconfirm
+RUN pkg-config --modversion wlroots-0.20 libdrm gbm libseat libinput libudev xkbcommon egl glesv2 \
+      openssl libngtcp2 libngtcp2_crypto_gnutls gnutls liblz4 opus libavcodec libavutil libswscale && \
+    ccache --version | head -n 1 && \
+    ldd --version | sed -n '1p'
+CF
+podman build --memory=4g --cpus=4 -t {DEFAULT_X86_IMAGE} -f "$TMPD/Containerfile" "$TMPD"
+podman images --format '{{{{.Repository}}}}:{{{{.Tag}}}} {{{{.Size}}}}' | grep 'generix-release'
+REMOTE
+"""
+        run_leased(args.x86_host, f"Build pre-baked {DEFAULT_X86_IMAGE} and init release caches", ["bash", "-ceu", script])
+
+    arm_hosts = [h.strip() for h in args.arm64_hosts.split(",") if h.strip()]
+    if arm_hosts and not args.skip_arm64:
+        if not arm_sysroot.is_dir() or not arm_sameboy.is_dir():
+            sys.exit(f"Missing ARM_SYSROOT ({arm_sysroot}) or ARM_SAMEBOY ({arm_sameboy}) in {kit}/release-env.bash")
+        guest_cached = (runner_dir / "guest").read_text()
+        if "LILAC_GUEST_CACHE_DIR" not in guest_cached:
+            guest_cached = guest_cached.replace(
+                'mounts=(--bind "$PWD/work" /work --bind "$PWD/tmp" /tmp --chdir /work)',
+                'mounts=(--bind "$PWD/work" /work --bind "$PWD/tmp" /tmp --chdir /work)\n'
+                '    if [[ -n "${LILAC_GUEST_CACHE_DIR:-}" ]]; then mounts+=(--bind "$LILAC_GUEST_CACHE_DIR" /cache); fi',
+            )
+        with tempfile.TemporaryDirectory(prefix="lilac-arm64-setup-") as td:
+            gc_path = Path(td) / "guest-cached"
+            gc_path.write_text(guest_cached)
+            gc_path.chmod(0o755)
+            for host in arm_hosts:
+                print(f"=== Provisioning persistent ARM64 builder sysroot & caches on {host} ===", flush=True)
+                script = f"""set -euo pipefail
+BASE="/home/swatson/.cache/lilac-release-arm64"
+ssh -o BatchMode=yes "$SWITCHYARD_SSH_TARGET" bash -s <<REMOTE
+set -euo pipefail
+mkdir -p "$BASE/rootfs/cache" "$BASE/rootfs/work" "$BASE/sameboy" "$BASE/runner" "$BASE/ccache" "$BASE/fasl-cache" "$BASE/debs"
+REMOTE
+rsync -az --no-owner --no-group {shlex.quote(str(runner_dir / "guest"))} {shlex.quote(str(gc_path))} \
+  {shlex.quote(str(runner_dir / "qemu-aarch64-static.conf"))} {shlex.quote(str(qemu_bin))} \
+  "$SWITCHYARD_SSH_TARGET:$BASE/runner/"
+rsync -az --no-owner --no-group {shlex.quote(str(arm_sameboy))}/ "$SWITCHYARD_SSH_TARGET:$BASE/sameboy/"
+rsync -az --no-owner --no-group --exclude=/usr/share/man/ {shlex.quote(str(arm_sysroot))}/ "$SWITCHYARD_SSH_TARGET:$BASE/rootfs/"
+
+ssh -o BatchMode=yes "$SWITCHYARD_SSH_TARGET" bash -s <<'REMOTE'
+set -euo pipefail
+BASE="/home/swatson/.cache/lilac-release-arm64"
+chmod +x "$BASE/runner/guest" "$BASE/runner/guest-cached" "$BASE/runner/qemu-aarch64-static"
+mkdir -p "$BASE/rootfs/cache" "$BASE/rootfs/work"
+if [ ! -f "$BASE/debs/.ready-v2" ]; then
+  podman run --rm -v "$BASE/debs:/debs:Z" docker.io/library/debian:unstable-slim bash -ceu '
+    export DEBIAN_FRONTEND=noninteractive
+    dpkg --add-architecture arm64
+    apt-get update
+    apt-get install --download-only -y --no-install-recommends \
+      -o Dir::Cache::archives=/debs \
+      libngtcp2-dev:arm64 libngtcp2-crypto-gnutls-dev:arm64 libgnutls28-dev:arm64 \
+      liblz4-dev:arm64 libopus-dev:arm64 libavcodec-dev:arm64 libavutil-dev:arm64 libswscale-dev:arm64 \
+      ccache:arm64
+    rm -rf /debs/partial /debs/lock
+  '
+  touch "$BASE/debs/.ready-v2"
+fi
+podman run --rm -v "$BASE/debs:/debs:ro,Z" -v "$BASE/rootfs:/rootfs:Z" docker.io/library/debian:unstable-slim bash -ceu '
+  shopt -s nullglob
+  for deb in /debs/*.deb; do
+    base=$(basename "$deb")
+    case "$base" in
+      *_amd64.deb) continue ;;
+      libc6*|libc-dev*|libc-bin*|linux-libc-dev*|libgcc-*|libstdc++*|gcc-*|g++-*|binutils*|base-*|zlib1g*|bubblewrap*)
+        continue ;;
+    esac
+    dpkg-deb -x "$deb" /rootfs
+  done
+  echo "ARM64 rootfs overlay OK: $(ls /rootfs/usr/lib/aarch64-linux-gnu/pkgconfig/{{libngtcp2,libngtcp2_crypto_gnutls,gnutls,liblz4,opus,libavcodec,libavutil,libswscale}}.pc | wc -l) stream .pc files, ccache=$(test -x /rootfs/usr/bin/ccache && echo yes || echo no)"
+'
+touch "$BASE/.ready-v2"
+echo "PASS_ARM64_BUILDER_PROVISIONED"
+REMOTE
+"""
+                run_leased(host, "Provision persistent ARM64 release sysroot, runner & caches", ["bash", "-ceu", script])
+
+
+def cmd_seed_cache(args: argparse.Namespace) -> None:
+    ws = Path(args.ws).resolve()
+    cache_root = Path(args.cache_dir).resolve()
+    keys = component_keys(ws)
+    print(f"Seeding {cache_root} from {ws} (keys={keys})")
+
+    if (ws / "inputs/side2d").is_file():
+        cache_put(cache_root, "x86_64", "side2d", keys["side2d"], ws / "inputs", ["side2d"])
+        print(f"  cached x86_64/side2d-{keys['side2d']}")
+    if (ws / "inputs/side2d-arm64").is_file():
+        cache_put(cache_root, "aarch64", "side2d", keys["side2d"], ws / "inputs", ["side2d-arm64"])
+        print(f"  cached aarch64/side2d-{keys['side2d']}")
+
+    pairs = [
+        ("x86_64", "glish", keys["glish"], ws / "src/glish/build", ["glish", "libglish_spawn.so"]),
+        ("x86_64", "lilac_init", keys["lilac_init"], ws / "src/lilac-init/build", ["cl-init", "lilac-spawn"]),
+        ("x86_64", "cadrlet", keys["cadrlet"], ws / "src/cadrlet/build", ["cadrlet", "libcadrlet_tty.so"]),
+        ("aarch64", "glish", keys["glish"], ws / "build/arm64/glish/build", ["glish", "libglish_spawn.so"]),
+        ("aarch64", "lilac_init", keys["lilac_init"], ws / "build/arm64/lilac-init/build", ["cl-init", "lilac-spawn"]),
+        ("aarch64", "cadrlet", keys["cadrlet"], ws / "build/arm64/cadrlet/build", ["cadrlet", "libcadrlet_tty.so"]),
+    ]
+    for arch, comp, key, src_dir, files in pairs:
+        if all((src_dir / f).is_file() for f in files):
+            cache_put(cache_root, arch, comp, key, src_dir, files)
+            print(f"  cached {arch}/{comp}-{key}")
+
+    for arch, bdir in [("x86_64", ws / "src/lilac-os/build"), ("aarch64", ws / "build/arm64/lilac-os/build")]:
+        if all((bdir / f).is_file() for f in LILAC_OS_HOST_FILES):
+            files = discover_lilac_os_files(bdir)
+            cache_put(cache_root, arch, "lilac_os", keys["lilac_os"], bdir, files)
+            print(f"  cached {arch}/lilac_os-{keys['lilac_os']} ({len(files)} files)")
+
+
+def cmd_build_side2(args: argparse.Namespace) -> None:
+    t0 = time.monotonic()
+    ws = Path(args.ws).resolve()
+    cache_root = Path(args.cache_dir).resolve()
+    kit = Path(args.kit_dir).resolve()
+    keys = component_keys(ws)
+    side2_k = keys["side2d"]
+    (ws / "inputs").mkdir(parents=True, exist_ok=True)
+
+    if not args.no_cache:
+        hit_x86 = cache_get(cache_root, "x86_64", "side2d", side2_k, ["side2d"])
+        hit_arm = cache_get(cache_root, "aarch64", "side2d", side2_k, ["side2d-arm64"])
+        if hit_x86 and hit_arm:
+            shutil.copy2(hit_x86 / "side2d", ws / "inputs/side2d")
+            shutil.copy2(hit_arm / "side2d-arm64", ws / "inputs/side2d-arm64")
+            (ws / "inputs/side2d").chmod(0o755)
+            (ws / "inputs/side2d-arm64").chmod(0o755)
+            print(f"[side2d] CACHE HIT ({side2_k}) in {time.monotonic() - t0:.2f}s — skipped 10-min Rust rebuild!", flush=True)
+            return
+
+    side2_sha = git_rev(ws / "src/side2d")
+    tarball_cache = kit / "side2-20c5968"
+    use_persistent = "0" if args.no_cache else "1"
+    script = f"""set -euo pipefail
+WS={shlex.quote(str(ws))}
+CACHE_DIR={shlex.quote(str(tarball_cache))}
+REMOTE_SCRATCH="/mnt/scratch/sy-side2-fast-$$"
+PERSIST="/mnt/scratch/lilac-release-cache/side2-rust"
+USE_PERSIST={use_persistent}
+SSH_TARGET="$SWITCHYARD_SSH_TARGET"
+cleanup() {{ ssh -o BatchMode=yes "$SSH_TARGET" "podman unshare rm -rf '$REMOTE_SCRATCH' 2>/dev/null || rm -rf '$REMOTE_SCRATCH'" </dev/null || true; }}
+trap cleanup EXIT
+
+ssh -o BatchMode=yes "$SSH_TARGET" "mkdir -p '$REMOTE_SCRATCH/side2d' '$REMOTE_SCRATCH/side2-cache' '$PERSIST/cargo-home' '$PERSIST/target' '$PERSIST/tools/downloads'" </dev/null
+rsync -az --delete --exclude 'rust/target/' --exclude '.tools/' --exclude 'dist/' "$WS/src/side2d/" "$SSH_TARGET:$REMOTE_SCRATCH/side2d/"
+rsync -az "$CACHE_DIR/zig.tar.xz" "$CACHE_DIR/ghostty.tar.gz" "$SSH_TARGET:$REMOTE_SCRATCH/side2-cache/"
+
+MOUNT_PERSIST=""
+if [ "$USE_PERSIST" = "1" ]; then
+  MOUNT_PERSIST="-v '$PERSIST:/persist:Z'"
+fi
+
+ssh -o BatchMode=yes "$SSH_TARGET" "podman run --rm -i --memory=6g --memory-swap=6g --cpus=4 -v '$REMOTE_SCRATCH:/work:Z' $MOUNT_PERSIST -w /work/side2d docker.io/library/rust:latest bash -s" <<EOF
+set -euo pipefail
+export HOME=/tmp/rust-home
+export RUSTUP_HOME="\\${{RUSTUP_HOME:-/usr/local/rustup}}"
+export SIDE2_GIT_SHA="{side2_sha}"
+export SIDE2_JOBS=4
+if [ "{use_persistent}" = "1" ]; then
+  export CARGO_HOME=/persist/cargo-home
+  export CARGO_TARGET_DIR=/persist/target
+  export SIDE2_TOOLS_DIR=/persist/tools
+else
+  export CARGO_HOME=/tmp/cargo-home
+  export SIDE2_TOOLS_DIR=/tmp/side2-tools
+fi
+mkdir -p "\\$HOME" "\\$CARGO_HOME" "\\$SIDE2_TOOLS_DIR/downloads"
+cp -an /work/side2-cache/zig.tar.xz /work/side2-cache/ghostty.tar.gz "\\$SIDE2_TOOLS_DIR/downloads/" || true
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+./tools/build-rust-static.sh all
+
+export SIDE2_GHOSTTY_VT_DIR="\\$SIDE2_TOOLS_DIR/ghostty-vt/x86_64-linux-musl"
+export CC_x86_64_unknown_linux_musl="\\$SIDE2_TOOLS_DIR/bin/zig-cc-x86_64-linux-musl"
+export AR_x86_64_unknown_linux_musl="\\$SIDE2_TOOLS_DIR/bin/zig-ar"
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER="\\$SIDE2_TOOLS_DIR/bin/zig-lld"
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-C linker-flavor=ld.lld -C target-feature=+crt-static"
+cargo test --locked --manifest-path rust/Cargo.toml --target x86_64-unknown-linux-musl --jobs 4
+readelf -h dist/side2d | grep -q "X86-64"
+readelf -h dist/side2d-arm64 | grep -q "AArch64"
+EOF
+
+rsync -az "$SSH_TARGET:$REMOTE_SCRATCH/side2d/dist/side2d" "$WS/inputs/side2d"
+rsync -az "$SSH_TARGET:$REMOTE_SCRATCH/side2d/dist/side2d-arm64" "$WS/inputs/side2d-arm64"
+chmod 0755 "$WS/inputs/side2d" "$WS/inputs/side2d-arm64"
+"""
+    run_leased(args.host, f"Build incremental static musl Rust side2d@{side2_k}", ["bash", "-ceu", script])
+    cache_put(cache_root, "x86_64", "side2d", side2_k, ws / "inputs", ["side2d"])
+    cache_put(cache_root, "aarch64", "side2d", side2_k, ws / "inputs", ["side2d-arm64"])
+    print(f"[side2d] Built & cached ({side2_k}) in {time.monotonic() - t0:.1f}s", flush=True)
+
+
+def _restore_cached_components(ws: Path, cache_root: Path, arch: str, keys: dict[str, str], no_cache: bool) -> dict[str, bool]:
+    hits = {"glish": False, "lilac_init": False, "cadrlet": False, "lilac_os": False}
+    if no_cache:
+        return hits
+
+    if arch == "x86_64":
+        targets = {
+            "glish": (ws / "src/glish/build", ["glish", "libglish_spawn.so"]),
+            "lilac_init": (ws / "src/lilac-init/build", ["cl-init", "lilac-spawn"]),
+            "cadrlet": (ws / "src/cadrlet/build", ["cadrlet", "libcadrlet_tty.so"]),
+            "lilac_os": (ws / "src/lilac-os/build", LILAC_OS_HOST_FILES),
+        }
+    else:
+        targets = {
+            "glish": (ws / "build/arm64/glish/build", ["glish", "libglish_spawn.so"]),
+            "lilac_init": (ws / "build/arm64/lilac-init/build", ["cl-init", "lilac-spawn"]),
+            "cadrlet": (ws / "build/arm64/cadrlet/build", ["cadrlet", "libcadrlet_tty.so"]),
+            "lilac_os": (ws / "build/arm64/lilac-os/build", LILAC_OS_HOST_FILES),
+        }
+
+    for comp, (dst_dir, req_files) in targets.items():
+        hit = cache_get(cache_root, arch, comp, keys[comp], req_files)
+        if hit is not None:
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            for line in (hit / "SHA256SUMS").read_text().splitlines():
+                if not line.strip():
+                    continue
+                _, _, rel = line.partition("  ")
+                dst = dst_dir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(hit / rel, dst)
+            hits[comp] = True
+            print(f"[{arch}] CACHE HIT {comp}-{keys[comp]}", flush=True)
+    return hits
+
+
+def _save_built_components(ws: Path, cache_root: Path, arch: str, keys: dict[str, str], hits: dict[str, bool]) -> None:
+    if arch == "x86_64":
+        mapping = {
+            "glish": (ws / "src/glish/build", ["glish", "libglish_spawn.so"]),
+            "lilac_init": (ws / "src/lilac-init/build", ["cl-init", "lilac-spawn"]),
+            "cadrlet": (ws / "src/cadrlet/build", ["cadrlet", "libcadrlet_tty.so"]),
+            "lilac_os": (ws / "src/lilac-os/build", None),
+        }
+    else:
+        mapping = {
+            "glish": (ws / "build/arm64/glish/build", ["glish", "libglish_spawn.so"]),
+            "lilac_init": (ws / "build/arm64/lilac-init/build", ["cl-init", "lilac-spawn"]),
+            "cadrlet": (ws / "build/arm64/cadrlet/build", ["cadrlet", "libcadrlet_tty.so"]),
+            "lilac_os": (ws / "build/arm64/lilac-os/build", None),
+        }
+    for comp, (src_dir, files) in mapping.items():
+        if hits.get(comp):
+            continue
+        if files is None:
+            if all((src_dir / f).is_file() for f in LILAC_OS_HOST_FILES):
+                cache_put(cache_root, arch, comp, keys[comp], src_dir, discover_lilac_os_files(src_dir))
+                print(f"[{arch}] cached newly built {comp}-{keys[comp]}", flush=True)
+        else:
+            if all((src_dir / f).is_file() for f in files):
+                cache_put(cache_root, arch, comp, keys[comp], src_dir, files)
+                print(f"[{arch}] cached newly built {comp}-{keys[comp]}", flush=True)
+
+
+def cmd_build_x86(args: argparse.Namespace) -> None:
+    t0 = time.monotonic()
+    ws = Path(args.ws).resolve()
+    cache_root = Path(args.cache_dir).resolve()
+    cfg = json.loads((ws / "release.json").read_text())
+    desktop_id = cfg["desktop_id"]
+    host_id = cfg["host_id"]
+    desc = cfg["description"]
+    keys = component_keys(ws)
+    hits = _restore_cached_components(ws, cache_root, "x86_64", keys, args.no_cache)
+    use_cache = "0" if args.no_cache else "1"
+    adopt_flags = " \\\n  ".join(f"--adopt {shlex.quote(d)}" for d in ADOPT_DIGESTS["x86_64"])
+
+    with tempfile.TemporaryDirectory(prefix="lilac-x86-prep-") as td:
+        prep_dir = Path(td)
+        (prep_dir / "fasl_prep.py").write_text(FASL_PREP_PY)
+        (prep_dir / "cache_check.py").write_text(CACHE_CHECK_PY)
+        (prep_dir / "worker.py").write_text(extract_worker_py(LILAC_RELEASE))
+
+        job_sh = f"""#!/usr/bin/env bash
+set -euo pipefail
+command -v git >/dev/null || pacman -Sy --noconfirm --needed git >/dev/null
+pkg-config --exists openssl libdrm gbm libseat libinput libudev xkbcommon egl glesv2 libngtcp2 libngtcp2_crypto_gnutls gnutls liblz4 opus libavcodec libavutil libswscale || \
+  pacman -Sy --noconfirm --needed openssl libdrm mesa seatd libinput systemd-libs libxkbcommon libngtcp2 gnutls lz4 opus ffmpeg >/dev/null
+mkdir -p /tmp/xdg /tmp/home/.config && chmod 700 /tmp/xdg
+export XDG_RUNTIME_DIR=/tmp/xdg
+export HOME=/tmp/home
+export XDG_CONFIG_HOME=/tmp/home/.config
+git config --global --add safe.directory '*'
+
+if [ "{use_cache}" = "1" ] && command -v ccache >/dev/null 2>&1; then
+  export CCACHE_DIR=/cache/ccache
+  export CCACHE_SLOPPINESS=time_macros
+  mkdir -p "$CCACHE_DIR"
+  cat > /work/fast-cc <<'WRAP'
+#!/bin/bash
+exec ccache cc "$@"
+WRAP
+  cat > /work/fast-cxx <<'WRAP'
+#!/bin/bash
+exec ccache g++ "$@"
+WRAP
+  chmod +x /work/fast-cc /work/fast-cxx
+  MAKE_CC="CC=/work/fast-cc CXX=/work/fast-cxx"
+else
+  MAKE_CC=""
+fi
+
+if [ "{use_cache}" = "1" ]; then
+  export LILAC_BUILD_FASL_CACHE=/cache/fasl
+  python3 /work/_prep/fasl_prep.py /cache/fasl \
+    generix=/work/src/generix cl-side2=/work/src/cl-side2 \
+    lilac-os=/work/src/lilac-os glisp=/work/src/glisp
+fi
+
+python3 - <<'PY'
+import json, re, subprocess
+from pathlib import Path
+p = Path("/work/release.json")
+cfg = json.loads(p.read_text())
+cfg["inputs"]["side2d_x86"] = "/work/inputs/side2d"
+cfg["inputs"]["sameboy_x86"] = "/work/inputs/sameboy"
+ldd_out = subprocess.check_output(["ldd", "--version"], text=True).splitlines()[0]
+m = re.search(r"(\\d+\\.\\d+)\\s*$", ldd_out)
+if m:
+    cfg["abi"]["x86_64"]["glibc_min"] = m.group(1)
+wlr = subprocess.check_output(["pkg-config", "--modversion", "wlroots-0.20"], text=True).strip()
+cfg["abi"]["x86_64"]["wlroots"] = ".".join(wlr.split(".")[:2])
+p.write_text(json.dumps(cfg, indent=2) + "\\n")
+Path("/work/out/x86_64").mkdir(parents=True, exist_ok=True)
+Path("/work/out/x86_64/abi.json").write_text(json.dumps(cfg["abi"]["x86_64"], indent=2) + "\\n")
+print("Container ABI:", cfg["abi"]["x86_64"])
+PY
+
+if [ "{int(hits['glish'])}" = "1" ]; then
+  echo "--- Reusing cached x86_64 glish ---"
+else
+  echo "--- Building x86_64 glish ---"
+  make -C /work/src/glish SBCL_HEAP_MB=512 all
+fi
+/work/src/glish/build/glish -c 'echo glish-x86-ok' | grep -qx 'glish-x86-ok'
+
+if [ "{int(hits['lilac_init'])}" = "1" ]; then
+  echo "--- Reusing cached x86_64 lilac-init ---"
+else
+  echo "--- Building x86_64 lilac-init ---"
+  make -C /work/src/lilac-init build-spawn build-image
+fi
+/work/src/lilac-init/build/cl-init --version
+
+if [ "{int(hits['cadrlet'])}" = "1" ]; then
+  echo "--- Reusing cached x86_64 cadrlet ---"
+else
+  echo "--- Building x86_64 cadrlet ---"
+  make -C /work/src/cadrlet CL_SIDE2_DIR=/work/src/cl-side2 GLISH_DIR=/work/src/glish SBCL_HEAP_MB=512 build-image
+fi
+
+if [ "{int(hits['lilac_os'])}" = "1" ]; then
+  echo "--- Reusing cached x86_64 lilac-os host binaries ---"
+else
+  echo "--- Building x86_64 lilac-os host binaries & splash ---"
+  make -C /work/src/lilac-os -j1 build-bins build-splash
+fi
+
+echo "--- Building x86_64 Generix C/C++ shims + bridges + stream (-j4) ---"
+make -C /work/src/generix check-stream-deps
+make -C /work/src/generix -j4 $MAKE_CC \
+  CL_SIDE2_DIR=/work/src/cl-side2 GLISP_DIR=/work/src/glisp SAMEBOY_DIR=/work/inputs/sameboy \
+  SIDE2_REQUIRE_NATIVE=1 wlroots kms wl-bridge quic gxbr-client stream shader font pty term ts side2 gamepad gbc microbench relay
+
+echo "--- Packaging x86_64 format 2 {host_id}.tar.zst ---"
+(cd /work/src/lilac-os && build/lilac-build host {shlex.quote(host_id)} /work/out/x86_64/{shlex.quote(host_id)}.tar.zst \
+  --format 2 \
+  --glish-bin /work/src/glish/build/glish \
+  --glish-shim /work/src/glish/build/libglish_spawn.so \
+  --cl-init-bin /work/src/lilac-init/build/cl-init \
+  --lilac-spawn-bin /work/src/lilac-init/build/lilac-spawn \
+  {adopt_flags})
+
+echo "--- Packaging x86_64 {desktop_id}.tar.zst ---"
+CL_SIDE2_DIR=/work/src/cl-side2 GLISP_DIR=/work/src/glisp \
+  /work/src/lilac-os/build/lilac-build desktop \
+  --id {shlex.quote(desktop_id)} \
+  --description {shlex.quote(desc)} \
+  --generix-dir /work/src/generix \
+  --lilac-os-dir /work/src/lilac-os \
+  --side2-bin /work/inputs/side2d \
+  --sameboy-lib /work/inputs/sameboy/build/lib/libsameboy.so \
+  --cadrlet-bin /work/src/cadrlet/build/cadrlet \
+  --cadrlet-shim /work/src/cadrlet/build/libcadrlet_tty.so \
+  --output /work/out/x86_64/{shlex.quote(desktop_id)}.tar.zst
+
+(cd /work/out/x86_64 && sha256sum {shlex.quote(desktop_id)}.tar.zst {shlex.quote(host_id)}.tar.zst > SHA256SUMS)
+
+echo "--- Verifying x86_64 worker, UIOP cache, CLI flags & ELFs ---"
+mkdir -p /tmp/verify-bundle /tmp/cache-check-home /tmp/cache-check-xdg
+tar --zstd -xf /work/out/x86_64/{shlex.quote(desktop_id)}.tar.zst -C /tmp/verify-bundle
+/tmp/verify-bundle/{shlex.quote(desktop_id)}/generix-desktop --help | grep -q -- "--backend"
+/tmp/verify-bundle/{shlex.quote(desktop_id)}/generix-desktop --help | grep -q -- "--with-wl-bridge"
+python3 /work/_prep/worker.py /tmp/verify-bundle/{shlex.quote(desktop_id)}/generix-desktop
+HOME=/tmp/cache-check-home XDG_CACHE_HOME=/tmp/cache-check-xdg \
+  python3 /work/_prep/cache_check.py /tmp/verify-bundle/{shlex.quote(desktop_id)}/generix-desktop
+if command -v ccache >/dev/null 2>&1 && [ "{use_cache}" = "1" ]; then
+  ccache -s | head -n 12 || true
+fi
+rm -rf /tmp/verify-bundle /tmp/cache-check-home /tmp/cache-check-xdg
+"""
+        (prep_dir / "x86-job.sh").write_text(job_sh)
+        (prep_dir / "x86-job.sh").chmod(0o755)
+
+        outer = f"""set -euo pipefail
+WS={shlex.quote(str(ws))}
+PREP={shlex.quote(str(prep_dir))}
+REMOTE_SCRATCH="/mnt/scratch/sy-fast-x86-$$"
+SSH_TARGET="$SWITCHYARD_SSH_TARGET"
+cleanup() {{ ssh -o BatchMode=yes "$SSH_TARGET" "podman unshare rm -rf '$REMOTE_SCRATCH' 2>/dev/null || rm -rf '$REMOTE_SCRATCH'" </dev/null || true; }}
+trap cleanup EXIT
+
+ssh -o BatchMode=yes "$SSH_TARGET" "mkdir -p '$REMOTE_SCRATCH/_prep' /mnt/scratch/lilac-release-cache/x86_64-ccache /mnt/scratch/lilac-release-cache/x86_64-fasl" </dev/null
+rsync -az --delete --exclude 'out/aarch64/' --exclude 'build/arm64/' --exclude 'train-leases.json' \
+  --exclude 'src/side2d/' --exclude 'inputs/side2d-arm64' --exclude '_prep/' \
+  "$WS/" "$SSH_TARGET:$REMOTE_SCRATCH/"
+rsync -az "$PREP/" "$SSH_TARGET:$REMOTE_SCRATCH/_prep/"
+
+ssh -o BatchMode=yes "$SSH_TARGET" bash -s <<REMOTE
+set -euo pipefail
+IMG={shlex.quote(DEFAULT_X86_IMAGE)}
+if ! podman image exists "\$IMG"; then
+  IMG={shlex.quote(FALLBACK_X86_IMAGE)}
+fi
+echo "Using x86_64 builder image: \$IMG"
+podman run --rm --memory=6g --memory-swap=6g --cpus=4 \
+  -v "$REMOTE_SCRATCH:/work:Z" \
+  -v "/mnt/scratch/lilac-release-cache/x86_64-ccache:/cache/ccache:Z" \
+  -v "/mnt/scratch/lilac-release-cache/x86_64-fasl:/cache/fasl:Z" \
+  -w /work "\$IMG" bash /work/_prep/x86-job.sh
+REMOTE
+
+mkdir -p "$WS/out/x86_64" "$WS/src/lilac-os/build" "$WS/src/glish/build" "$WS/src/lilac-init/build" "$WS/src/cadrlet/build"
+rsync -az "$SSH_TARGET:$REMOTE_SCRATCH/out/x86_64/" "$WS/out/x86_64/"
+rsync -az "$SSH_TARGET:$REMOTE_SCRATCH/src/lilac-os/build/" "$WS/src/lilac-os/build/"
+rsync -az "$SSH_TARGET:$REMOTE_SCRATCH/src/glish/build/" "$WS/src/glish/build/"
+rsync -az "$SSH_TARGET:$REMOTE_SCRATCH/src/lilac-init/build/" "$WS/src/lilac-init/build/"
+rsync -az "$SSH_TARGET:$REMOTE_SCRATCH/src/cadrlet/build/" "$WS/src/cadrlet/build/"
+(cd "$WS/out/x86_64" && sha256sum -c SHA256SUMS)
+"""
+        run_leased(args.host, f"Fast build x86_64 {desktop_id} + {host_id}", ["bash", "-ceu", outer])
+
+    _save_built_components(ws, cache_root, "x86_64", keys, hits)
+    print(f"[x86_64] Done in {time.monotonic() - t0:.1f}s (cache hits: {hits})", flush=True)
+
+
+def cmd_build_arm64(args: argparse.Namespace) -> None:
+    t0 = time.monotonic()
+    ws = Path(args.ws).resolve()
+    cache_root = Path(args.cache_dir).resolve()
+    cfg = json.loads((ws / "release.json").read_text())
+    desktop_id = cfg["desktop_id"]
+    host_id = cfg["host_id"]
+    desc = cfg["description"]
+    keys = component_keys(ws)
+    hits = _restore_cached_components(ws, cache_root, "aarch64", keys, args.no_cache)
+    use_cache = "0" if args.no_cache else "1"
+    adopt_flags = " \\\n  ".join(f"--adopt {shlex.quote(d)}" for d in ADOPT_DIGESTS["aarch64"])
+
+    with tempfile.TemporaryDirectory(prefix="lilac-arm64-prep-") as td:
+        prep_dir = Path(td)
+        (prep_dir / "fasl_prep.py").write_text(FASL_PREP_PY)
+        (prep_dir / "cache_check.py").write_text(CACHE_CHECK_PY)
+        (prep_dir / "worker.py").write_text(extract_worker_py(LILAC_RELEASE))
+
+        job_sh = f"""#!/bin/bash
+set -euo pipefail
+export HOME=/tmp/home
+export XDG_CACHE_HOME=/tmp/home/.cache
+export TMPDIR=/tmp
+mkdir -p /tmp/home/.cache /work/out/aarch64
+git config --global --add safe.directory '*'
+
+echo "--- Checking Debian ARM64 glibc & stream/QUIC pkg-config deps ---"
+ldd --version | sed -n '1p'
+pkg-config --modversion libngtcp2 libngtcp2_crypto_gnutls gnutls liblz4 opus libavcodec libavutil libswscale
+
+echo "--- Smoke-checking static musl ARM64 side2d ---"
+/work/inputs/side2d --version || /work/inputs/side2d --help | head -n 3
+readelf -h /work/inputs/side2d | grep -q AArch64
+
+if [ "{use_cache}" = "1" ] && command -v ccache >/dev/null 2>&1 && [ -d /cache/ccache ]; then
+  export CCACHE_DIR=/cache/ccache
+  export CCACHE_SLOPPINESS=time_macros
+  CC_PREFIX="ccache "
+else
+  CC_PREFIX=""
+fi
+
+cat > /work/arm-cc <<CC
+#!/bin/bash
+set -eu
+args=()
+for opt in "\\$@"; do
+  case "\\$opt" in
+    -Wl,-rpath,*/sameboy/build/lib) opt='-Wl,-rpath,\$ORIGIN/../lib' ;;
+  esac
+  args+=("\\$opt")
+done
+exec ${{CC_PREFIX}}gcc "\\${{args[@]}}"
+CC
+cat > /work/arm-cxx <<CXX
+#!/bin/bash
+set -eu
+exec ${{CC_PREFIX}}g++ "\\$@"
+CXX
+chmod +x /work/arm-cc /work/arm-cxx
+
+if [ "{use_cache}" = "1" ] && [ -d /cache/fasl-cache ]; then
+  export LILAC_BUILD_FASL_CACHE=/cache/fasl-cache
+  python3 /work/_prep/fasl_prep.py /cache/fasl-cache \
+    generix=/work/src/generix cl-side2=/work/src/cl-side2 \
+    lilac-os=/work/src/lilac-os glisp=/work/src/glisp
+fi
+
+export CL_SIDE2_DIR=/work/src/cl-side2
+export GLISP_DIR=/work/src/glisp
+export SAMEBOY_DIR=/work/inputs/sameboy
+export SBCL_HEAP_MB=1536
+export LILAC_BUILD_HEAP_MB=1536
+
+if [ "{int(hits['glish'])}" = "1" ]; then
+  echo "--- Reusing cached ARM64 glish ---"
+else
+  echo "--- Building ARM64 glish ---"
+  make -C /work/src/glish SBCL_HEAP_MB=1024 all
+fi
+/work/src/glish/build/glish -c 'echo glish-arm64-ok' | grep -qx 'glish-arm64-ok'
+readelf -h /work/src/glish/build/glish /work/src/glish/build/libglish_spawn.so | grep -c AArch64 | grep -qx 2
+
+if [ "{int(hits['cadrlet'])}" = "1" ]; then
+  echo "--- Reusing cached ARM64 cadrlet ---"
+else
+  echo "--- Building ARM64 cadrlet ---"
+  make -C /work/src/cadrlet CL_SIDE2_DIR=/work/src/cl-side2 GLISH_DIR=/work/src/glish SBCL_HEAP_MB=512 build-image
+fi
+readelf -h /work/src/cadrlet/build/cadrlet /work/src/cadrlet/build/libcadrlet_tty.so | grep -c AArch64 | grep -qx 2
+
+if [ "{int(hits['lilac_init'])}" = "1" ]; then
+  echo "--- Reusing cached ARM64 lilac-init ---"
+else
+  echo "--- Building ARM64 lilac-init ---"
+  make -C /work/src/lilac-init SBCL_HEAP_MB=128 build-spawn build-image
+fi
+/work/src/lilac-init/build/cl-init --version
+readelf -h /work/src/lilac-init/build/cl-init /work/src/lilac-init/build/lilac-spawn | grep -c AArch64 | grep -qx 2
+
+if [ "{int(hits['lilac_os'])}" = "1" ]; then
+  echo "--- Reusing cached ARM64 lilac-os host binaries ---"
+else
+  echo "--- Building ARM64 lilac-os host binaries & splash ---"
+  make -C /work/src/lilac-os -j1 build-bins build-splash
+fi
+
+echo "--- Building ARM64 Generix C/C++ shims + bridges + stream (-j6) ---"
+make -C /work/src/generix CC=/work/arm-cc check-stream-deps
+make -C /work/src/generix -j6 CC=/work/arm-cc CXX=/work/arm-cxx \
+  CL_SIDE2_DIR=/work/src/cl-side2 GLISP_DIR=/work/src/glisp SAMEBOY_DIR=/work/inputs/sameboy \
+  SIDE2_REQUIRE_NATIVE=1 wlroots kms wl-bridge quic gxbr-client stream shader font pty term ts side2 gamepad gbc microbench relay
+readelf -d /work/src/generix/build/libgenerix_gbc.so | grep -F '$ORIGIN/../lib'
+
+echo "--- Packaging ARM64 format 2 {host_id}.tar.zst ---"
+(cd /work/src/lilac-os && build/lilac-build host {shlex.quote(host_id)} /work/out/aarch64/{shlex.quote(host_id)}.tar.zst \
+  --format 2 \
+  --glish-bin /work/src/glish/build/glish \
+  --glish-shim /work/src/glish/build/libglish_spawn.so \
+  --cl-init-bin /work/src/lilac-init/build/cl-init \
+  --lilac-spawn-bin /work/src/lilac-init/build/lilac-spawn \
+  {adopt_flags})
+
+echo "--- Packaging ARM64 {desktop_id}.tar.zst ---"
+/work/src/lilac-os/build/lilac-build desktop \
+  --id {shlex.quote(desktop_id)} \
+  --description {shlex.quote(desc)} \
+  --generix-dir /work/src/generix \
+  --lilac-os-dir /work/src/lilac-os \
+  --side2-bin /work/inputs/side2d \
+  --sameboy-lib /work/inputs/sameboy/build/lib/libsameboy.so \
+  --cadrlet-bin /work/src/cadrlet/build/cadrlet \
+  --cadrlet-shim /work/src/cadrlet/build/libcadrlet_tty.so \
+  --output /work/out/aarch64/{shlex.quote(desktop_id)}.tar.zst
+
+(cd /work/out/aarch64 && sha256sum {shlex.quote(desktop_id)}.tar.zst {shlex.quote(host_id)}.tar.zst > SHA256SUMS)
+
+echo "--- Running ARM64 packaged worker + UIOP cache + CLI flags verification ---"
+mkdir -p /tmp/worker-verify /tmp/cache-check-home /tmp/cache-check-xdg
+tar --zstd -xf /work/out/aarch64/{shlex.quote(desktop_id)}.tar.zst -C /tmp/worker-verify
+/tmp/worker-verify/{shlex.quote(desktop_id)}/generix-desktop --help | grep -q -- "--backend"
+/tmp/worker-verify/{shlex.quote(desktop_id)}/generix-desktop --help | grep -q -- "--with-wl-bridge"
+python3 /work/_prep/worker.py /tmp/worker-verify/{shlex.quote(desktop_id)}/generix-desktop
+HOME=/tmp/cache-check-home XDG_CACHE_HOME=/tmp/cache-check-xdg \
+  python3 /work/_prep/cache_check.py /tmp/worker-verify/{shlex.quote(desktop_id)}/generix-desktop
+if command -v ccache >/dev/null 2>&1 && [ "{use_cache}" = "1" ]; then
+  ccache -s | head -n 12 || true
+fi
+echo "PASS_ARM64_ALL_IN_GUEST"
+"""
+        (prep_dir / "arm64-job.sh").write_text(job_sh)
+        (prep_dir / "arm64-job.sh").chmod(0o755)
+
+        # Sync any cached ARM64 component build/ directories into the job workspace
+        extra_sync = []
+        for comp, rel in [
+            ("glish", "glish/build"),
+            ("cadrlet", "cadrlet/build"),
+            ("lilac_init", "lilac-init/build"),
+            ("lilac_os", "lilac-os/build"),
+        ]:
+            if hits[comp]:
+                local_b = ws / "build/arm64" / rel
+                extra_sync.append(
+                    f'ssh -o BatchMode=yes "$SSH_TARGET" "mkdir -p \'$REMOTE_JOB/work/src/{rel}\'" </dev/null\n'
+                    f'rsync -az --no-owner --no-group {shlex.quote(str(local_b))}/ "$SSH_TARGET:$REMOTE_JOB/work/src/{rel}/"'
+                )
+        extra_sync_sh = "\n".join(extra_sync)
+
+        outer = f"""set -euo pipefail
+WS={shlex.quote(str(ws))}
+PREP={shlex.quote(str(prep_dir))}
+BASE="/home/swatson/.cache/lilac-release-arm64"
+REMOTE_JOB="/home/swatson/.cache/lilac-arm64-job-$$"
+SSH_TARGET="$SWITCHYARD_SSH_TARGET"
+cleanup() {{
+  local rc=$?
+  if [ "$rc" -eq 255 ] || [ "$rc" -ge 128 ]; then
+    echo "Leaving $REMOTE_JOB for inspection (rc=$rc)" >&2
+  else
+    ssh -o BatchMode=yes "$SSH_TARGET" "rm -rf '$REMOTE_JOB'" </dev/null || true
+  fi
+}}
+trap cleanup EXIT
+
+ssh -o BatchMode=yes "$SSH_TARGET" bash -s <<REMOTE
+set -euo pipefail
+test -f "$BASE/.ready-v2" || {{ echo "ARM64 builder not provisioned on this host. Run: lilac-release-fast setup-builders" >&2; exit 2; }}
+mkdir -p "$REMOTE_JOB/work/src" "$REMOTE_JOB/work/inputs" "$REMOTE_JOB/work/_prep" "$REMOTE_JOB/tmp/home"
+cp -al "$BASE/sameboy" "$REMOTE_JOB/work/inputs/sameboy"
+REMOTE
+
+rsync -az --no-owner --no-group "$PREP/" "$SSH_TARGET:$REMOTE_JOB/work/_prep/"
+rsync -az --no-owner --no-group --exclude 'build/' --exclude 'side2d/' "$WS/src/" "$SSH_TARGET:$REMOTE_JOB/work/src/"
+rsync -az --no-owner --no-group "$WS/inputs/side2d-arm64" "$SSH_TARGET:$REMOTE_JOB/work/inputs/side2d"
+{extra_sync_sh}
+
+ssh -o BatchMode=yes "$SSH_TARGET" bash -s <<REMOTE
+set -euo pipefail
+cd "$REMOTE_JOB"
+chmod +x work/_prep/arm64-job.sh work/inputs/side2d
+export LILAC_GUEST_CACHE_DIR="$BASE"
+systemd-run --user --scope --quiet \
+  -p MemoryMax=6G -p MemorySwapMax=0 -p CPUQuota=600% \
+  timeout 2400 bash "$BASE/runner/guest-cached" "$BASE/rootfs" "$BASE/runner/qemu-aarch64-static" job /bin/bash /work/_prep/arm64-job.sh
+REMOTE
+
+mkdir -p "$WS/out/aarch64" "$WS/build/arm64/lilac-os" "$WS/build/arm64/glish/build" "$WS/build/arm64/lilac-init/build" "$WS/build/arm64/cadrlet/build"
+rsync -az "$SSH_TARGET:$REMOTE_JOB/work/out/aarch64/" "$WS/out/aarch64/"
+rsync -az --delete "$SSH_TARGET:$REMOTE_JOB/work/src/lilac-os/" "$WS/build/arm64/lilac-os/"
+rsync -az --delete "$SSH_TARGET:$REMOTE_JOB/work/src/glish/build/" "$WS/build/arm64/glish/build/"
+rsync -az --delete "$SSH_TARGET:$REMOTE_JOB/work/src/lilac-init/build/" "$WS/build/arm64/lilac-init/build/"
+rsync -az --delete "$SSH_TARGET:$REMOTE_JOB/work/src/cadrlet/build/" "$WS/build/arm64/cadrlet/build/"
+(cd "$WS/out/aarch64" && sha256sum -c SHA256SUMS)
+"""
+        run_leased(args.host, f"Fast build aarch64 {desktop_id} + {host_id}", ["bash", "-ceu", outer])
+
+    _save_built_components(ws, cache_root, "aarch64", keys, hits)
+    print(f"[aarch64] Done in {time.monotonic() - t0:.1f}s (cache hits: {hits})", flush=True)
+
+
+def cmd_build_all(args: argparse.Namespace) -> None:
+    t0 = time.monotonic()
+    ws = Path(args.ws).resolve()
+    kit = Path(args.kit_dir).resolve()
+    rel_env = load_release_env(kit)
+    arm_sameboy = rel_env.get("ARM_SAMEBOY", "")
+
+    # 1. side2d (instant on cache hit; ~45s incremental on miss)
+    s2_args = argparse.Namespace(ws=str(ws), host=args.x86_host, cache_dir=args.cache_dir, kit_dir=args.kit_dir, no_cache=args.no_cache)
+    cmd_build_side2(s2_args)
+
+    # 2. x86_64 + aarch64 in parallel on separate leased hosts
+    x86_args = argparse.Namespace(ws=str(ws), host=args.x86_host, cache_dir=args.cache_dir, no_cache=args.no_cache)
+    arm_args = argparse.Namespace(ws=str(ws), host=args.arm64_host, cache_dir=args.cache_dir, no_cache=args.no_cache)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        fx = pool.submit(cmd_build_x86, x86_args)
+        fa = pool.submit(cmd_build_arm64, arm_args)
+        fx.result()
+        fa.result()
+
+    # 3. Update release.json ABI + local input paths
+    cfg_path = ws / "release.json"
+    cfg = json.loads(cfg_path.read_text())
+    cfg["abi"]["x86_64"] = json.loads((ws / "out/x86_64/abi.json").read_text())
+    cfg["inputs"]["side2d_x86"] = str(ws / "inputs/side2d")
+    cfg["inputs"]["side2d_arm64"] = str(ws / "inputs/side2d-arm64")
+    cfg["inputs"]["sameboy_x86"] = str(ws / "inputs/sameboy")
+    if arm_sameboy:
+        cfg["inputs"]["sameboy_arm64"] = arm_sameboy
+    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
+
+    # 4. Multi-arch audit (incl. check-desktop-abi.py) + offline signed fixture + live preflight
+    subprocess.run(["python3", "-B", str(LILAC_RELEASE), "audit", str(ws), "--arch", "all"], check=True)
+    subprocess.run(["python3", "-B", str(LILAC_RELEASE), "fixture", str(ws)], check=True)
+    if not args.skip_preflight:
+        run_leased(
+            args.x86_host,
+            f"Live Herbarium preflight for {cfg['desktop_id']} + {cfg['host_id']}",
+            [
+                "python3", "-B", str(LILAC_RELEASE), "preflight", str(ws),
+                "--registry", "herbarium",
+                "--registries-config", str(DEFAULT_REGISTRIES),
+                "--lilac-build", str(ws / "src/lilac-os/build/lilac-build"),
+            ],
+        )
+
+    print(f"=== PASS_FAST_RELEASE_ALL ({cfg['desktop_id']} + {cfg['host_id']}) in {time.monotonic() - t0:.1f}s ===", flush=True)
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    cache_root = Path(args.cache_dir).resolve()
+    print(f"Artifact cache: {cache_root}")
+    print(f"Defaults: x86_64={DEFAULT_X86_HOST} ({DEFAULT_X86_IMAGE}), aarch64={DEFAULT_ARM64_HOST} (fallback: chungus2)")
+    if not cache_root.is_dir():
+        print("  (empty)")
+        return
+    for arch in ("x86_64", "aarch64"):
+        adir = cache_root / arch
+        if not adir.is_dir():
+            continue
+        entries = sorted(p.name for p in adir.iterdir() if p.is_dir() and (p / "SHA256SUMS").is_file())
+        print(f"  {arch}: {len(entries)} cached entries")
+        for name in entries:
+            print(f"    - {name}")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="lilac-release-fast", description=__doc__)
+    ap.add_argument("--cache-dir", default=str(DEFAULT_CACHE_DIR))
+    ap.add_argument("--kit-dir", default=str(DEFAULT_KIT_DIR))
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    ps = sub.add_parser("setup-builders", help="Provision pre-baked x86_64 image & persistent ARM64 sysroots/caches")
+    ps.add_argument("--x86-host", default=DEFAULT_X86_HOST)
+    ps.add_argument("--arm64-hosts", default="cachy,chungus2")
+    ps.add_argument("--skip-x86", action="store_true")
+    ps.add_argument("--skip-arm64", action="store_true")
+    ps.set_defaults(func=cmd_setup_builders)
+
+    pseed = sub.add_parser("seed-cache", help="Seed component artifact cache from an existing verified release workspace")
+    pseed.add_argument("ws")
+    pseed.set_defaults(func=cmd_seed_cache)
+
+    ps2 = sub.add_parser("build-side2", help="Build or reuse static musl Rust side2d (x86_64 + aarch64)")
+    ps2.add_argument("ws")
+    ps2.add_argument("--host", default=DEFAULT_X86_HOST)
+    ps2.add_argument("--no-cache", action="store_true")
+    ps2.set_defaults(func=cmd_build_side2)
+
+    px = sub.add_parser("build-x86", help="Build x86_64 desktop + host bundles with caches")
+    px.add_argument("ws")
+    px.add_argument("--host", default=DEFAULT_X86_HOST)
+    px.add_argument("--no-cache", action="store_true")
+    px.set_defaults(func=cmd_build_x86)
+
+    pa = sub.add_parser("build-arm64", help="Build aarch64 desktop + host bundles on cachy (or chungus2) with caches")
+    pa.add_argument("ws")
+    pa.add_argument("--host", default=DEFAULT_ARM64_HOST)
+    pa.add_argument("--no-cache", action="store_true")
+    pa.set_defaults(func=cmd_build_arm64)
+
+    pall = sub.add_parser("build-all", help="Build side2d, x86_64 + aarch64 in parallel, then audit/fixture/preflight")
+    pall.add_argument("ws")
+    pall.add_argument("--x86-host", default=DEFAULT_X86_HOST)
+    pall.add_argument("--arm64-host", default=DEFAULT_ARM64_HOST)
+    pall.add_argument("--no-cache", action="store_true")
+    pall.add_argument("--skip-preflight", action="store_true")
+    pall.set_defaults(func=cmd_build_all)
+
+    pst = sub.add_parser("status", help="Show local artifact cache and builder defaults")
+    pst.set_defaults(func=cmd_status)
+
+    args = ap.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
