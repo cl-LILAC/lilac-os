@@ -183,6 +183,8 @@
   (format stream "      --repl-port PORT  TCP port for live REPL server (default: 4005)~%")
   (format stream "      --worker          Serve framed sandbox requests on stdin/stdout~%")
   (format stream "      --minimal         Run thin Wayland WM mode with cadrlet as primary cockpit~%")
+  (format stream "      --backend NAME    Display HAL backend: wlroots (default) or kms (zero Wayland)~%")
+  (format stream "      --with-wl-bridge  Start out-of-process Wayland/X11 bridge (with --backend kms)~%")
   (format stream "      --no-terminal     Do not auto-spawn an initial terminal/cadrlet window~%")
   (finish-output stream))
 
@@ -190,6 +192,8 @@
   (let ((repl-port 4005)
         (spawn-terminal-p t)
         (minimal-p nil)
+        (backend nil)
+        (wl-bridge-p nil)
         (tail argv))
     (loop while tail do
       (let ((arg (pop tail)))
@@ -204,6 +208,19 @@
            (sb-ext:exit :code 0))
           ((string= arg "--minimal")
            (setf minimal-p t))
+          ((string= arg "--with-wl-bridge")
+           (setf wl-bridge-p t))
+          ((string= arg "--backend")
+           (unless tail
+             (format *error-output* "generix-desktop: --backend requires wlroots or kms~%")
+             (sb-ext:exit :code 2))
+           (let ((raw (pop tail)))
+             (cond
+               ((string-equal raw "wlroots") (setf backend :wlroots))
+               ((string-equal raw "kms")     (setf backend :kms))
+               (t
+                (format *error-output* "generix-desktop: invalid --backend ~S (expected wlroots or kms)~%" raw)
+                (sb-ext:exit :code 2)))))
           ((string= arg "--no-terminal")
            (setf spawn-terminal-p nil))
           ((string= arg "--repl-port")
@@ -219,7 +236,7 @@
           (t
            (format *error-output* "generix-desktop: unknown option ~S (try --help)~%" arg)
            (sb-ext:exit :code 2)))))
-    (values repl-port spawn-terminal-p minimal-p)))
+    (values repl-port spawn-terminal-p minimal-p backend wl-bridge-p)))
 
 (defun lilac-generix-desktop-main ()
   "Standalone toplevel entrypoint for the pre-dumped Generix + cl-lblm desktop image."
@@ -239,7 +256,7 @@
         (format *error-output* "generix-desktop --worker: ~A~%" c)
         (finish-output *error-output*)
         (sb-ext:exit :code 1))))
-  (multiple-value-bind (repl-port spawn-terminal-p minimal-p)
+  (multiple-value-bind (repl-port spawn-terminal-p minimal-p backend wl-bridge-p)
       (%parse-generix-desktop-args (rest sb-ext:*posix-argv*))
     (handler-case
         (progn
@@ -250,7 +267,9 @@
               (error "GENERIX.SESSION:RUN-STANDALONE-SESSION is not defined"))
             (funcall run-fn :repl-port repl-port
                             :spawn-terminal-p spawn-terminal-p
-                            :minimal-p minimal-p))
+                            :minimal-p minimal-p
+                            :backend backend
+                            :wl-bridge-p wl-bridge-p))
           (sb-ext:exit :code 0))
       (error (c)
         (format *error-output* "~%generix standalone fatal error: ~A~%" c)

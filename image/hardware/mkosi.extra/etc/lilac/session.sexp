@@ -29,4 +29,13 @@
             (:id :minimal
              :label "Generix Minimal (cadrlet)"
              :args ("--minimal")
-             :env ("LILAC_SESSION_PROFILE=minimal"))))
+             :env ("LILAC_SESSION_PROFILE=minimal"))
+            (:id :kms-bridge
+             :label "Generix KMS + Wayland Bridge (experimental)"
+             :args ("--backend" "kms" "--with-wl-bridge")
+             :env ("GENERIX_HAL_BACKEND=kms"
+                   "GENERIX_WL_BRIDGE=1"))
+            (:id :kms
+             :label "Generix Pure KMS (no Wayland)"
+             :args ("--backend" "kms")
+             :env ("GENERIX_HAL_BACKEND=kms"))))
