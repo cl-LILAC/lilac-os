@@ -371,7 +371,7 @@ RUN pkg-config --modversion wlroots-0.20 libdrm gbm libseat libinput libudev xkb
     ccache --version | head -n 1 && \
     ldd --version | sed -n '1p'
 CF
-podman build --memory=4g --cpus=4 -t {DEFAULT_X86_IMAGE} -f "$TMPD/Containerfile" "$TMPD"
+podman build --memory=4g -t {DEFAULT_X86_IMAGE} -f "$TMPD/Containerfile" "$TMPD"
 podman images --format '{{{{.Repository}}}}:{{{{.Tag}}}} {{{{.Size}}}}' | grep 'generix-release'
 REMOTE
 """
@@ -411,8 +411,12 @@ set -euo pipefail
 BASE="/home/swatson/.cache/lilac-release-arm64"
 chmod +x "$BASE/runner/guest" "$BASE/runner/guest-cached" "$BASE/runner/qemu-aarch64-static"
 mkdir -p "$BASE/rootfs/cache" "$BASE/rootfs/work"
+PODMAN_ARGS=()
+if ! podman info >/dev/null 2>&1; then
+  PODMAN_ARGS=(--storage-driver=btrfs --root="$HOME/.local/share/containers/storage-btrfs")
+fi
 if [ ! -f "$BASE/debs/.ready-v2" ]; then
-  podman run --rm -v "$BASE/debs:/debs:Z" docker.io/library/debian:unstable-slim bash -ceu '
+  podman "${{PODMAN_ARGS[@]}}" run --rm -v "$BASE/debs:/debs:Z" docker.io/library/debian:unstable-slim bash -ceu '
     export DEBIAN_FRONTEND=noninteractive
     dpkg --add-architecture arm64
     apt-get update
@@ -425,7 +429,7 @@ if [ ! -f "$BASE/debs/.ready-v2" ]; then
   '
   touch "$BASE/debs/.ready-v2"
 fi
-podman run --rm -v "$BASE/debs:/debs:ro,Z" -v "$BASE/rootfs:/rootfs:Z" docker.io/library/debian:unstable-slim bash -ceu '
+podman "${{PODMAN_ARGS[@]}}" run --rm -v "$BASE/debs:/debs:ro,Z" -v "$BASE/rootfs:/rootfs:Z" docker.io/library/debian:unstable-slim bash -ceu '
   shopt -s nullglob
   for deb in /debs/*.deb; do
     base=$(basename "$deb")
@@ -790,15 +794,15 @@ rsync -az "$PREP/" "$SSH_TARGET:$REMOTE_SCRATCH/_prep/"
 ssh -o BatchMode=yes "$SSH_TARGET" bash -s <<REMOTE
 set -euo pipefail
 IMG={shlex.quote(DEFAULT_X86_IMAGE)}
-if ! podman image exists "\$IMG"; then
+if ! podman image exists "\\$IMG"; then
   IMG={shlex.quote(FALLBACK_X86_IMAGE)}
 fi
-echo "Using x86_64 builder image: \$IMG"
-podman run --rm --memory=6g --memory-swap=6g --cpus=4 \
-  -v "$REMOTE_SCRATCH:/work:Z" \
-  -v "/mnt/scratch/lilac-release-cache/x86_64-ccache:/cache/ccache:Z" \
-  -v "/mnt/scratch/lilac-release-cache/x86_64-fasl:/cache/fasl:Z" \
-  -w /work "\$IMG" bash /work/_prep/x86-job.sh
+echo "Using x86_64 builder image: \\$IMG"
+podman run --rm --memory=6g --memory-swap=6g --cpus=4 \\
+  -v "$REMOTE_SCRATCH:/work:Z" \\
+  -v "/mnt/scratch/lilac-release-cache/x86_64-ccache:/cache/ccache:Z" \\
+  -v "/mnt/scratch/lilac-release-cache/x86_64-fasl:/cache/fasl:Z" \\
+  -w /work "\\$IMG" bash /work/_prep/x86-job.sh
 REMOTE
 
 mkdir -p "$WS/out/x86_64" "$WS/src/lilac-os/build" "$WS/src/glish/build" "$WS/src/lilac-init/build" "$WS/src/cadrlet/build"
@@ -864,7 +868,7 @@ set -eu
 args=()
 for opt in "\\$@"; do
   case "\\$opt" in
-    -Wl,-rpath,*/sameboy/build/lib) opt='-Wl,-rpath,\$ORIGIN/../lib' ;;
+    -Wl,-rpath,*/sameboy/build/lib) opt='-Wl,-rpath,\\$ORIGIN/../lib' ;;
   esac
   args+=("\\$opt")
 done
