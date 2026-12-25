@@ -48,6 +48,7 @@ REQUIRED_DESKTOP_ELFS = {
     "build/libgenerix_quic.so",
     "build/libgenerix_gxbr_client.so",
     "build/generix-stream",
+    "bin/generix-stream",
     "build/libgenerix_side2_grid.so",
     "build/libgenerix_microbench.so",
     "build/libgenerix_relay.so",

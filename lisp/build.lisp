@@ -535,6 +535,12 @@ desktop installs have a distinct namespace and cannot activate on install."
       (let ((src (format nil "~A/build/~A" gdir so)))
         (when (%build-file-p src)
           (%build-copy-file src (format nil "~A/build/~A" dir so) #o755))))
+    ;; Expose generix-stream in <gen>/bin/ so it is directly on the desktop session's
+    ;; PATH (regular file rather than symlink for compatibility with older lilac-hostd
+    ;; symlink allowlists; its $ORIGIN/../build:$ORIGIN RPATH resolves libgenerix_quic.so).
+    (let ((stream-src (format nil "~A/build/generix-stream" gdir)))
+      (when (%build-file-p stream-src)
+        (%build-copy-file stream-src (format nil "~A/bin/generix-stream" dir) #o755)))
     (let ((roms (format nil "~A/build/bootroms" gdir)))
       (when (%build-dir-p roms)
         (%build-run "cp" (list "-a" "--" roms (format nil "~A/build/" dir)) :stage :assemble)))

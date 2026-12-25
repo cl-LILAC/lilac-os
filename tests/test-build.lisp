@@ -117,6 +117,7 @@
                              (probe-file (format nil "~A/desktop/gen-001/build/libgenerix_quic.so" groot))
                              (probe-file (format nil "~A/desktop/gen-001/build/libgenerix_gxbr_client.so" groot))
                              (probe-file (format nil "~A/desktop/gen-001/build/generix-stream" groot))
+                             (probe-file (format nil "~A/desktop/gen-001/bin/generix-stream" groot))
                              (probe-file (format nil "~A/desktop/gen-001/build/libgenerix_relay.so" groot))
                              (probe-file (format nil "~A/desktop/gen-001/build/bootroms/cgb_boot.bin" groot))
                              (probe-file (format nil "~A/desktop/gen-001/lib/libsameboy.so" groot))
