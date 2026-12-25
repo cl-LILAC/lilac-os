@@ -79,6 +79,8 @@ else
     # PipeWire audio stack + generix-stream (QUIC/LZ4/Opus/FFmpeg) runtime
     pipewire wireplumber pipewire-pulse pipewire-alsa alsa-utils
     libngtcp2-16 libngtcp2-crypto-gnutls8 libgnutls30t64 liblz4-1 libopus0 ffmpeg
+    # Voyager out-of-process WPE WebKit 2.54+ runtime + GStreamer audio/video
+    libwpewebkit-2.0-1 gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
   )
 
   PKGS_CSV="$(IFS=,; echo "${PKGS[*]}")"

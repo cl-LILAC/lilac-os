@@ -445,6 +445,9 @@ if grep -q '^check-stream-deps:' "{gen}/Makefile"; then
   make -C "{gen}" check-stream-deps
 fi
 make -C "{gen}" -j2 SIDE2_REQUIRE_NATIVE=1 CL_SIDE2_DIR="{cs2}" {glisp_make} SAMEBOY_DIR="{sameboy}" {' '.join(SHIM_TARGETS)}
+if grep -q '^voyager:' "{gen}/Makefile"; then
+  make -C "{gen}" voyager
+fi
 {host_step}
 {cadrlet_step}
 "{los}/build/lilac-build" desktop \\
@@ -537,6 +540,9 @@ make -C "{arm_gen}" -j2 \\
   CC="{arm_cc}" CXX="{arm_cxx}" \\
   CL_SIDE2_DIR="{arm_cs2}" {glisp_arm_make} SAMEBOY_DIR="{sameboy}" \\
   SIDE2_REQUIRE_NATIVE=1 {' '.join(SHIM_TARGETS)}
+if grep -q '^voyager:' "{arm_gen}/Makefile"; then
+  make -C "{arm_gen}" CC="{arm_cc}" voyager
+fi
 readelf -d "{arm_gen}/build/libgenerix_gbc.so" | grep -F '$ORIGIN/../lib'
 """
     cmd, env = wrap_agent_heavy(["bash", "-c", shim_script], mem_max=args.mem_max, no_guard=args.no_guard)

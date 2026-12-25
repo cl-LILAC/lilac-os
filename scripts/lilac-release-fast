@@ -351,7 +351,7 @@ trap 'rm -rf "$TMPD"' EXIT
 cat > "$TMPD/Containerfile" <<'CF'
 FROM localhost/generix-test:arch-v2
 RUN pacman -Sy --noconfirm --needed \
-      git libngtcp2 opus ffmpeg ccache && \
+      git libngtcp2 opus ffmpeg wpewebkit ccache && \
     pacman -Scc --noconfirm
 RUN pkg-config --modversion wlroots-0.20 libdrm gbm libseat libinput libudev xkbcommon egl glesv2 \
       openssl libngtcp2 libngtcp2_crypto_gnutls gnutls liblz4 opus libavcodec libavutil libswscale && \
@@ -411,7 +411,7 @@ if [ ! -f "$BASE/debs/.ready-v2" ]; then
       -o Dir::Cache::archives=/debs \
       libngtcp2-dev:arm64 libngtcp2-crypto-gnutls-dev:arm64 libgnutls28-dev:arm64 \
       liblz4-dev:arm64 libopus-dev:arm64 libavcodec-dev:arm64 libavutil-dev:arm64 libswscale-dev:arm64 \
-      ccache:arm64
+      libwpewebkit-2.0-dev:arm64 ccache:arm64
     rm -rf /debs/partial /debs/lock
   '
   touch "$BASE/debs/.ready-v2"
@@ -724,6 +724,9 @@ make -C /work/src/generix check-stream-deps
 make -C /work/src/generix -j4 $MAKE_CC \
   CL_SIDE2_DIR=/work/src/cl-side2 GLISP_DIR=/work/src/glisp SAMEBOY_DIR=/work/inputs/sameboy \
   SIDE2_REQUIRE_NATIVE=1 wlroots kms wl-bridge quic gxbr-client stream shader font pty term ts side2 gamepad gbc microbench relay
+if grep -q '^voyager:' /work/src/generix/Makefile; then
+  make -C /work/src/generix $MAKE_CC voyager
+fi
 
 echo "--- Packaging x86_64 format 2 {host_id}.tar.zst ---"
 (cd /work/src/lilac-os && build/lilac-build host {shlex.quote(host_id)} /work/out/x86_64/{shlex.quote(host_id)}.tar.zst \
@@ -920,6 +923,9 @@ make -C /work/src/generix CC=/work/arm-cc check-stream-deps
 make -C /work/src/generix -j6 CC=/work/arm-cc CXX=/work/arm-cxx \
   CL_SIDE2_DIR=/work/src/cl-side2 GLISP_DIR=/work/src/glisp SAMEBOY_DIR=/work/inputs/sameboy \
   SIDE2_REQUIRE_NATIVE=1 wlroots kms wl-bridge quic gxbr-client stream shader font pty term ts side2 gamepad gbc microbench relay
+if grep -q '^voyager:' /work/src/generix/Makefile; then
+  make -C /work/src/generix CC=/work/arm-cc voyager
+fi
 readelf -d /work/src/generix/build/libgenerix_gbc.so | grep -F '$ORIGIN/../lib'
 
 echo "--- Packaging ARM64 format 2 {host_id}.tar.zst ---"

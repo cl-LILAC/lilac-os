@@ -165,7 +165,8 @@ Returns (values exit-code stdout stderr)."
     "libgenerix_gamepad.so"
     "libgenerix_gbc.so"
     "libgenerix_microbench.so"
-    "libgenerix_relay.so")
+    "libgenerix_relay.so"
+    "voyager-wpe")
   "Ordered list of Generix native shared libraries bundled into self-contained desktop generations.")
 
 (defun %parse-gen-number (id)
@@ -541,6 +542,10 @@ desktop installs have a distinct namespace and cannot activate on install."
     (let ((stream-src (format nil "~A/build/generix-stream" gdir)))
       (when (%build-file-p stream-src)
         (%build-copy-file stream-src (format nil "~A/bin/generix-stream" dir) #o755)))
+    ;; Expose optional out-of-process Voyager WPE daemon in <gen>/bin/ when built.
+    (let ((voyager-src (format nil "~A/build/voyager-wpe" gdir)))
+      (when (%build-file-p voyager-src)
+        (%build-copy-file voyager-src (format nil "~A/bin/voyager-wpe" dir) #o755)))
     (let ((roms (format nil "~A/build/bootroms" gdir)))
       (when (%build-dir-p roms)
         (%build-run "cp" (list "-a" "--" roms (format nil "~A/build/" dir)) :stage :assemble)))
