@@ -642,7 +642,8 @@ Missing PATH returns the safe :DISABLED default configuration."
 When CFG declares :sessions, return them verbatim. When CFG is a legacy managed
 desktop config (:manage-compositor t, :generation-slot :desktop) with no explicit
 :sessions list, synthesize :generix (default), :minimal (--minimal), :kms-bridge,
-and :kms so upgraded hosts expose the optional sessions without manual edits."
+:kms, and :kms-minimal so upgraded hosts expose all optional sessions without
+manual edits."
   (let ((explicit (getf cfg :sessions)))
     (cond
       (explicit
@@ -659,7 +660,14 @@ and :kms so upgraded hosts expose the optional sessions without manual edits."
                            :working-dir nil)
                      (list :id :kms :label "Generix Pure KMS (no Wayland)"
                            :command nil :args '("--backend" "kms")
-                           :env '("GENERIX_HAL_BACKEND=kms")
+                           :env '("GENERIX_HAL_BACKEND=kms"
+                                  "XDG_SESSION_TYPE=unspecified")
+                           :working-dir nil)
+                     (list :id :kms-minimal :label "Generix Minimal (Pure KMS, no Wayland)"
+                           :command nil :args '("--backend" "kms" "--minimal")
+                           :env '("GENERIX_HAL_BACKEND=kms"
+                                  "LILAC_SESSION_PROFILE=minimal"
+                                  "XDG_SESSION_TYPE=unspecified")
                            :working-dir nil))
                (or (getf cfg :default-session) :generix)))
       (t (values nil nil)))))

@@ -18,24 +18,31 @@
  :compositor ("/var/lib/lilac/generations/desktop/gen-001/generix-desktop")
  :working-dir "/opt/generix"
  :compositor-env ("TERMINAL=/usr/bin/foot"
-                  "XDG_SESSION_TYPE=wayland"
                   "XDG_CURRENT_DESKTOP=generix"
                   "LIBSEAT_BACKEND=seatd"
                   "WLR_LIBINPUT_NO_DEVICES=1")
  :default-session :generix
  :sessions ((:id :generix
              :label "Generix Desktop"
-             :args ())
+             :args ()
+             :env ("XDG_SESSION_TYPE=wayland"))
             (:id :minimal
              :label "Generix Minimal (cadrlet)"
              :args ("--minimal")
-             :env ("LILAC_SESSION_PROFILE=minimal"))
+             :env ("XDG_SESSION_TYPE=wayland"
+                   "LILAC_SESSION_PROFILE=minimal"))
             (:id :kms-bridge
              :label "Generix KMS + Wayland Bridge (experimental)"
              :args ("--backend" "kms" "--with-wl-bridge")
-             :env ("GENERIX_HAL_BACKEND=kms"
+             :env ("XDG_SESSION_TYPE=wayland"
+                   "GENERIX_HAL_BACKEND=kms"
                    "GENERIX_WL_BRIDGE=1"))
             (:id :kms
              :label "Generix Pure KMS (no Wayland)"
              :args ("--backend" "kms")
-             :env ("GENERIX_HAL_BACKEND=kms"))))
+             :env ("GENERIX_HAL_BACKEND=kms"))
+            (:id :kms-minimal
+             :label "Generix Minimal (Pure KMS, no Wayland)"
+             :args ("--backend" "kms" "--minimal")
+             :env ("GENERIX_HAL_BACKEND=kms"
+                   "LILAC_SESSION_PROFILE=minimal"))))

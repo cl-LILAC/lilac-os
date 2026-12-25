@@ -106,9 +106,11 @@ sys.exit(1)
                   :path (namestring (merge-pathnames "image/hardware/mkosi.extra/etc/lilac/session.sexp" root))))
          (ref-cfg (load-session-config
                    :path (namestring (merge-pathnames "image/reform/etc/lilac/session.sexp" root)))))
-    (check "staged desktop image session.sexp loads cleanly as :greeter with :generix default and :minimal/:kms-bridge/:kms profiles"
+    (check "staged desktop image session.sexp loads cleanly as :greeter with :generix default and :minimal/:kms-bridge/:kms/:kms-minimal profiles"
            (let ((kmsb (find :kms-bridge (getf dsk-cfg :sessions)
-                             :key (lambda (p) (getf p :id)) :test #'eq)))
+                             :key (lambda (p) (getf p :id)) :test #'eq))
+                 (kms-min (find :kms-minimal (getf dsk-cfg :sessions)
+                                :key (lambda (p) (getf p :id)) :test #'eq)))
              (and (eql 1 (getf dsk-cfg :version))
                   (eq :greeter (getf dsk-cfg :mode))
                   (string= "lilac" (getf dsk-cfg :autologin-user))
@@ -117,20 +119,33 @@ sys.exit(1)
                   (eq t (getf dsk-cfg :manage-compositor))
                   (eq :desktop (getf dsk-cfg :generation-slot))
                   (eq :generix (getf dsk-cfg :default-session))
-                  (equal '(:generix :minimal :kms-bridge :kms)
+                  (equal '(:generix :minimal :kms-bridge :kms :kms-minimal)
                          (mapcar (lambda (p) (getf p :id)) (getf dsk-cfg :sessions)))
+                  (not (member "XDG_SESSION_TYPE=wayland" (getf dsk-cfg :compositor-env) :test #'string=))
                   (equal '("--minimal") (getf (second (getf dsk-cfg :sessions)) :args))
                   kmsb
                   (equal '("--backend" "kms" "--with-wl-bridge") (getf kmsb :args))
                   (member "GENERIX_HAL_BACKEND=kms" (getf kmsb :env) :test #'string=)
                   (member "GENERIX_WL_BRIDGE=1" (getf kmsb :env) :test #'string=)
+                  kms-min
+                  (equal '("--backend" "kms" "--minimal") (getf kms-min :args))
+                  (member "GENERIX_HAL_BACKEND=kms" (getf kms-min :env) :test #'string=)
+                  (member "LILAC_SESSION_PROFILE=minimal" (getf kms-min :env) :test #'string=)
+                  (not (member "XDG_SESSION_TYPE=wayland" (getf kms-min :env) :test #'string=))
                   (member "LIBSEAT_BACKEND=seatd" (getf dsk-cfg :compositor-env) :test #'string=)
                   (string= "/run/user" (getf dsk-cfg :runtime-dir-root)))))
-    (check "staged hardware image session.sexp loads cleanly with :generix default and :minimal/:kms-bridge/:kms profiles"
-           (and (eq :greeter (getf hw-cfg :mode))
-                (eq :generix (getf hw-cfg :default-session))
-                (equal '(:generix :minimal :kms-bridge :kms)
-                       (mapcar (lambda (p) (getf p :id)) (getf hw-cfg :sessions)))))
+    (check "staged hardware image session.sexp loads cleanly with :generix default and :minimal/:kms-bridge/:kms/:kms-minimal profiles"
+           (let ((kms-min (find :kms-minimal (getf hw-cfg :sessions)
+                                :key (lambda (p) (getf p :id)) :test #'eq)))
+             (and (eq :greeter (getf hw-cfg :mode))
+                  (eq :generix (getf hw-cfg :default-session))
+                  (equal '(:generix :minimal :kms-bridge :kms :kms-minimal)
+                         (mapcar (lambda (p) (getf p :id)) (getf hw-cfg :sessions)))
+                  (not (member "XDG_SESSION_TYPE=wayland" (getf hw-cfg :compositor-env) :test #'string=))
+                  kms-min
+                  (equal '("--backend" "kms" "--minimal") (getf kms-min :args))
+                  (member "GENERIX_HAL_BACKEND=kms" (getf kms-min :env) :test #'string=)
+                  (member "LILAC_SESSION_PROFILE=minimal" (getf kms-min :env) :test #'string=))))
     (check "staged MNT Reform 2 session.sexp defaults to :kms-minimal (Pure KMS, no Wayland) and offers :kms, :generix, :minimal, :minimal-pixman, and :kms-bridge"
            (let ((kms-min (find :kms-minimal (getf ref-cfg :sessions)
                                 :key (lambda (p) (getf p :id)) :test #'eq))
@@ -1056,7 +1071,7 @@ sys.exit(1)
                                   :runtime-dir-root ~S~% ~
                                   :user-supervisor (\"/bin/true\")~% ~
                                   :compositor (\"/opt/generix/generix-desktop\")~% ~
-                                  :compositor-env (\"XDG_CURRENT_DESKTOP=generix\"))~%"
+                                  :compositor-env (\"XDG_CURRENT_DESKTOP=generix\" \"XDG_SESSION_TYPE=wayland\"))~%"
                              gens-root (format nil "~A/run" base)))
     (let ((prov (make-linux-session-provider
                  :config-path cfg-path :passwd-path passwd-path :group-path group-path
@@ -1070,13 +1085,15 @@ sys.exit(1)
                              4400))))
       (provider-start prov)
       (let ((pinfo (provider-list-session-profiles prov)))
-        (check "legacy managed desktop session.sexp automatically synthesizes :generix, :minimal, :kms-bridge, and :kms profiles"
+        (check "legacy managed desktop session.sexp automatically synthesizes :generix, :minimal, :kms-bridge, :kms, and :kms-minimal profiles"
                (and (eq :generix (getf pinfo :default))
-                    (equal '(:generix :minimal :kms-bridge :kms)
+                    (equal '(:generix :minimal :kms-bridge :kms :kms-minimal)
                            (mapcar (lambda (p) (getf p :id)) (getf pinfo :profiles)))
                     (equal '("--minimal") (getf (second (getf pinfo :profiles)) :args))
                     (equal '("--backend" "kms" "--with-wl-bridge")
-                           (getf (third (getf pinfo :profiles)) :args)))))
+                           (getf (third (getf pinfo :profiles)) :args))
+                    (equal '("--backend" "kms" "--minimal")
+                           (getf (fifth (getf pinfo :profiles)) :args)))))
       (let* ((sess (provider-login-session prov "lilac" nil :profile :minimal :skip-auth t))
              (comp-call (find "/opt/generix/generix-desktop" spawned-calls
                               :key (lambda (c) (first (getf c :cmd))) :test #'string=)))
@@ -1094,7 +1111,19 @@ sys.exit(1)
                            (getf comp-call :cmd))
                     (member "GENERIX_HAL_BACKEND=kms" (getf comp-call :env) :test #'string=)
                     (member "GENERIX_WL_BRIDGE=1" (getf comp-call :env) :test #'string=)
-                    (member "LILAC_SESSION_PROFILE=kms-bridge" (getf comp-call :env) :test #'string=)))))))
+                    (member "LILAC_SESSION_PROFILE=kms-bridge" (getf comp-call :env) :test #'string=))))
+      (setf spawned-calls nil)
+      (let* ((sess-kms-min (provider-login-session prov "lilac" nil :profile :kms-minimal :skip-auth t))
+             (comp-call (find "/opt/generix/generix-desktop" spawned-calls
+                              :key (lambda (c) (first (getf c :cmd))) :test #'string=)))
+        (check "legacy session.sexp login with :profile :kms-minimal appends --backend kms --minimal and overrides XDG_SESSION_TYPE=wayland"
+               (and (typep sess-kms-min 'os-session)
+                    (equal '("/opt/generix/generix-desktop" "--backend" "kms" "--minimal")
+                           (getf comp-call :cmd))
+                    (member "GENERIX_HAL_BACKEND=kms" (getf comp-call :env) :test #'string=)
+                    (member "LILAC_SESSION_PROFILE=minimal" (getf comp-call :env) :test #'string=)
+                    (member "XDG_SESSION_TYPE=unspecified" (getf comp-call :env) :test #'string=)
+                    (not (member "XDG_SESSION_TYPE=wayland" (getf comp-call :env) :test #'string=))))))))
 
 (defun main ()
   (format t "~&Running session manager test suite...~%")
