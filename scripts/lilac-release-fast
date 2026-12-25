@@ -519,8 +519,9 @@ export SIDE2_GIT_SHA="{side2_sha}"
 export SIDE2_JOBS=4
 if [ "{use_persistent}" = "1" ]; then
   export CARGO_HOME=/persist/cargo-home
-  export CARGO_TARGET_DIR=/persist/target
   export SIDE2_TOOLS_DIR=/persist/tools
+  rm -rf /work/side2d/rust/target
+  ln -s /persist/target /work/side2d/rust/target
 else
   export CARGO_HOME=/tmp/cargo-home
   export SIDE2_TOOLS_DIR=/tmp/side2-tools
