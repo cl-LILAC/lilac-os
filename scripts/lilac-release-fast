@@ -402,7 +402,7 @@ PODMAN_ARGS=()
 if ! podman info >/dev/null 2>&1; then
   PODMAN_ARGS=(--storage-driver=btrfs --root="$HOME/.local/share/containers/storage-btrfs")
 fi
-if [ ! -f "$BASE/debs/.ready-v2" ]; then
+if [ ! -f "$BASE/debs/.ready-v3" ]; then
   podman "${{PODMAN_ARGS[@]}}" run --rm --network=host -v "$BASE/debs:/debs:Z" docker.io/library/debian:unstable-slim bash -ceu '
     export DEBIAN_FRONTEND=noninteractive
     dpkg --add-architecture arm64
@@ -414,7 +414,7 @@ if [ ! -f "$BASE/debs/.ready-v2" ]; then
       libwpewebkit-2.0-dev:arm64 ccache:arm64
     rm -rf /debs/partial /debs/lock
   '
-  touch "$BASE/debs/.ready-v2"
+  touch "$BASE/debs/.ready-v3"
 fi
 podman "${{PODMAN_ARGS[@]}}" run --rm --network=none -v "$BASE/debs:/debs:ro,Z" -v "$BASE/rootfs:/rootfs:Z" docker.io/library/debian:unstable-slim bash -ceu '
   shopt -s nullglob
@@ -429,7 +429,7 @@ podman "${{PODMAN_ARGS[@]}}" run --rm --network=none -v "$BASE/debs:/debs:ro,Z" 
   done
   echo "ARM64 rootfs overlay OK: $(ls /rootfs/usr/lib/aarch64-linux-gnu/pkgconfig/{{libngtcp2,libngtcp2_crypto_gnutls,gnutls,liblz4,opus,libavcodec,libavutil,libswscale}}.pc | wc -l) stream .pc files, ccache=$(test -x /rootfs/usr/bin/ccache && echo yes || echo no)"
 '
-touch "$BASE/.ready-v2"
+touch "$BASE/.ready-v3"
 echo "PASS_ARM64_BUILDER_PROVISIONED"
 REMOTE
 """
@@ -1001,7 +1001,7 @@ trap cleanup EXIT
 
 ssh -o BatchMode=yes "$SSH_TARGET" bash -s <<REMOTE
 set -euo pipefail
-test -f "$BASE/.ready-v2" || {{ echo "ARM64 builder not provisioned on this host. Run: lilac-release-fast setup-builders" >&2; exit 2; }}
+test -f "$BASE/.ready-v3" || {{ echo "ARM64 builder not provisioned on this host. Run: lilac-release-fast setup-builders" >&2; exit 2; }}
 mkdir -p "$REMOTE_JOB/work/src" "$REMOTE_JOB/work/inputs" "$REMOTE_JOB/work/_prep" "$REMOTE_JOB/tmp/home"
 cp -al "$BASE/sameboy" "$REMOTE_JOB/work/inputs/sameboy"
 REMOTE
