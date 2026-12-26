@@ -1,72 +1,85 @@
-# lilac-os (`cl-lblm`)
+# lilac-os
 
-> Part of the **[LILAC](https://github.com/cl-LILAC)** (*Lisp-Integrated Linux Architecture & Core*) project alongside [lilac-init](https://github.com/cl-LILAC/lilac-init) and [generix](https://github.com/cl-LILAC/generix).
+> Part of the **[LILAC](https://github.com/cl-LILAC)** (*Lisp-Integrated Linux Architecture & Core*) stack alongside [lilac-init](https://github.com/cl-LILAC/lilac-init), [generix](https://github.com/cl-LILAC/generix), [herbarium](https://github.com/cl-LILAC/herbarium), and [glish](https://github.com/cl-LILAC/glish).
 
-A modern, daily-drivable **Linux-Based Lisp Machine** built on top of the Linux kernel (hardware/driver HAL) with an Arch-assembled minimal host rootfs, Common Lisp PID 1 (`lilac-init`), a Genera × Motif/CDE live desktop (`generix`), and a Common Lisp userspace object layer.
+A daily-drivable **Linux-based Common Lisp operating system** built on an Arch/`mkosi` minimal host rootfs, Common Lisp PID 1 ([lilac-init](https://github.com/cl-LILAC/lilac-init)), the [Generix](https://github.com/cl-LILAC/generix) live desktop and Wayland/KMS compositor, and a Common Lisp userspace object layer (ASDF system `cl-lblm` in `cl-lblm.asd`).
 
 ## Project Objectives (The 4 Pillars)
 
-1. **Unified Live Object Graph All the Way Down**
-   Services, cgroups, block devices, hotplug events, network links, mounts, and structured logs are first-class CLOS objects & Presentations with interactive Conditions and Restarts—no config-file DSL sprawl or text-log scraping.
-2. **Persistent, Rollbackable World**
-   Versioned Lisp core snapshots (`save-lisp-and-die` generations + definition/transaction log paired with filesystem snapshots) with automatic rollback to the last-known-good generation on boot or compositor fault.
-3. **Radical Simplicity & Total Inspectability**
-   A small, readable Common Lisp boot-to-desktop stack that you completely understand and can `M-.` jump into live from the desktop's Document Examiner, free of traditional Linux desktop plumbing sprawl.
-4. **Clean Host / Foreign-App Boundary**
-   The Linux kernel acts as the hardware/driver HAL; a minimal Arch-assembled rootfs provides only kernel, firmware, glibc, Mesa/Vulkan, `wlroots`, PipeWire, `iwd`, and SBCL; browsers and native Linux apps run at full GPU speed as explicitly contained, Lisp-managed foreign guests (Flatpak / container namespaces).
+1. **Unified Live Object Graph All the Way Down** — Services, cgroups, block devices, hotplug events, network links, mounts, and structured logs are first-class CLOS objects and Presentations with interactive Conditions and Restarts instead of scattered config DSLs and text-log scraping.
+2. **Persistent, Rollbackable World** — Versioned desktop and host generations paired with Btrfs snapshots and signed registry delivery ([Herbarium](https://github.com/cl-LILAC/herbarium)), with automatic rollback to the last-known-good generation on boot or compositor fault.
+3. **Radical Simplicity & Total Inspectability** — A small, readable Common Lisp boot-to-desktop stack that you can jump into live (`M-.`) from Generix's Document Examiner without traditional Linux desktop plumbing sprawl.
+4. **Clean Host / Foreign-App Boundary** — The Linux kernel provides hardware and driver HAL; a minimal Arch-assembled rootfs provides only kernel, firmware, glibc, Mesa/Vulkan, `wlroots`, PipeWire, `iwd`, and SBCL; browsers and native Linux apps run at full GPU speed as explicitly contained, Lisp-managed foreign guests (Flatpak / container namespaces).
 
 ## Repository Constellation
 
 ```text
-                cl-lblm  (this repo)
-    (Lisp userspace wrappers, OS-protocol adapters,
-     persistent-world tooling, Arch/mkosi image builder)
-               /       \
-              v         v
-          cl-init      lisp-de
-       (Lean PID 1    (Desktop, Presentations,
-        supervisor +   apps + generic OS-object
-        control sock)  presentation hooks)
+                    lilac-os  (this repo; ASDF: cl-lblm)
+    (CLOS os-protocol & host daemons, signed generation/world tooling,
+     Arch/mkosi image profiles, UEFI bootloader, QEMU harnesses)
+                         /                  \
+                        v                    v
+                   lilac-init             generix
+                (Lean PID 1            (Desktop, Presentations,
+                 supervisor +           Super-Workbench, apps +
+                 control sock)          OS-object hooks)
 ```
 
-All three repos move independently:
-- **`~/Repos/cl-init`** — Lean PID 1 & service supervisor (zero UI/GPU FFI).
-- **`~/Repos/lisp-de`** — Graphical desktop environment & compositor (runs standalone on any Linux distro).
-- **`~/Repos/cl-lblm`** — Userspace CLOS wrappers (loadable inside `lisp-de` on a normal workstation *today*) + Arch `mkosi` bootable image and QEMU harness.
+All repositories move independently and can be checked out side-by-side:
+- **[lilac-init](https://github.com/cl-LILAC/lilac-init)** (`cl-init`) — Lean SBCL PID 1 and service supervisor with zero UI/GPU FFI.
+- **[generix](https://github.com/cl-LILAC/generix)** — Graphical desktop environment and compositor (also runs standalone on any Linux distro).
+- **lilac-os** (`cl-lblm`) — Userspace CLOS wrappers, consolidated host daemons (`lilac-hostd`, `lilac-logd`), CLI tools (`lilac-ctl`, `lilac-build`, `lilac-install`), console splash, UEFI bootloader prototype, and Arch `mkosi` bootable images.
+
+## What's Implemented
+
+- **Userspace `os-protocol` & Host Daemons (`lisp/`):** Pluggable CLOS `os-protocol` with `linux-host` (runs unprivileged on standard Linux hosts today) and `cl-init` / `lilac-hostd` / `lilac-logd` backends; structured log daemon (`lilac-logd`); consolidated privileged host daemon (`lilac-hostd`) for networking, power/sleep/resume inhibitors, audio, and Btrfs snapshots; PAM auth and local approval helpers (`c/lilac_auth.c`, `c/lilac_approve.c`).
+- **Generations, Save World & Herbarium (`lisp/`):** Source-complete desktop generations, Ed25519-signed Herbarium registry client, Save World local edits with provenance and rollback, Generix Epoch approval flows, `age`-encrypted machine transfers (`replica`), and Tier 2 live app packages (`pkg-commands.lisp`).
+- **Bootable Image Profiles (`image/`, `bootloader/`, `splash/`):** Arch Linux `mkosi` profiles for `minimal`, `desktop`, `hardware`, and `headless` (plus MNT Reform 2 ARM64 image scripts), custom initrd builder, terminal boot splash/greeter (`lilac-splash`), and an experimental x86-64 UEFI bootloader (`bootloader/`).
+- **QEMU Verification Harnesses (`scripts/`):** Automated QEMU/KVM smoke tests for serial boot, installation, headless updates, desktop boot, hardware profile, sleep/resume, and Save World cycles.
 
 ## Why Arch + `mkosi`?
 
-Arch gives fast access to current kernels, `linux-firmware`, Mesa/Vulkan, `wlroots 0.20+`, and SBCL—without maintaining a distro from scratch. Because the host rootfs surface area is tiny and OS/Lisp generations are immutable and rollbackable, bleeding-edge package velocity becomes an asset rather than a liability.
+Arch provides current kernels, `linux-firmware`, Mesa/Vulkan, `wlroots 0.20+`, and SBCL without maintaining a distribution from scratch. Because the host rootfs package set is minimal and OS/desktop generations are versioned and rollbackable, rolling upstream updates can be tested in QEMU or a trial generation before promotion.
 
-## Documents
+## Documentation
 
-- [Sleep and resume](docs/hostd-protocol.md#sleep-and-resume) covers power commands, inhibitors, the Generix lock and AC/battery policy.
-- [Console splash and login](splash/README.md) covers the terminal demo, VT1, greetd and session selection.
-- [Host releases](docs/host-releases.md) covers paired Herbarium delivery, local approval and automatic host confirmation.
-- [Generix Epoch](docs/epoch.md) covers desktop and OS selection, system approval and encrypted machine transfers.
-- [Save World](docs/save-world.md) covers editing an installed desktop, saving Lisp and files together, trying a child, and returning to a known-good session.
-- [Desktop runtime](docs/world-runtime.md) describes the SBCL toolchain, source layout, workers and clean rebuild.
-- [docs/objectives-and-architecture.md](docs/objectives-and-architecture.md) — Detailed design of the 4 Pillars, the "wrap first, rewrite selectively" userspace strategy, `os-protocol` seam, and Arch/`mkosi` image model.
+- [docs/objectives-and-architecture.md](docs/objectives-and-architecture.md) — The 4 Pillars, "wrap first, rewrite selectively" strategy, `os-protocol` seam, and Arch/`mkosi` image model.
+- [docs/design-log.md](docs/design-log.md) — Architectural decisions and boundaries across `lilac-os`, `lilac-init`, and `generix`.
+- [docs/hostd-protocol.md](docs/hostd-protocol.md) — Consolidated host daemon protocol, providers, and [sleep and resume](docs/hostd-protocol.md#sleep-and-resume).
+- [docs/logd-protocol.md](docs/logd-protocol.md) — Structured logging daemon protocol.
+- [docs/epoch.md](docs/epoch.md) — Operating Generix Epoch: desktop/OS selection, system approval, and encrypted machine transfers.
+- [docs/save-world.md](docs/save-world.md) — Save World: editing an installed desktop, saving Lisp and files together, trying a child, and rolling back.
+- [docs/host-releases.md](docs/host-releases.md) — Paired Herbarium host/desktop releases, local approval, and automatic host confirmation.
+- [docs/world-runtime.md](docs/world-runtime.md) — Desktop generation runtime, SBCL toolchain, workers, and clean rebuilds.
+- [docs/PACKAGES_RFC.md](docs/PACKAGES_RFC.md) — Tier 2 live Generix packages on Herbarium.
+- [docs/BOOTLOADER_RFC.md](docs/BOOTLOADER_RFC.md) — LILAC x86-64 UEFI bootloader RFC.
+- [splash/README.md](splash/README.md) — Console splash and login greeter demo.
 
 ## Building & Testing
 
-The integration suite launches a private supervisor. Keep a lilac-init checkout
-beside this repository or pass `LILAC_INIT=/path/to/lilac-init` to Make.
-The test target builds the helper in that checkout if it is missing.
+Keep a `lilac-init` checkout beside this repository (`../lilac-init`) or pass `LILAC_INIT=/path/to/lilac-init` to `make`. The test target builds the `cl-init` helpers automatically if missing. For desktop/hardware image builds, also place `generix` (and optional `glish`, `cl-side2`) beside this repo or pass `GENERIX_DIR`, `GLISH_DIR`, and `CL_SIDE2_DIR`.
 
 ```bash
-make test               # Run Lisp OS-protocol, live linux-host wrapper, and guest-app tests
-make check-image-tools  # Check whether mkosi, qemu-system-x86_64, and OVMF are installed
+make test               # Run Lisp OS-protocol, hostd/logd, registry, Save World, Epoch, and integration tests
+make build-bins         # Build lilac-auth, lilac-approve, lilac-logd, lilac-hostd, lilac-ctl, lilac-install, lilac-build
+make demo-splash        # Build and run the terminal boot splash demo
+make check-image-tools  # Verify mkosi, qemu-system-x86_64, OVMF, and python-pefile are installed
 ```
 
-To build and boot the Arch QEMU image (Milestone 1), install on Arch/CachyOS:
+To build and boot Arch/`mkosi` QEMU images on Arch-based hosts:
+
 ```bash
-sudo pacman -S mkosi qemu-desktop edk2-ovmf
+sudo pacman -S mkosi qemu-desktop edk2-ovmf python-pefile
+
+make image-minimal && make smoke-qemu-serial    # Minimal PID 1 + lilac-hostd/logd serial image
+make image-desktop && make qemu-desktop         # Full Generix desktop image in QEMU/KVM
+make image-headless && make smoke-qemu-headless # Headless server/host image
 ```
 
-## Roadmap
+See `Makefile` for `image-hardware`, `*-fresh` rebuilds, `smoke-qemu-*` suites, and `scripts/lilac-release-fast` multi-arch generation builds.
 
-- [x] **Milestone 0 (Scaffold):** Project pillars & architecture spec, `os-protocol` CLOS model, read-only `linux-host` backend (`/proc/mounts`, `/sys/class/net`), `cl-init` client stub, `foreign-guest-app` model, starter Arch `image/mkosi.conf`, unit tests.
-- [ ] **Milestone 1 (QEMU Bootable Spike):** Build minimal Arch rootfs via `mkosi` containing `cl-init` + `lisp-de`, boot in QEMU/KVM (`virtio-gpu`) straight into `lisp-de` with live `control.sock` inspection.
-- [ ] **Milestone 2 (Live Userspace Wrappers):** CLOS wrappers over `iwd` (Wi-Fi), `pipewire` (audio), netlink/DHCP, block/mount management, and Flatpak/Podman browser guests—usable both on standard Linux hosts and inside `cl-lblm`.
-- [ ] **Milestone 3 (Persistent World & Real Hardware):** Versioned SBCL core generations + Btrfs snapshot integration + automatic boot rollback, tested on real hardware.
+## Next Milestones
+
+- **Bootloader graduation:** Promote the x86-64 UEFI bootloader (`bootloader/`) from QEMU prototype to real hardware boot paths alongside generation selection.
+- **Broader hardware & ARM64 parity:** Continue hardening x86-64 laptop/workstation profiles and MNT Reform 2 (`aarch64`) Pure KMS images.
+- **Selective pure-Lisp replacement:** Incrementally replace wrapped userspace plumbing behind `os-protocol` where pure Common Lisp reduces complexity.
