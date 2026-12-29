@@ -354,7 +354,7 @@ RUN pacman -Sy --noconfirm --needed \
       git libngtcp2 opus ffmpeg wpewebkit mpv ccache && \
     pacman -Scc --noconfirm
 RUN pkg-config --modversion wlroots-0.20 libdrm gbm libseat libinput libudev xkbcommon egl glesv2 \
-      openssl libngtcp2 libngtcp2_crypto_gnutls gnutls liblz4 opus libavcodec libavutil libswscale && \
+      openssl libngtcp2 libngtcp2_crypto_gnutls gnutls liblz4 opus libavcodec libavutil libswscale mpv && \
     ccache --version | head -n 1 && \
     ldd --version | sed -n '1p'
 CF
@@ -402,7 +402,7 @@ PODMAN_ARGS=()
 if ! podman info >/dev/null 2>&1; then
   PODMAN_ARGS=(--storage-driver=btrfs --root="$HOME/.local/share/containers/storage-btrfs")
 fi
-if [ ! -f "$BASE/debs/.ready-v3" ]; then
+if [ ! -f "$BASE/debs/.ready-v4" ]; then
   podman "${{PODMAN_ARGS[@]}}" run --rm --network=host -v "$BASE/debs:/debs:Z" docker.io/library/debian:unstable-slim bash -ceu '
     export DEBIAN_FRONTEND=noninteractive
     dpkg --add-architecture arm64
@@ -414,7 +414,7 @@ if [ ! -f "$BASE/debs/.ready-v3" ]; then
       libwpewebkit-2.0-dev:arm64 libmpv-dev:arm64 ccache:arm64
     rm -rf /debs/partial /debs/lock
   '
-  touch "$BASE/debs/.ready-v3"
+  touch "$BASE/debs/.ready-v4"
 fi
 podman "${{PODMAN_ARGS[@]}}" run --rm --network=none -v "$BASE/debs:/debs:ro,Z" -v "$BASE/rootfs:/rootfs:Z" docker.io/library/debian:unstable-slim bash -ceu '
   shopt -s nullglob
@@ -427,9 +427,9 @@ podman "${{PODMAN_ARGS[@]}}" run --rm --network=none -v "$BASE/debs:/debs:ro,Z" 
     esac
     dpkg-deb -x "$deb" /rootfs
   done
-  echo "ARM64 rootfs overlay OK: $(ls /rootfs/usr/lib/aarch64-linux-gnu/pkgconfig/{{libngtcp2,libngtcp2_crypto_gnutls,gnutls,liblz4,opus,libavcodec,libavutil,libswscale}}.pc | wc -l) stream .pc files, ccache=$(test -x /rootfs/usr/bin/ccache && echo yes || echo no)"
+  echo "ARM64 rootfs overlay OK: $(ls /rootfs/usr/lib/aarch64-linux-gnu/pkgconfig/{{libngtcp2,libngtcp2_crypto_gnutls,gnutls,liblz4,opus,libavcodec,libavutil,libswscale}}.pc | wc -l) stream .pc files, mpv=$(test -f /rootfs/usr/lib/aarch64-linux-gnu/pkgconfig/mpv.pc && echo yes || echo no), ccache=$(test -x /rootfs/usr/bin/ccache && echo yes || echo no)"
 '
-touch "$BASE/.ready-v3"
+touch "$BASE/.ready-v4"
 echo "PASS_ARM64_BUILDER_PROVISIONED"
 REMOTE
 """
@@ -727,6 +727,10 @@ make -C /work/src/generix -j4 $MAKE_CC \
 if grep -q '^voyager:' /work/src/generix/Makefile; then
   make -C /work/src/generix $MAKE_CC voyager
 fi
+if grep -q '^generix-mpv:' /work/src/generix/Makefile; then
+  make -C /work/src/generix $MAKE_CC generix-mpv
+  test -x /work/src/generix/build/generix-mpv
+fi
 
 echo "--- Packaging x86_64 format 2 {host_id}.tar.zst ---"
 (cd /work/src/lilac-os && build/lilac-build host {shlex.quote(host_id)} /work/out/x86_64/{shlex.quote(host_id)}.tar.zst \
@@ -926,6 +930,11 @@ make -C /work/src/generix -j6 CC=/work/arm-cc CXX=/work/arm-cxx \
 if grep -q '^voyager:' /work/src/generix/Makefile; then
   make -C /work/src/generix CC=/work/arm-cc voyager
 fi
+if grep -q '^generix-mpv:' /work/src/generix/Makefile; then
+  make -C /work/src/generix CC=/work/arm-cc generix-mpv
+  test -x /work/src/generix/build/generix-mpv
+  readelf -h /work/src/generix/build/generix-mpv | grep -q AArch64
+fi
 readelf -d /work/src/generix/build/libgenerix_gbc.so | grep -F '$ORIGIN/../lib'
 
 echo "--- Packaging ARM64 format 2 {host_id}.tar.zst ---"
@@ -1001,7 +1010,7 @@ trap cleanup EXIT
 
 ssh -o BatchMode=yes "$SSH_TARGET" bash -s <<REMOTE
 set -euo pipefail
-test -f "$BASE/.ready-v3" || {{ echo "ARM64 builder not provisioned on this host. Run: lilac-release-fast setup-builders" >&2; exit 2; }}
+test -f "$BASE/.ready-v4" || {{ echo "ARM64 builder not provisioned on this host. Run: lilac-release-fast setup-builders" >&2; exit 2; }}
 mkdir -p "$REMOTE_JOB/work/src" "$REMOTE_JOB/work/inputs" "$REMOTE_JOB/work/_prep" "$REMOTE_JOB/tmp/home"
 cp -al "$BASE/sameboy" "$REMOTE_JOB/work/inputs/sameboy"
 REMOTE
