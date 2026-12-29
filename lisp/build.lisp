@@ -166,7 +166,8 @@ Returns (values exit-code stdout stderr)."
     "libgenerix_gbc.so"
     "libgenerix_microbench.so"
     "libgenerix_relay.so"
-    "voyager-wpe")
+    "voyager-wpe"
+    "generix-mpv")
   "Ordered list of Generix native shared libraries bundled into self-contained desktop generations.")
 
 (defun %parse-gen-number (id)
@@ -546,6 +547,10 @@ desktop installs have a distinct namespace and cannot activate on install."
     (let ((voyager-src (format nil "~A/build/voyager-wpe" gdir)))
       (when (%build-file-p voyager-src)
         (%build-copy-file voyager-src (format nil "~A/bin/voyager-wpe" dir) #o755)))
+    ;; Expose optional out-of-process libmpv -> GXBR v2 video daemon in <gen>/bin/ when built.
+    (let ((mpv-src (format nil "~A/build/generix-mpv" gdir)))
+      (when (%build-file-p mpv-src)
+        (%build-copy-file mpv-src (format nil "~A/bin/generix-mpv" dir) #o755)))
     (let ((roms (format nil "~A/build/bootroms" gdir)))
       (when (%build-dir-p roms)
         (%build-run "cp" (list "-a" "--" roms (format nil "~A/build/" dir)) :stage :assemble)))

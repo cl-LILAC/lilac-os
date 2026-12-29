@@ -101,15 +101,22 @@ HOST_ABI_CONTRACT: list[dict[str, object]] = [
                   "libgio-2.0.so.*", "libgobject-2.0.so.*", "libgmodule-2.0.so.*", "libglib-2.0.so.*"],
      "arch_pkg": "wpewebkit", "debian_rt": "libwpewebkit-2.0-1", "debian_dev": "libwpewebkit-2.0-dev",
      "desktop_mkosi": False},
+
+    # Optional out-of-process libmpv -> GXBR v2 video daemon (bin/generix-mpv, build/generix-mpv)
+    {"patterns": ["libmpv.so.*"],
+     "arch_pkg": "mpv", "debian_rt": "libmpv2", "debian_dev": "libmpv-dev",
+     "desktop_mkosi": False},
 ]
 
-# Architectural zero-Wayland & zero-WebKit isolation invariants (enforced on every release).
+# Architectural zero-Wayland & zero-WebKit/libmpv isolation invariants (enforced on every release).
 FORBIDDEN_LINKAGE: dict[str, tuple[str, ...]] = {
-    "build/libhal_kms.so": ("libwayland-*", "libwlroots-*", "libWPEWebKit-*", "libwpe-*", "libglib-*"),
+    "build/libhal_kms.so": ("libwayland-*", "libwlroots-*", "libWPEWebKit-*", "libwpe-*", "libglib-*", "libmpv*"),
     "build/libgenerix_quic.so": ("libwayland-*", "libwlroots-*"),
     "build/libgenerix_gxbr_client.so": ("libwayland-*", "libwlroots-*"),
     "build/voyager-wpe": ("libgtk-*", "libhal_*"),
     "bin/voyager-wpe": ("libgtk-*", "libhal_*"),
+    "build/generix-mpv": ("libwayland-*", "libwlroots-*", "libgtk-*", "libglib-*", "libhal_*"),
+    "bin/generix-mpv": ("libwayland-*", "libwlroots-*", "libgtk-*", "libglib-*", "libhal_*"),
 }
 
 # Relative directories inside a desktop generation whose ELFs may satisfy sibling DT_NEEDED entries.
