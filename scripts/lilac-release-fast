@@ -350,7 +350,7 @@ TMPD=$(mktemp -d /mnt/scratch/arch-v3-build.XXXXXX)
 trap 'rm -rf "$TMPD"' EXIT
 cat > "$TMPD/Containerfile" <<'CF'
 FROM localhost/generix-test:arch-v2
-RUN pacman -Sy --noconfirm --needed \
+RUN pacman -Syu --noconfirm --needed \
       git libngtcp2 opus ffmpeg wpewebkit mpv ccache && \
     pacman -Scc --noconfirm
 RUN pkg-config --modversion wlroots-0.20 libdrm gbm libseat libinput libudev xkbcommon egl glesv2 \
