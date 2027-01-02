@@ -167,7 +167,8 @@ Returns (values exit-code stdout stderr)."
     "libgenerix_microbench.so"
     "libgenerix_relay.so"
     "voyager-wpe"
-    "generix-mpv")
+    "generix-mpv"
+    "generix-pw-comp")
   "Ordered list of Generix native shared libraries bundled into self-contained desktop generations.")
 
 (defun %parse-gen-number (id)
@@ -551,6 +552,10 @@ desktop installs have a distinct namespace and cannot activate on install."
     (let ((mpv-src (format nil "~A/build/generix-mpv" gdir)))
       (when (%build-file-p mpv-src)
         (%build-copy-file mpv-src (format nil "~A/bin/generix-mpv" dir) #o755)))
+    ;; Expose optional out-of-process PipeWire two-stage dynamics compressor in <gen>/bin/ when built.
+    (let ((comp-src (format nil "~A/build/generix-pw-comp" gdir)))
+      (when (%build-file-p comp-src)
+        (%build-copy-file comp-src (format nil "~A/bin/generix-pw-comp" dir) #o755)))
     (let ((roms (format nil "~A/build/bootroms" gdir)))
       (when (%build-dir-p roms)
         (%build-run "cp" (list "-a" "--" roms (format nil "~A/build/" dir)) :stage :assemble)))
